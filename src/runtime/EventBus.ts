@@ -1,0 +1,297 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+export interface DomainEventMap {
+  MESSAGE_CREATE: {
+    id: string;
+    channel_id: string;
+    guild_id: string | null;
+    content: string;
+    [key: string]: unknown;
+  };
+  MESSAGE_UPDATE: {
+    id: string;
+    channel_id: string;
+    guild_id?: string | null;
+    [key: string]: unknown;
+  };
+  MESSAGE_DELETE: {
+    id: string;
+    channel_id: string;
+    guild_id?: string | null;
+    [key: string]: unknown;
+  };
+  MESSAGE_DELETE_BULK: {
+    ids: string[];
+    channel_id: string;
+    guild_id?: string | null;
+    [key: string]: unknown;
+  };
+  MESSAGE_REACTION_ADD: {
+    user_id: string;
+    channel_id: string;
+    message_id: string;
+    guild_id?: string | null;
+    emoji: { id: string | null; name: string | null };
+    [key: string]: unknown;
+  };
+  MESSAGE_REACTION_REMOVE: {
+    user_id: string;
+    channel_id: string;
+    message_id: string;
+    guild_id?: string | null;
+    emoji: { id: string | null; name: string | null };
+    [key: string]: unknown;
+  };
+  MESSAGE_REACTION_REMOVE_ALL: {
+    channel_id: string;
+    message_id: string;
+    guild_id?: string | null;
+    [key: string]: unknown;
+  };
+  CHANNEL_CREATE: {
+    id: string;
+    type: number;
+    guild_id?: string | null;
+    [key: string]: unknown;
+  };
+  CHANNEL_UPDATE: {
+    id: string;
+    type: number;
+    guild_id?: string | null;
+    [key: string]: unknown;
+  };
+  CHANNEL_DELETE: {
+    id: string;
+    type: number;
+    guild_id?: string | null;
+    [key: string]: unknown;
+  };
+  CHANNEL_PINS_UPDATE: {
+    channel_id: string;
+    guild_id?: string | null;
+    last_pin_timestamp?: string | null;
+    [key: string]: unknown;
+  };
+  THREAD_CREATE: {
+    id: string;
+    type: number;
+    guild_id: string;
+    parent_id: string | null;
+    [key: string]: unknown;
+  };
+  THREAD_UPDATE: {
+    id: string;
+    type: number;
+    guild_id: string;
+    parent_id: string | null;
+    [key: string]: unknown;
+  };
+  THREAD_DELETE: {
+    id: string;
+    type: number;
+    guild_id: string;
+    parent_id: string | null;
+    [key: string]: unknown;
+  };
+  THREAD_LIST_SYNC: {
+    guild_id: string;
+    threads: unknown[];
+    [key: string]: unknown;
+  };
+  THREAD_MEMBER_UPDATE: {
+    id: string;
+    user_id: string;
+    flags: number;
+    [key: string]: unknown;
+  };
+  GUILD_CREATE: {
+    id: string;
+    [key: string]: unknown;
+  };
+  GUILD_UPDATE: {
+    id: string;
+    [key: string]: unknown;
+  };
+  GUILD_DELETE: {
+    id: string;
+    unavailable?: boolean;
+    [key: string]: unknown;
+  };
+  GUILD_ROLE_CREATE: {
+    guild_id: string;
+    role: Record<string, unknown>;
+    [key: string]: unknown;
+  };
+  GUILD_ROLE_UPDATE: {
+    guild_id: string;
+    role: Record<string, unknown>;
+    [key: string]: unknown;
+  };
+  GUILD_ROLE_DELETE: {
+    guild_id: string;
+    role_id: string;
+    [key: string]: unknown;
+  };
+  GUILD_MEMBER_ADD: {
+    guild_id: string;
+    user: Record<string, unknown>;
+    [key: string]: unknown;
+  };
+  GUILD_MEMBER_UPDATE: {
+    guild_id: string;
+    user: Record<string, unknown>;
+    [key: string]: unknown;
+  };
+  GUILD_MEMBER_REMOVE: {
+    guild_id: string;
+    user: Record<string, unknown>;
+    [key: string]: unknown;
+  };
+  GUILD_BAN_ADD: {
+    guild_id: string;
+    user: Record<string, unknown>;
+    [key: string]: unknown;
+  };
+  GUILD_BAN_REMOVE: {
+    guild_id: string;
+    user: Record<string, unknown>;
+    [key: string]: unknown;
+  };
+  PRESENCE_UPDATE: {
+    user: { id: string; [key: string]: unknown };
+    status: string;
+    [key: string]: unknown;
+  };
+  TYPING_START: {
+    channel_id: string;
+    guild_id?: string | null;
+    user_id: string;
+    timestamp: number;
+    [key: string]: unknown;
+  };
+  VOICE_STATE_UPDATE: {
+    user_id: string;
+    guild_id: string | null;
+    channel_id: string | null;
+    session_id: string;
+    [key: string]: unknown;
+  };
+  VOICE_SERVER_UPDATE: {
+    token: string;
+    guild_id: string | null;
+    channel_id?: string | null;
+    endpoint: string | null;
+    [key: string]: unknown;
+  };
+  CALL_CREATE: {
+    channel_id: string;
+    message_id?: string;
+    ringing?: string[];
+    [key: string]: unknown;
+  };
+  CALL_UPDATE: {
+    channel_id: string;
+    ringing?: string[];
+    [key: string]: unknown;
+  };
+  CALL_DELETE: {
+    channel_id: string;
+    [key: string]: unknown;
+  };
+  AUDIT_LOG_ENTRY_CREATE: {
+    id: string;
+    guild_id: string;
+    action_type: number;
+    [key: string]: unknown;
+  };
+  USER_UPDATE: {
+    id: string;
+    [key: string]: unknown;
+  };
+  READ_STATE_UPDATE: {
+    user_id: string;
+    channel_id: string;
+    last_message_id: string | null;
+    [key: string]: unknown;
+  };
+}
+
+export type DomainEventType = keyof DomainEventMap;
+export type EventPayload<K extends DomainEventType> = DomainEventMap[K];
+
+export type DomainEvent<K extends DomainEventType = DomainEventType> = {
+  [P in K]: {
+    type: P;
+    payload: DomainEventMap[P];
+    emittedAt: number;
+  };
+}[K];
+
+export type EventSubscriber = (event: DomainEvent) => void | Promise<void>;
+
+export interface EventBusOptions {
+  onError?: (error: unknown, event: DomainEvent) => void;
+}
+
+/** Typed in-process pub/sub emitter decoupling HTTP handlers from Gateway, Push, and future Bot/Webhook dispatchers. */
+export class EventBus {
+  private readonly subscribers = new Set<EventSubscriber>();
+  private readonly onError?: (error: unknown, event: DomainEvent) => void;
+
+  constructor(options: EventBusOptions = {}) {
+    this.onError = options.onError;
+  }
+
+  subscribe(subscriber: EventSubscriber): () => void {
+    this.subscribers.add(subscriber);
+    return () => {
+      this.subscribers.delete(subscriber);
+    };
+  }
+
+  on<K extends DomainEventType>(
+    type: K,
+    listener: (payload: EventPayload<K>, event: DomainEvent<K>) => void | Promise<void>,
+  ): () => void {
+    const wrapper: EventSubscriber = (event) => {
+      if (event.type === type) {
+        return listener(event.payload as EventPayload<K>, event as DomainEvent<K>);
+      }
+      return undefined;
+    };
+    return this.subscribe(wrapper);
+  }
+
+  emit<K extends DomainEventType>(type: K, payload: EventPayload<K>): void {
+    const event = {
+      type,
+      payload,
+      emittedAt: Date.now(),
+    } as DomainEvent;
+
+    const snapshot = Array.from(this.subscribers);
+    for (const subscriber of snapshot) {
+      if (!this.subscribers.has(subscriber)) {
+        continue;
+      }
+      try {
+        const result = subscriber(event);
+        if (result && typeof (result as Promise<void>).then === 'function') {
+          void (result as Promise<void>).catch((err) => {
+            this.onError?.(err, event);
+          });
+        }
+      } catch (err) {
+        this.onError?.(err, event);
+      }
+    }
+  }
+
+  subscriberCount(): number {
+    return this.subscribers.size;
+  }
+
+  clear(): void {
+    this.subscribers.clear();
+  }
+}
