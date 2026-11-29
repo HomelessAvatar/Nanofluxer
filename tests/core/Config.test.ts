@@ -74,6 +74,26 @@ describe('Config', () => {
     }
   });
 
+  test('derives admin.cliOnly = false when config file sets admin.webEnabled = true', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'nanofluxer-cfg-admin-'));
+    try {
+      const tomlPath = join(dir, 'nanofluxer.toml');
+      writeFileSync(
+        tomlPath,
+        [
+          '[admin]',
+          'webEnabled = true',
+        ].join('\n'),
+        'utf8',
+      );
+      const cfg = loadConfig({ configPath: tomlPath }, {});
+      expect(cfg.admin.webEnabled).toBe(true);
+      expect(cfg.admin.cliOnly).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('rejects invalid config values via zod validation', () => {
     expect(() =>
       loadConfig({

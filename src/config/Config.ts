@@ -257,6 +257,10 @@ export function loadConfig(
   merged = deepMerge(merged, envConfig);
   merged = deepMerge(merged, explicitOverrides);
 
+  if (isPlainRecord(merged.admin) && typeof merged.admin.webEnabled === 'boolean' && merged.admin.cliOnly === undefined) {
+    merged.admin = { ...merged.admin, cliOnly: !merged.admin.webEnabled };
+  }
+
   const parsed = AppConfigSchema.parse(merged);
   if (overrideFields.admin?.webEnabled !== undefined && overrideFields.admin?.cliOnly === undefined) {
     parsed.admin.cliOnly = !parsed.admin.webEnabled;
