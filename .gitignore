@@ -1,0 +1,9 @@
+.worktrees/
+.superpowers/
+node_modules/
+dist/
+*.db
+*.db-wal
+*.db-shm
+.env
+*.log
