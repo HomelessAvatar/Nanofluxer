@@ -236,7 +236,21 @@ export class EphemeralStore {
     return result;
   }
 
+  peekRateLimit(key: string, limit: number, windowMs: number, cost = 1): RateLimitResult {
+    return this.evaluateRateLimit(key, limit, windowMs, cost, false);
+  }
+
   consumeRateLimit(key: string, limit: number, windowMs: number, cost = 1): RateLimitResult {
+    return this.evaluateRateLimit(key, limit, windowMs, cost, true);
+  }
+
+  private evaluateRateLimit(
+    key: string,
+    limit: number,
+    windowMs: number,
+    cost: number,
+    commit: boolean,
+  ): RateLimitResult {
     const timestamp = this.now();
     if (limit <= 0 || windowMs <= 0) {
       const waitMs = Math.max(1000, windowMs);
@@ -260,11 +274,13 @@ export class EphemeralStore {
     if (tokens >= cost) {
       const nextTokens = tokens - cost;
       const refillTimeMs = Math.ceil(((limit - nextTokens) / limit) * windowMs);
-      this.rateLimits.set(key, {
-        tokens: nextTokens,
-        lastRefillAt: timestamp,
-        expiresAt: timestamp + windowMs,
-      });
+      if (commit) {
+        this.rateLimits.set(key, {
+          tokens: nextTokens,
+          lastRefillAt: timestamp,
+          expiresAt: timestamp + windowMs,
+        });
+      }
       return {
         allowed: true,
         remaining: Math.floor(nextTokens),
@@ -276,11 +292,13 @@ export class EphemeralStore {
 
     const deficit = cost - tokens;
     const waitMs = Math.max(1, Math.ceil((deficit / limit) * windowMs));
-    this.rateLimits.set(key, {
-      tokens,
-      lastRefillAt: timestamp,
-      expiresAt: timestamp + windowMs,
-    });
+    if (commit) {
+      this.rateLimits.set(key, {
+        tokens,
+        lastRefillAt: timestamp,
+        expiresAt: timestamp + windowMs,
+      });
+    }
     return {
       allowed: false,
       remaining: 0,

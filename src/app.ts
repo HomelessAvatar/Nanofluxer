@@ -76,7 +76,7 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
     ssoProvider: deps.ssoProvider,
     pushConfigProvider: deps.pushConfigProvider,
   });
-  AuthController(routes, { authService });
+  AuthController(routes, { authService, config: deps.config });
   deps.registerRoutes?.(routes, { authService, emailDriver });
 
   const app = new Hono<AppEnv>({ strict: true });

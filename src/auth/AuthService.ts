@@ -6,6 +6,7 @@ import { APIErrorCodes } from '../core/Constants';
 import {
   BadRequestError,
   ForbiddenError,
+  RateLimitError,
   ValidationError,
 } from '../core/Errors';
 import type { SnowflakeGenerator } from '../core/Snowflake';
@@ -142,6 +143,8 @@ export interface AuthServiceDeps {
   snowflakes: SnowflakeGenerator;
   store: EphemeralStore;
   email: EmailDriver;
+  loginFailureLimit?: number;
+  loginFailureWindowMs?: number;
 }
 
 const BASE62_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
@@ -213,6 +216,8 @@ export class AuthService {
   private readonly snowflakes: SnowflakeGenerator;
   private readonly store: EphemeralStore;
   private readonly email: EmailDriver;
+  private readonly loginFailureLimit: number;
+  private readonly loginFailureWindowMs: number;
   private dummyHashPromise: Promise<string> | null = null;
 
   constructor(deps: AuthServiceDeps) {
@@ -221,6 +226,8 @@ export class AuthService {
     this.snowflakes = deps.snowflakes;
     this.store = deps.store;
     this.email = deps.email;
+    this.loginFailureLimit = deps.loginFailureLimit ?? LOGIN_FAILURE_LIMIT;
+    this.loginFailureWindowMs = deps.loginFailureWindowMs ?? LOGIN_FAILURE_WINDOW_MS;
   }
 
   private getDummyHash(): Promise<string> {
@@ -467,10 +474,10 @@ export class AuthService {
     const field: 'email' | 'login' = input.email !== undefined ? 'email' : 'login';
     const ipKey = `login:ip:${origin.ipAddress ?? 'unknown'}`;
 
-    const ipBucket = this.store.consumeRateLimit(ipKey, LOGIN_FAILURE_LIMIT, LOGIN_FAILURE_WINDOW_MS, 0);
+    const ipBucket = this.store.peekRateLimit(ipKey, this.loginFailureLimit, this.loginFailureWindowMs, 1);
     if (!ipBucket.allowed) {
-      throw new BadRequestError({
-        code: APIErrorCodes.RATE_LIMITED,
+      throw new RateLimitError({
+        retryAfterSeconds: ipBucket.retryAfterSeconds,
         message: 'Too many failed login attempts',
       });
     }
@@ -483,7 +490,7 @@ export class AuthService {
 
     if (!user || !user.password_hash) {
       await Bun.password.verify(input.password, await this.getDummyHash());
-      this.store.consumeRateLimit(ipKey, LOGIN_FAILURE_LIMIT, LOGIN_FAILURE_WINDOW_MS, 1);
+      this.store.consumeRateLimit(ipKey, this.loginFailureLimit, this.loginFailureWindowMs, 1);
       throw this.invalidCredentialsError(field);
     }
 
@@ -503,7 +510,7 @@ export class AuthService {
 
     const passwordMatches = await Bun.password.verify(input.password, user.password_hash);
     if (!passwordMatches) {
-      this.store.consumeRateLimit(ipKey, LOGIN_FAILURE_LIMIT, LOGIN_FAILURE_WINDOW_MS, 1);
+      this.store.consumeRateLimit(ipKey, this.loginFailureLimit, this.loginFailureWindowMs, 1);
       throw this.invalidCredentialsError(field);
     }
 

@@ -294,4 +294,112 @@ describe('EmailDriver', () => {
       server.stop(true);
     }
   });
+
+  test('SmtpEmailDriver rejects promptly without hanging on premature close during STARTTLS or secure TLS handshake', async () => {
+    const startTlsDropServer = Bun.listen({
+      hostname: '127.0.0.1',
+      port: 0,
+      socket: {
+        open(socket) {
+          socket.write('220 localhost ESMTP StartTlsDrop\r\n');
+        },
+        data(socket, chunk) {
+          const text = Buffer.from(chunk).toString('utf8');
+          if (text.toUpperCase().startsWith('EHLO ')) {
+            socket.write('250-localhost\r\n250 STARTTLS\r\n');
+          } else if (text.toUpperCase().startsWith('STARTTLS')) {
+            socket.write('220 Ready to start TLS\r\n');
+            // Drop TCP socket immediately before completing TLS handshake
+            socket.end();
+          }
+        },
+      },
+    });
+
+    const implicitTlsDropServer = Bun.listen({
+      hostname: '127.0.0.1',
+      port: 0,
+      socket: {
+        open(socket) {
+          // Close immediately on implicit TLS connection without sending TLS ServerHello
+          socket.end();
+        },
+        data() {
+          // Required by Bun.listen
+        },
+      },
+    });
+
+    try {
+      const startTlsDriver = new SmtpEmailDriver({
+        host: '127.0.0.1',
+        port: startTlsDropServer.port,
+        secure: false,
+        from: 'noreply@example.com',
+        rejectUnauthorized: false,
+        timeoutMs: 1000,
+      });
+
+      await expect(
+        startTlsDriver.send({ to: 'a@example.com', subject: 'Test', text: 'Body' }),
+      ).rejects.toThrow(/closed|TLS|handshake|error/i);
+
+      const implicitTlsDriver = new SmtpEmailDriver({
+        host: '127.0.0.1',
+        port: implicitTlsDropServer.port,
+        secure: true,
+        from: 'noreply@example.com',
+        rejectUnauthorized: false,
+        timeoutMs: 1000,
+      });
+
+      await expect(
+        implicitTlsDriver.send({ to: 'a@example.com', subject: 'Test', text: 'Body' }),
+      ).rejects.toThrow(/closed|TLS|handshake|error|ECONNRESET|reset/i);
+    } finally {
+      startTlsDropServer.stop(true);
+      implicitTlsDropServer.stop(true);
+    }
+  });
+
+  test('SmtpEmailDriver rejects promptly when socket drops mid-DATA write', async () => {
+    const midDataDropServer = Bun.listen({
+      hostname: '127.0.0.1',
+      port: 0,
+      socket: {
+        open(socket) {
+          socket.write('220 localhost ESMTP MidDataDrop\r\n');
+        },
+        data(socket, chunk) {
+          const text = Buffer.from(chunk).toString('utf8');
+          const upper = text.toUpperCase();
+          if (upper.startsWith('EHLO ')) socket.write('250 localhost\r\n');
+          else if (upper.startsWith('MAIL FROM:')) socket.write('250 Ok\r\n');
+          else if (upper.startsWith('RCPT TO:')) socket.write('250 Ok\r\n');
+          else if (upper === 'DATA\r\n') {
+            socket.write('354 Start mail input\r\n');
+          } else {
+            // Drop abruptly as message body starts arriving
+            socket.end();
+          }
+        },
+      },
+    });
+
+    try {
+      const driver = new SmtpEmailDriver({
+        host: '127.0.0.1',
+        port: midDataDropServer.port,
+        secure: false,
+        from: 'noreply@example.com',
+        timeoutMs: 1000,
+      });
+
+      await expect(
+        driver.send({ to: 'a@example.com', subject: 'Test', text: 'A'.repeat(4096) }),
+      ).rejects.toThrow(/closed|SMTP/i);
+    } finally {
+      midDataDropServer.stop(true);
+    }
+  });
 });

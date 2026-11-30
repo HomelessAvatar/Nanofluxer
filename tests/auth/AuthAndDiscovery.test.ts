@@ -2,10 +2,11 @@
 
 import { afterEach, describe, expect, test } from 'bun:test';
 import { createHttpApp } from '../../src/app';
+import { AuthService } from '../../src/auth/AuthService';
 import { loadConfig, type ConfigOverrides } from '../../src/config/Config';
 import { SnowflakeGenerator } from '../../src/core/Snowflake';
 import { openDatabase, type AppDatabase } from '../../src/db/Database';
-import type { EmailDriver, EmailMessage } from '../../src/email/EmailDriver';
+import { NoopEmailDriver, type EmailDriver, type EmailMessage } from '../../src/email/EmailDriver';
 import { EphemeralStore } from '../../src/runtime/EphemeralStore';
 
 class MemoryEmailDriver implements EmailDriver {
@@ -493,5 +494,127 @@ describe('Local Auth & /users/@me', () => {
     const missingRoute = await app.request('/v1/does-not-exist');
     expect(missingRoute.status).toBe(404);
     expect(await missingRoute.json()).toEqual({ code: 'NOT_FOUND', message: 'Not Found' });
+  });
+
+  test('triggers HTTP 429 RateLimitError with Retry-After after repeated failed logins and does not penalize first-try success', async () => {
+    const config = loadConfig({ server: { publicUrl: 'https://chat.example.com', trustProxy: true } });
+    const db = openDatabase(':memory:');
+    const snowflakes = new SnowflakeGenerator({ workerId: 1 });
+    const store = new EphemeralStore({ cleanupIntervalMs: 0 });
+    const email = new NoopEmailDriver();
+    const authService = new AuthService({
+      db,
+      config,
+      snowflakes,
+      store,
+      email,
+      loginFailureLimit: 3,
+      loginFailureWindowMs: 60_000,
+    });
+    const app = createHttpApp({ config, db, snowflakes, store, emailDriver: email, authService });
+    harnesses.push({ db, store, email: new MemoryEmailDriver(), app });
+
+    await app.request('/v1/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'ratelimit@example.com',
+        username: 'ratelimit',
+        password: 'correct-password-123',
+      }),
+    });
+
+    // Successful first-try login succeeds without triggering or blocking on rate limits
+    const okLogin = await app.request('/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.1' },
+      body: JSON.stringify({ email: 'ratelimit@example.com', password: 'correct-password-123' }),
+    });
+    expect(okLogin.status).toBe(200);
+    expect(store.peekRateLimit('login:ip:198.51.100.1', 3, 60_000, 1).remaining).toBe(2);
+
+    // Exhaust the 3-failure budget from the same IP
+    for (let i = 0; i < 3; i++) {
+      const failRes = await app.request('/v1/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.1' },
+        body: JSON.stringify({ email: 'ratelimit@example.com', password: 'wrong-password' }),
+      });
+      expect(failRes.status).toBe(400);
+    }
+
+    // 4th attempt (even with correct password) must be rejected with 429 RATE_LIMITED and Retry-After
+    const blockedRes = await app.request('/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.1' },
+      body: JSON.stringify({ email: 'ratelimit@example.com', password: 'correct-password-123' }),
+    });
+    expect(blockedRes.status).toBe(429);
+    expect(Number(blockedRes.headers.get('Retry-After'))).toBeGreaterThanOrEqual(1);
+    const blockedBody = (await blockedRes.json()) as { code: string; retry_after: number };
+    expect(blockedBody.code).toBe('RATE_LIMITED');
+    expect(blockedBody.retry_after).toBeGreaterThan(0);
+  });
+
+  test('ignores X-Forwarded-For and X-Real-IP when server.trustProxy is false', async () => {
+    const config = loadConfig({ server: { publicUrl: 'https://chat.example.com', trustProxy: false } });
+    const db = openDatabase(':memory:');
+    const snowflakes = new SnowflakeGenerator({ workerId: 1 });
+    const store = new EphemeralStore({ cleanupIntervalMs: 0 });
+    const email = new NoopEmailDriver();
+    const authService = new AuthService({
+      db,
+      config,
+      snowflakes,
+      store,
+      email,
+      loginFailureLimit: 2,
+      loginFailureWindowMs: 60_000,
+    });
+    const app = createHttpApp({ config, db, snowflakes, store, emailDriver: email, authService });
+    harnesses.push({ db, store, email: new MemoryEmailDriver(), app });
+
+    const regRes = await app.request('/v1/auth/register', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-For': '203.0.113.50',
+        'X-Real-IP': '203.0.113.51',
+      },
+      body: JSON.stringify({
+        email: 'noproxy@example.com',
+        username: 'noproxy',
+        password: 'correct-password-123',
+      }),
+    });
+    expect(regRes.status).toBe(200);
+
+    const sessionRow = db.sqlite
+      .query('SELECT ip_address FROM sessions ORDER BY created_at DESC LIMIT 1')
+      .get() as { ip_address: string | null };
+    expect(sessionRow.ip_address).toBeNull();
+
+    // Rotating spoofed X-Forwarded-For headers must NOT bypass login rate limit when trustProxy is false
+    for (let i = 0; i < 2; i++) {
+      const res = await app.request('/v1/auth/login', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Forwarded-For': `203.0.113.${100 + i}`,
+        },
+        body: JSON.stringify({ email: 'noproxy@example.com', password: 'wrong-password' }),
+      });
+      expect(res.status).toBe(400);
+    }
+
+    const blocked = await app.request('/v1/auth/login', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-For': '203.0.113.200',
+      },
+      body: JSON.stringify({ email: 'noproxy@example.com', password: 'correct-password-123' }),
+    });
+    expect(blocked.status).toBe(429);
   });
 });

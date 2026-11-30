@@ -186,6 +186,7 @@ function parseEhloCapabilities(lines: string[]): Set<string> {
 
 class SmtpConnection {
   private socket: Socket<undefined> | null = null;
+  private readonly replacedSockets = new WeakSet<Socket<undefined>>();
   private buffer = '';
   private pendingLines: string[] = [];
   private completedResponses: SmtpResponse[] = [];
@@ -194,10 +195,15 @@ class SmtpConnection {
     reject: (err: Error) => void;
     timer: ReturnType<typeof setTimeout>;
   } | null = null;
-  private drainWaiter: (() => void) | null = null;
+  private drainWaiter: {
+    resolve: () => void;
+    reject: (err: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  } | null = null;
   private handshakeWaiter: {
     resolve: () => void;
     reject: (err: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
   } | null = null;
   private closed = false;
   private fatalError: Error | null = null;
@@ -206,36 +212,42 @@ class SmtpConnection {
 
   private createHandler(): SocketHandler<undefined> {
     return {
-      data: (_socket, chunk) => {
+      data: (sock, chunk) => {
+        if (this.replacedSockets.has(sock)) return;
         this.onData(Buffer.from(chunk).toString('utf8'));
       },
-      drain: () => {
+      drain: (sock) => {
+        if (this.replacedSockets.has(sock)) return;
         const waiter = this.drainWaiter;
         this.drainWaiter = null;
-        waiter?.();
+        if (waiter) {
+          clearTimeout(waiter.timer);
+          waiter.resolve();
+        }
       },
-      handshake: (_socket, success, authorizationError) => {
+      handshake: (sock, success, authorizationError) => {
+        if (this.replacedSockets.has(sock)) return;
         const waiter = this.handshakeWaiter;
         this.handshakeWaiter = null;
         if (!waiter) return;
+        clearTimeout(waiter.timer);
         if (!success || authorizationError) {
           waiter.reject(authorizationError ?? new Error('SMTP TLS handshake failed'));
         } else {
           waiter.resolve();
         }
       },
-      error: (_socket, err) => {
+      error: (sock, err) => {
+        if (this.replacedSockets.has(sock)) return;
         this.fail(err);
       },
-      close: (_socket, err) => {
+      close: (sock, err) => {
+        if (this.replacedSockets.has(sock)) return;
         this.closed = true;
-        if (err) {
-          this.fail(err);
-        } else if (this.waiter) {
-          this.fail(new Error('SMTP connection closed unexpectedly'));
-        }
+        this.fail(err ?? new Error('SMTP connection closed unexpectedly'));
       },
-      timeout: () => {
+      timeout: (sock) => {
+        if (this.replacedSockets.has(sock)) return;
         this.fail(new Error('SMTP socket timed out'));
       },
     };
@@ -251,15 +263,21 @@ class SmtpConnection {
   }
 
   async upgradeTls(host: string, rejectUnauthorized: boolean): Promise<void> {
-    if (!this.socket) {
+    if (!this.socket || this.closed) {
       throw new Error('Cannot upgrade closed SMTP socket');
     }
+    const previousSocket = this.socket;
+    this.replacedSockets.add(previousSocket);
     this.buffer = '';
     this.pendingLines = [];
     const handshakePromise = new Promise<void>((resolve, reject) => {
-      this.handshakeWaiter = { resolve, reject };
+      const timer = setTimeout(() => {
+        this.handshakeWaiter = null;
+        reject(new Error(`SMTP TLS handshake timed out after ${this.timeoutMs}ms`));
+      }, this.timeoutMs);
+      this.handshakeWaiter = { resolve, reject, timer };
     });
-    const [_raw, tlsSocket] = this.socket.upgradeTLS({
+    const [_raw, tlsSocket] = previousSocket.upgradeTLS({
       tls: { serverName: host, rejectUnauthorized },
       socket: this.createHandler(),
     });
@@ -276,8 +294,15 @@ class SmtpConnection {
       reject(err);
     }
     if (this.handshakeWaiter) {
-      const { reject } = this.handshakeWaiter;
+      const { reject, timer } = this.handshakeWaiter;
       this.handshakeWaiter = null;
+      clearTimeout(timer);
+      reject(err);
+    }
+    if (this.drainWaiter) {
+      const { reject, timer } = this.drainWaiter;
+      this.drainWaiter = null;
+      clearTimeout(timer);
       reject(err);
     }
   }
@@ -337,17 +362,27 @@ class SmtpConnection {
 
   async writeAll(payload: string): Promise<void> {
     if (!this.socket || this.closed) {
-      throw new Error('SMTP socket is not writable');
+      throw this.fatalError ?? new Error('SMTP socket is not writable');
     }
     const bytes = Buffer.from(payload, 'utf8');
     let offset = 0;
     while (offset < bytes.length) {
+      if (!this.socket || this.closed) {
+        throw this.fatalError ?? new Error('SMTP connection closed mid-write');
+      }
       const written = this.socket.write(bytes.subarray(offset));
+      if (written < 0) {
+        throw new Error('SMTP socket write failed');
+      }
       if (written > 0) {
         offset += written;
       } else {
-        await new Promise<void>((resolve) => {
-          this.drainWaiter = resolve;
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            this.drainWaiter = null;
+            reject(new Error(`SMTP write timed out after ${this.timeoutMs}ms`));
+          }, this.timeoutMs);
+          this.drainWaiter = { resolve, reject, timer };
         });
       }
     }
@@ -365,8 +400,17 @@ class SmtpConnection {
       clearTimeout(this.waiter.timer);
       this.waiter = null;
     }
-    this.socket?.end();
+    if (this.handshakeWaiter) {
+      clearTimeout(this.handshakeWaiter.timer);
+      this.handshakeWaiter = null;
+    }
+    if (this.drainWaiter) {
+      clearTimeout(this.drainWaiter.timer);
+      this.drainWaiter = null;
+    }
+    const active = this.socket;
     this.socket = null;
+    active?.end();
   }
 }
 

@@ -2,6 +2,7 @@
 
 import type { Context, Hono } from 'hono';
 import { z } from 'zod';
+import type { AppConfig } from '../config/Config';
 import { APIErrorCodes } from '../core/Constants';
 import { BadRequestError, ValidationError } from '../core/Errors';
 import { type AppEnv, requireAuth } from './AuthMiddleware';
@@ -74,30 +75,33 @@ async function parseJsonBody<T extends z.ZodTypeAny>(ctx: Context<AppEnv>, schem
   return parsed.data;
 }
 
-function resolveOrigin(ctx: Context<AppEnv>): SessionOrigin {
-  const forwardedFor = ctx.req.header('x-forwarded-for');
-  const ipAddress = forwardedFor?.split(',')[0]?.trim() || ctx.req.header('x-real-ip') || null;
+function resolveOrigin(ctx: Context<AppEnv>, trustProxy: boolean): SessionOrigin {
+  const ipAddress = trustProxy
+    ? ctx.req.header('x-forwarded-for')?.split(',')[0]?.trim() || ctx.req.header('x-real-ip')?.trim() || null
+    : null;
   const userAgent = ctx.req.header('user-agent')?.trim() || null;
   return { ipAddress, userAgent };
 }
 
 export interface AuthControllerDeps {
   authService: AuthService;
+  config: AppConfig;
 }
 
 /** Registers local authentication and current-user (`/users/@me`) endpoints on the Hono router. */
 export function AuthController(app: Hono<AppEnv>, deps: AuthControllerDeps): void {
-  const { authService } = deps;
+  const { authService, config } = deps;
+  const trustProxy = config.server.trustProxy;
 
   app.post('/auth/register', async (ctx) => {
     const body = await parseJsonBody(ctx, RegisterBodySchema);
-    const result = await authService.register(body, resolveOrigin(ctx));
+    const result = await authService.register(body, resolveOrigin(ctx, trustProxy));
     return ctx.json(result);
   });
 
   app.post('/auth/login', async (ctx) => {
     const body = await parseJsonBody(ctx, LoginBodySchema);
-    const result = await authService.login(body, resolveOrigin(ctx));
+    const result = await authService.login(body, resolveOrigin(ctx, trustProxy));
     return ctx.json(result);
   });
 
@@ -134,7 +138,7 @@ export function AuthController(app: Hono<AppEnv>, deps: AuthControllerDeps): voi
 
   app.post('/auth/reset', async (ctx) => {
     const body = await parseJsonBody(ctx, ResetPasswordBodySchema);
-    const result = await authService.resetPassword(body.token, body.password, resolveOrigin(ctx));
+    const result = await authService.resetPassword(body.token, body.password, resolveOrigin(ctx, trustProxy));
     return ctx.json(result);
   });
 
