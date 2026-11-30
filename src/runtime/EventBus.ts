@@ -48,6 +48,13 @@ export interface DomainEventMap {
     guild_id?: string | null;
     [key: string]: unknown;
   };
+  MESSAGE_REACTION_REMOVE_EMOJI: {
+    channel_id: string;
+    message_id: string;
+    guild_id?: string | null;
+    emoji: { id: string | null; name: string | null };
+    [key: string]: unknown;
+  };
   CHANNEL_CREATE: {
     id: string;
     type: number;

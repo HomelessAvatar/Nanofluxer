@@ -18,8 +18,12 @@ import {
   type PushConfigProviderHook,
   type SsoProviderHook,
 } from './instance/InstanceController';
+import { MessageController } from './message/MessageController';
+import { MessageService } from './message/MessageService';
 import type { EphemeralStore } from './runtime/EphemeralStore';
 import type { EventBus } from './runtime/EventBus';
+import { SearchController } from './search/SearchController';
+import { SearchService } from './search/SearchService';
 
 export interface HttpAppDeps {
   config: AppConfig;
@@ -31,11 +35,19 @@ export interface HttpAppDeps {
   authService?: AuthService;
   oidcService?: OidcService;
   guildService?: GuildService;
+  messageService?: MessageService;
+  searchService?: SearchService;
   ssoProvider?: SsoProviderHook;
   pushConfigProvider?: PushConfigProviderHook;
   registerRoutes?: (
     routes: Hono<AppEnv>,
-    context: { authService: AuthService; emailDriver: EmailDriver; guildService: GuildService },
+    context: {
+      authService: AuthService;
+      emailDriver: EmailDriver;
+      guildService: GuildService;
+      messageService: MessageService;
+      searchService: SearchService;
+    },
   ) => void;
 }
 
@@ -67,6 +79,19 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
       db: deps.db,
       snowflakes: deps.snowflakes,
       bus: deps.bus,
+    });
+  const messageService =
+    deps.messageService ??
+    new MessageService({
+      db: deps.db,
+      snowflakes: deps.snowflakes,
+      store: deps.store,
+      bus: deps.bus,
+    });
+  const searchService =
+    deps.searchService ??
+    new SearchService({
+      db: deps.db,
     });
 
   const routes = new Hono<AppEnv>({ strict: true });
@@ -103,7 +128,9 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
   });
   AuthController(routes, { authService, oidcService, config: deps.config });
   GuildController(routes, { guildService });
-  deps.registerRoutes?.(routes, { authService, emailDriver, guildService });
+  MessageController(routes, { messageService });
+  SearchController(routes, { searchService });
+  deps.registerRoutes?.(routes, { authService, emailDriver, guildService, messageService, searchService });
 
   const app = new Hono<AppEnv>({ strict: true });
   app.onError(errorHandler);

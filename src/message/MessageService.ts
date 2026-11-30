@@ -1,0 +1,1533 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+import type { UserPartialResponse } from '../auth/AuthService';
+import {
+  APIErrorCodes,
+  ChannelTypes,
+  MessageTypes,
+  PermissionBits,
+  ReadStateFlags,
+  SENDABLE_MESSAGE_FLAGS,
+  TEXT_BASED_CHANNEL_TYPES,
+  THREAD_CHANNEL_TYPES,
+} from '../core/Constants';
+import {
+  BadRequestError,
+  ForbiddenError,
+  MissingAccessError,
+  MissingPermissionsError,
+  NotFoundError,
+  RateLimitError,
+} from '../core/Errors';
+import { compareSnowflakes, type SnowflakeGenerator } from '../core/Snowflake';
+import type { AppDatabase } from '../db/Database';
+import {
+  assertThreadAllowed,
+  canViewThread,
+  computeChannelPermissions,
+  hasPermission,
+  isMemberTimedOut,
+  isThreadModerator,
+  type ThreadActorContext,
+} from '../permissions/Permissions';
+import type { EphemeralStore } from '../runtime/EphemeralStore';
+import type { EventBus } from '../runtime/EventBus';
+
+export interface MessageServiceDeps {
+  db: AppDatabase;
+  snowflakes: SnowflakeGenerator;
+  store: EphemeralStore;
+  bus?: EventBus;
+}
+
+export interface ChannelRow {
+  id: string;
+  type: number;
+  guild_id: string | null;
+  parent_id: string | null;
+  owner_id: string | null;
+  name: string | null;
+  topic: string | null;
+  position: number;
+  nsfw: number;
+  rate_limit_per_user: number;
+  flags: number;
+  last_message_id: string | null;
+  last_pin_timestamp: string | null;
+  icon_hash: string | null;
+  thread_metadata_json: string | null;
+  message_count: number;
+  member_count: number;
+  starter_message_id: string | null;
+  created_at: string;
+}
+
+export interface MessageRow {
+  id: string;
+  channel_id: string;
+  guild_id: string | null;
+  author_id: string | null;
+  webhook_id: string | null;
+  type: number;
+  content: string;
+  flags: number;
+  tts: number;
+  pinned: number;
+  mention_everyone: number;
+  mentions_json: string;
+  mention_roles_json: string;
+  embeds_json: string;
+  referenced_message_id: string | null;
+  message_reference_json: string | null;
+  thread_id: string | null;
+  edited_timestamp: string | null;
+  created_at: string;
+}
+
+interface UserRow {
+  id: string;
+  username: string;
+  discriminator: string;
+  global_name: string | null;
+  avatar_hash: string | null;
+  flags: number;
+  is_bot: number;
+}
+
+interface ReadStateRow {
+  user_id: string;
+  channel_id: string;
+  last_message_id: string | null;
+  mention_count: number;
+  flags: number;
+  last_viewed: number | null;
+  updated_at: string;
+}
+
+export interface AllowedMentionsInput {
+  parse?: Array<'roles' | 'users' | 'everyone'>;
+  users?: string[];
+  roles?: string[];
+  replied_user?: boolean;
+}
+
+export interface MessageReferenceInput {
+  message_id: string;
+  channel_id?: string;
+  guild_id?: string;
+  type?: number;
+}
+
+export interface SendMessageInput {
+  content?: string | null;
+  embeds?: unknown[];
+  message_reference?: MessageReferenceInput | null;
+  allowed_mentions?: AllowedMentionsInput | null;
+  flags?: number;
+  nonce?: string | null;
+  tts?: boolean;
+}
+
+export interface EditMessageInput {
+  content?: string | null;
+  embeds?: unknown[];
+  allowed_mentions?: AllowedMentionsInput | null;
+  flags?: number;
+}
+
+export interface ListMessagesQuery {
+  limit?: number;
+  before?: string;
+  after?: string;
+  around?: string;
+}
+
+export interface ReactionSummary {
+  emoji: { id: null; name: string };
+  count: number;
+  me: boolean;
+}
+
+export interface SerializedMessage {
+  id: string;
+  channel_id: string;
+  guild_id: string | null;
+  author: UserPartialResponse | null;
+  webhook_id?: string | null;
+  type: number;
+  content: string;
+  flags: number;
+  tts: boolean;
+  pinned: boolean;
+  mention_everyone: boolean;
+  mentions: UserPartialResponse[];
+  mention_roles: string[];
+  embeds: unknown[];
+  reactions: ReactionSummary[];
+  message_reference?: {
+    channel_id: string;
+    message_id: string;
+    guild_id: string | null;
+    type: number;
+  } | null;
+  referenced_message?: Omit<SerializedMessage, 'referenced_message'> | null;
+  nonce?: string | null;
+  timestamp: string;
+  edited_timestamp: string | null;
+}
+
+export interface ReadStateResponse {
+  id: string;
+  last_message_id: string | null;
+  mention_count: number;
+  flags: number;
+  last_pin_timestamp: string | null;
+}
+
+const MAX_MESSAGE_CONTENT_LENGTH = 4000;
+const MAX_REACTIONS_PER_MESSAGE = 20;
+const MAX_REACTION_USERS_LIMIT = 100;
+const DEFAULT_REACTION_USERS_LIMIT = 25;
+const USER_MENTION_RE = /<@!?(\d+)>/g;
+const ROLE_MENTION_RE = /<@&(\d+)>/g;
+
+const EMOJI_BASE =
+  '(?:[0-9#*]\\uFE0F?\\u20E3|\\p{Extended_Pictographic}(?:\\uFE0F|\\uFE0E)?(?:[\\u{1F3FB}-\\u{1F3FF}])?(?:\\u200D\\p{Extended_Pictographic}(?:\\uFE0F|\\uFE0E)?(?:[\\u{1F3FB}-\\u{1F3FF}])?)*|[\\u{1F1E6}-\\u{1F1FF}]{1,2})';
+const SINGLE_UNICODE_EMOJI_RE = new RegExp(`^${EMOJI_BASE}$`, 'u');
+const TAG_FLAG_RE = /^\u{1F3F4}[\u{E0061}-\u{E007A}]+\u{E007F}$/u;
+
+/** Returns true if `value` is a single valid Unicode emoji sequence. */
+export function isValidUnicodeEmoji(value: string): boolean {
+  if (!value || value.length > 64) return false;
+  return SINGLE_UNICODE_EMOJI_RE.test(value) || TAG_FLAG_RE.test(value);
+}
+
+/** Converts a SQLite timestamp or ISO string into an ISO 8601 UTC timestamp. */
+export function toIsoTimestamp(value: string | null | undefined): string {
+  if (!value) return new Date().toISOString();
+  if (value.includes('T') && (value.endsWith('Z') || /[+-]\d{2}:\d{2}$/.test(value))) {
+    return value;
+  }
+  const normalized = value.includes('T') ? value : `${value.replace(' ', 'T')}Z`;
+  const parsed = Date.parse(normalized);
+  return Number.isNaN(parsed) ? new Date().toISOString() : new Date(parsed).toISOString();
+}
+
+/** Parses JSON safely, returning `fallback` on empty or malformed input. */
+export function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export function isTextCapableChannelType(type: number): boolean {
+  return TEXT_BASED_CHANNEL_TYPES.has(type) || THREAD_CHANNEL_TYPES.has(type);
+}
+
+export function isPrivateChannelType(type: number): boolean {
+  return (
+    type === ChannelTypes.DM ||
+    type === ChannelTypes.GROUP_DM ||
+    type === ChannelTypes.DM_PERSONAL_NOTES
+  );
+}
+
+function toPartialUser(user: UserRow): UserPartialResponse {
+  return {
+    id: user.id,
+    username: user.username,
+    discriminator: user.discriminator,
+    global_name: user.global_name,
+    avatar: user.avatar_hash,
+    avatar_color: null,
+    ...(user.is_bot ? { bot: true } : {}),
+    flags: user.flags,
+  };
+}
+
+export function loadPartialUsersMap(db: AppDatabase, userIds: string[]): Map<string, UserPartialResponse> {
+  const map = new Map<string, UserPartialResponse>();
+  const unique = [...new Set(userIds.filter(Boolean))];
+  if (unique.length === 0) return map;
+  const placeholders = unique.map(() => '?').join(', ');
+  const rows = db.sqlite
+    .query(
+      `SELECT id, username, discriminator, global_name, avatar_hash, flags, is_bot FROM users WHERE id IN (${placeholders})`,
+    )
+    .all(...unique) as UserRow[];
+  for (const row of rows) {
+    map.set(row.id, toPartialUser(row));
+  }
+  return map;
+}
+
+export function loadReactionsMap(
+  db: AppDatabase,
+  messageIds: string[],
+  viewerUserId?: string,
+): Map<string, ReactionSummary[]> {
+  const result = new Map<string, ReactionSummary[]>();
+  const unique = [...new Set(messageIds)];
+  if (unique.length === 0) return result;
+
+  const placeholders = unique.map(() => '?').join(', ');
+  const rows = db.sqlite
+    .query(
+      `SELECT message_id, emoji, COUNT(*) AS count,
+              MAX(CASE WHEN user_id = ? THEN 1 ELSE 0 END) AS me
+       FROM reactions
+       WHERE message_id IN (${placeholders})
+       GROUP BY message_id, emoji
+       ORDER BY MIN(rowid) ASC`,
+    )
+    .all(viewerUserId ?? '', ...unique) as Array<{
+    message_id: string;
+    emoji: string;
+    count: number;
+    me: number;
+  }>;
+
+  for (const row of rows) {
+    let list = result.get(row.message_id);
+    if (!list) {
+      list = [];
+      result.set(row.message_id, list);
+    }
+    list.push({
+      emoji: { id: null, name: row.emoji },
+      count: row.count,
+      me: Boolean(row.me),
+    });
+  }
+  return result;
+}
+
+/** Batch-serializes message rows including authors, mentions, reactions, and optional referenced messages. */
+export function serializeMessageRows(
+  db: AppDatabase,
+  rows: MessageRow[],
+  options: { viewerUserId?: string; includeReferenced?: boolean } = {},
+): SerializedMessage[] {
+  if (rows.length === 0) return [];
+
+  const includeReferenced = options.includeReferenced !== false;
+  const refIds = includeReferenced
+    ? [...new Set(rows.map((r) => r.referenced_message_id).filter((id): id is string => Boolean(id)))]
+    : [];
+
+  const refMap = new Map<string, MessageRow>();
+  if (refIds.length > 0) {
+    const placeholders = refIds.map(() => '?').join(', ');
+    const refRows = db.sqlite
+      .query(`SELECT * FROM messages WHERE id IN (${placeholders})`)
+      .all(...refIds) as MessageRow[];
+    for (const ref of refRows) {
+      refMap.set(ref.id, ref);
+    }
+  }
+
+  const allRows = [...rows, ...refMap.values()];
+  const userIds: string[] = [];
+  for (const row of allRows) {
+    if (row.author_id) userIds.push(row.author_id);
+    const mentions = safeJsonParse<string[]>(row.mentions_json, []);
+    for (const m of mentions) {
+      if (typeof m === 'string') userIds.push(m);
+    }
+  }
+
+  const userMap = loadPartialUsersMap(db, userIds);
+  const reactionsMap = loadReactionsMap(
+    db,
+    allRows.map((r) => r.id),
+    options.viewerUserId,
+  );
+
+  const toBase = (row: MessageRow): Omit<SerializedMessage, 'referenced_message'> => {
+    const mentionIds = safeJsonParse<string[]>(row.mentions_json, []);
+    const mentionUsers = mentionIds
+      .map((id) => userMap.get(id))
+      .filter((u): u is UserPartialResponse => Boolean(u));
+    const parsedRef = safeJsonParse<{
+      channel_id: string;
+      message_id: string;
+      guild_id: string | null;
+      type: number;
+    } | null>(row.message_reference_json, null);
+
+    return {
+      id: row.id,
+      channel_id: row.channel_id,
+      guild_id: row.guild_id,
+      author: row.author_id ? (userMap.get(row.author_id) ?? null) : null,
+      ...(row.webhook_id ? { webhook_id: row.webhook_id } : {}),
+      type: row.type,
+      content: row.content,
+      flags: row.flags,
+      tts: Boolean(row.tts),
+      pinned: Boolean(row.pinned),
+      mention_everyone: Boolean(row.mention_everyone),
+      mentions: mentionUsers,
+      mention_roles: safeJsonParse<string[]>(row.mention_roles_json, []),
+      embeds: safeJsonParse<unknown[]>(row.embeds_json, []),
+      reactions: reactionsMap.get(row.id) ?? [],
+      ...(parsedRef ? { message_reference: parsedRef } : {}),
+      timestamp: toIsoTimestamp(row.created_at),
+      edited_timestamp: row.edited_timestamp ? toIsoTimestamp(row.edited_timestamp) : null,
+    };
+  };
+
+  return rows.map((row) => {
+    const base = toBase(row);
+    if (!includeReferenced || !row.referenced_message_id) {
+      return base;
+    }
+    const refRow = refMap.get(row.referenced_message_id);
+    return {
+      ...base,
+      referenced_message: refRow ? toBase(refRow) : null,
+    };
+  });
+}
+
+export interface ChannelAccessInfo {
+  channel: ChannelRow;
+  isGuild: boolean;
+  permissions: bigint;
+  isOwner: boolean;
+  timedOut: boolean;
+  isThread: boolean;
+  threadArchived: boolean;
+  threadLocked: boolean;
+  isThreadModerator: boolean;
+}
+
+/** Resolves channel access for `userId`, enforcing DM membership or guild `VIEW_CHANNEL` / private-thread access. */
+export function resolveChannelAccess(
+  db: AppDatabase,
+  channelId: string,
+  userId: string,
+  options: { requireTextCapable?: boolean } = {},
+): ChannelAccessInfo {
+  const channel = db.sqlite.query('SELECT * FROM channels WHERE id = ?').get(channelId) as ChannelRow | null;
+  if (!channel) {
+    throw new NotFoundError({ code: APIErrorCodes.UNKNOWN_CHANNEL, message: 'Unknown channel' });
+  }
+
+  if (options.requireTextCapable && !isTextCapableChannelType(channel.type)) {
+    throw new BadRequestError({
+      code: APIErrorCodes.CANNOT_SEND_MESSAGES_IN_NON_TEXT_CHANNEL,
+      message: 'Cannot send messages in a non-text channel',
+    });
+  }
+
+  if (isPrivateChannelType(channel.type) || channel.guild_id === null) {
+    const isRecipient = Boolean(
+      db.sqlite
+        .query('SELECT 1 FROM dm_recipients WHERE channel_id = ? AND user_id = ?')
+        .get(channel.id, userId),
+    );
+    const isPersonalOwner = channel.type === ChannelTypes.DM_PERSONAL_NOTES && channel.owner_id === userId;
+    if (!isRecipient && !isPersonalOwner) {
+      throw new MissingAccessError();
+    }
+    return {
+      channel,
+      isGuild: false,
+      permissions: 0n,
+      isOwner: false,
+      timedOut: false,
+      isThread: false,
+      threadArchived: false,
+      threadLocked: false,
+      isThreadModerator: false,
+    };
+  }
+
+  const guild = db.sqlite.query('SELECT owner_id FROM guilds WHERE id = ?').get(channel.guild_id) as {
+    owner_id: string;
+  } | null;
+  if (!guild) {
+    throw new NotFoundError({ code: APIErrorCodes.UNKNOWN_CHANNEL, message: 'Unknown channel' });
+  }
+
+  const isOwner = guild.owner_id === userId;
+  const permissions = computeChannelPermissions(db, channel.guild_id, channel.id, userId);
+  const timedOut = isMemberTimedOut(db, channel.guild_id, userId);
+  const isThread = THREAD_CHANNEL_TYPES.has(channel.type);
+
+  if (isThread) {
+    const meta = safeJsonParse<{ archived?: boolean; locked?: boolean; invitable?: boolean }>(
+      channel.thread_metadata_json,
+      {},
+    );
+    const isMember = Boolean(
+      db.sqlite
+        .query('SELECT 1 FROM thread_members WHERE thread_id = ? AND user_id = ?')
+        .get(channel.id, userId),
+    );
+    const parentPerms = channel.parent_id
+      ? computeChannelPermissions(db, channel.guild_id, channel.parent_id, userId)
+      : permissions;
+    const ctx: ThreadActorContext = {
+      permissions: parentPerms,
+      isOwner,
+      timedOut,
+      isThreadOwner: channel.owner_id === userId,
+      isMember,
+      thread: {
+        type: channel.type,
+        archived: Boolean(meta.archived),
+        locked: Boolean(meta.locked),
+        invitable: meta.invitable ?? true,
+      },
+    };
+    assertThreadAllowed(canViewThread(ctx));
+    return {
+      channel,
+      isGuild: true,
+      permissions,
+      isOwner,
+      timedOut,
+      isThread: true,
+      threadArchived: Boolean(meta.archived),
+      threadLocked: Boolean(meta.locked),
+      isThreadModerator: isThreadModerator(parentPerms, { isOwner, timedOut }),
+    };
+  }
+
+  if (!isOwner && !hasPermission(permissions, PermissionBits.VIEW_CHANNEL)) {
+    throw new MissingAccessError();
+  }
+
+  return {
+    channel,
+    isGuild: true,
+    permissions,
+    isOwner,
+    timedOut,
+    isThread: false,
+    threadArchived: false,
+    threadLocked: false,
+    isThreadModerator: false,
+  };
+}
+
+function assertNotTimedOut(access: ChannelAccessInfo): void {
+  if (access.isGuild && access.timedOut && !access.isOwner && !hasPermission(access.permissions, PermissionBits.ADMINISTRATOR)) {
+    throw new ForbiddenError({
+      code: APIErrorCodes.COMMUNICATION_DISABLED,
+      message: 'You are timed out in this guild',
+    });
+  }
+}
+
+function assertThreadMutable(access: ChannelAccessInfo): void {
+  if (!access.isThread) return;
+  if (access.threadLocked && !access.isThreadModerator) {
+    throw new BadRequestError({
+      code: APIErrorCodes.THREAD_LOCKED,
+      message: 'Thread is locked',
+    });
+  }
+  if (access.threadArchived && !access.isThreadModerator) {
+    throw new BadRequestError({
+      code: APIErrorCodes.THREAD_ARCHIVED,
+      message: 'Thread is archived',
+    });
+  }
+}
+
+function extractMentions(
+  content: string,
+  allowedMentions: AllowedMentionsInput | null | undefined,
+  canMentionEveryone: boolean,
+  repliedAuthorId: string | null,
+): { mentionEveryone: boolean; userIds: string[]; roleIds: string[] } {
+  const hasExplicitConfig = allowedMentions != null;
+  const parseModes = allowedMentions?.parse;
+  const allowUserParse = !hasExplicitConfig
+    ? true
+    : parseModes !== undefined
+      ? parseModes.includes('users')
+      : allowedMentions.users === undefined;
+  const allowRoleParse = !hasExplicitConfig
+    ? true
+    : parseModes !== undefined
+      ? parseModes.includes('roles')
+      : allowedMentions.roles === undefined;
+  const allowEveryoneParse = !hasExplicitConfig
+    ? true
+    : parseModes !== undefined
+      ? parseModes.includes('everyone')
+      : false;
+
+  const parsedUserIds = new Set<string>();
+  for (const match of content.matchAll(USER_MENTION_RE)) {
+    if (match[1]) parsedUserIds.add(match[1]);
+  }
+
+  const userSet = new Set<string>();
+  if (allowUserParse) {
+    for (const id of parsedUserIds) userSet.add(id);
+  } else if (allowedMentions?.users) {
+    for (const id of allowedMentions.users) {
+      if (parsedUserIds.has(id)) userSet.add(id);
+    }
+  }
+  if (repliedAuthorId && allowedMentions?.replied_user !== false) {
+    userSet.add(repliedAuthorId);
+  }
+
+  const parsedRoleIds = new Set<string>();
+  for (const match of content.matchAll(ROLE_MENTION_RE)) {
+    if (match[1]) parsedRoleIds.add(match[1]);
+  }
+
+  const roleSet = new Set<string>();
+  if (allowRoleParse) {
+    for (const id of parsedRoleIds) roleSet.add(id);
+  } else if (allowedMentions?.roles) {
+    for (const id of allowedMentions.roles) {
+      if (parsedRoleIds.has(id)) roleSet.add(id);
+    }
+  }
+
+  const hasEveryoneToken = /(?:^|\s)@(?:everyone|here)(?:\s|$|[.,!?])/.test(content);
+  const mentionEveryone = canMentionEveryone && allowEveryoneParse && hasEveryoneToken;
+
+  return {
+    mentionEveryone,
+    userIds: [...userSet],
+    roleIds: [...roleSet],
+  };
+}
+
+/** Domain service managing channel messages, slowmode, Unicode reactions, pins, typing, and read states. */
+export class MessageService {
+  private readonly db: AppDatabase;
+  private readonly snowflakes: SnowflakeGenerator;
+  private readonly store: EphemeralStore;
+  private readonly bus?: EventBus;
+
+  constructor(deps: MessageServiceDeps) {
+    this.db = deps.db;
+    this.snowflakes = deps.snowflakes;
+    this.store = deps.store;
+    this.bus = deps.bus;
+  }
+
+  private getMessageRowOrThrow(channelId: string, messageId: string): MessageRow {
+    const row = this.db.sqlite
+      .query('SELECT * FROM messages WHERE channel_id = ? AND id = ?')
+      .get(channelId, messageId) as MessageRow | null;
+    if (!row) {
+      throw new NotFoundError({ code: APIErrorCodes.UNKNOWN_MESSAGE, message: 'Unknown message' });
+    }
+    return row;
+  }
+
+  private serializeSingle(row: MessageRow, viewerUserId?: string): SerializedMessage {
+    return serializeMessageRows(this.db, [row], { viewerUserId, includeReferenced: true })[0]!;
+  }
+
+  private assertCanReadHistory(access: ChannelAccessInfo): void {
+    if (!access.isGuild || access.isOwner) return;
+    if (!hasPermission(access.permissions, PermissionBits.READ_MESSAGE_HISTORY)) {
+      throw new MissingPermissionsError();
+    }
+  }
+
+  private canBypassSlowmode(access: ChannelAccessInfo): boolean {
+    if (!access.isGuild) return true;
+    if (access.isOwner) return true;
+    return (
+      hasPermission(access.permissions, PermissionBits.ADMINISTRATOR) ||
+      hasPermission(access.permissions, PermissionBits.MANAGE_CHANNELS) ||
+      hasPermission(access.permissions, PermissionBits.MANAGE_MESSAGES) ||
+      hasPermission(access.permissions, PermissionBits.BYPASS_SLOWMODE)
+    );
+  }
+
+  private checkSlowmode(access: ChannelAccessInfo, userId: string): void {
+    const rateLimit = access.channel.rate_limit_per_user;
+    if (!access.isGuild || rateLimit <= 0 || this.canBypassSlowmode(access)) {
+      return;
+    }
+    const result = this.store.consumeRateLimit(`slowmode:${access.channel.id}:${userId}`, 1, rateLimit * 1000);
+    if (!result.allowed) {
+      throw new RateLimitError({
+        code: APIErrorCodes.SLOWMODE_RATE_LIMITED,
+        message: 'This channel has slowmode enabled.',
+        retryAfterSeconds: result.retryAfterSeconds,
+      });
+    }
+  }
+
+  /** Sends a new message (or reply) to a guild text channel, thread, or DM. */
+  sendMessage(userId: string, channelId: string, input: SendMessageInput): SerializedMessage {
+    const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
+    assertNotTimedOut(access);
+    assertThreadMutable(access);
+
+    if (access.isGuild && !access.isOwner) {
+      if (!hasPermission(access.permissions, PermissionBits.SEND_MESSAGES)) {
+        throw new MissingPermissionsError();
+      }
+      if (input.embeds && input.embeds.length > 0 && !hasPermission(access.permissions, PermissionBits.EMBED_LINKS)) {
+        throw new MissingPermissionsError();
+      }
+    }
+
+    const rawContent = input.content ?? '';
+    const trimmedContent = rawContent.trim();
+    const embeds = Array.isArray(input.embeds) ? input.embeds : [];
+    if (!trimmedContent && embeds.length === 0) {
+      throw new BadRequestError({
+        code: APIErrorCodes.CANNOT_SEND_EMPTY_MESSAGE,
+        message: 'Cannot send an empty message',
+      });
+    }
+    if (rawContent.length > MAX_MESSAGE_CONTENT_LENGTH) {
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_FORM_BODY,
+        message: `Message content exceeds ${MAX_MESSAGE_CONTENT_LENGTH} characters`,
+      });
+    }
+
+    let messageType: number = MessageTypes.DEFAULT;
+    let referencedMessageId: string | null = null;
+    let messageReferenceJson: string | null = null;
+    let repliedAuthorId: string | null = null;
+
+    if (input.message_reference) {
+      const refTargetChannelId = input.message_reference.channel_id ?? channelId;
+      if (refTargetChannelId !== channelId) {
+        throw new BadRequestError({
+          code: APIErrorCodes.INVALID_REQUEST,
+          message: 'Reply reference must target a message in the same channel',
+        });
+      }
+      const refRow = this.db.sqlite
+        .query('SELECT id, author_id FROM messages WHERE channel_id = ? AND id = ?')
+        .get(channelId, input.message_reference.message_id) as { id: string; author_id: string | null } | null;
+      if (!refRow) {
+        throw new NotFoundError({ code: APIErrorCodes.UNKNOWN_MESSAGE, message: 'Referenced message not found' });
+      }
+      messageType = MessageTypes.REPLY;
+      referencedMessageId = refRow.id;
+      repliedAuthorId = refRow.author_id;
+      messageReferenceJson = JSON.stringify({
+        channel_id: channelId,
+        message_id: refRow.id,
+        guild_id: access.channel.guild_id,
+        type: input.message_reference.type ?? 0,
+      });
+    }
+
+    this.checkSlowmode(access, userId);
+
+    const canMentionEveryone =
+      !access.isGuild || access.isOwner || hasPermission(access.permissions, PermissionBits.MENTION_EVERYONE);
+    const mentions = extractMentions(rawContent, input.allowed_mentions, canMentionEveryone, repliedAuthorId);
+    const tts =
+      Boolean(input.tts) &&
+      (!access.isGuild || access.isOwner || hasPermission(access.permissions, PermissionBits.SEND_TTS_MESSAGES));
+    const flags = (input.flags ?? 0) & SENDABLE_MESSAGE_FLAGS;
+
+    const messageId = this.snowflakes.generateString();
+    const nowIso = new Date().toISOString();
+
+    this.db.writeTransaction(() => {
+      this.db.sqlite
+        .query(
+          `INSERT INTO messages (
+            id, channel_id, guild_id, author_id, type, content, flags, tts,
+            mention_everyone, mentions_json, mention_roles_json, embeds_json,
+            referenced_message_id, message_reference_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          messageId,
+          channelId,
+          access.channel.guild_id,
+          userId,
+          messageType,
+          rawContent,
+          flags,
+          tts ? 1 : 0,
+          mentions.mentionEveryone ? 1 : 0,
+          JSON.stringify(mentions.userIds),
+          JSON.stringify(mentions.roleIds),
+          JSON.stringify(embeds),
+          referencedMessageId,
+          messageReferenceJson,
+          nowIso,
+        );
+
+      if (access.isThread) {
+        this.db.sqlite
+          .query('UPDATE channels SET last_message_id = ?, message_count = message_count + 1 WHERE id = ?')
+          .run(messageId, channelId);
+      } else {
+        this.db.sqlite.query('UPDATE channels SET last_message_id = ? WHERE id = ?').run(messageId, channelId);
+      }
+
+      if (!access.isGuild) {
+        this.db.sqlite.query('UPDATE dm_recipients SET closed = 0 WHERE channel_id = ?').run(channelId);
+      }
+    });
+
+    this.store.clearTyping(channelId, userId);
+
+    const row = this.getMessageRowOrThrow(channelId, messageId);
+    const serialized = this.serializeSingle(row, userId);
+    if (input.nonce !== undefined && input.nonce !== null) {
+      serialized.nonce = input.nonce;
+    }
+
+    this.bus?.emit('MESSAGE_CREATE', {
+      ...serialized,
+      guild_id: access.channel.guild_id,
+    } as unknown as {
+      id: string;
+      channel_id: string;
+      guild_id: string | null;
+      content: string;
+      [key: string]: unknown;
+    });
+
+    return serialized;
+  }
+
+  /** Lists channel messages in reverse chronological order with Snowflake cursor pagination. */
+  listMessages(userId: string, channelId: string, query: ListMessagesQuery = {}): SerializedMessage[] {
+    const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
+    if (access.isGuild && !access.isOwner && !hasPermission(access.permissions, PermissionBits.READ_MESSAGE_HISTORY)) {
+      return [];
+    }
+
+    const limit = Math.max(1, Math.min(100, Math.trunc(query.limit ?? 50)));
+    let rows: MessageRow[];
+
+    if (query.around) {
+      const halfBefore = Math.floor(limit / 2);
+      const newerCountLimit = Math.max(0, halfBefore);
+      const newer = newerCountLimit > 0
+        ? (this.db.sqlite
+            .query(
+              `SELECT * FROM messages
+               WHERE channel_id = ? AND (LENGTH(id) > LENGTH(?) OR (LENGTH(id) = LENGTH(?) AND id > ?))
+               ORDER BY LENGTH(id) ASC, id ASC
+               LIMIT ?`,
+            )
+            .all(channelId, query.around, query.around, query.around, newerCountLimit) as MessageRow[])
+        : [];
+      const remaining = Math.max(1, limit - newer.length);
+      const olderOrEqual = this.db.sqlite
+        .query(
+          `SELECT * FROM messages
+           WHERE channel_id = ? AND (LENGTH(id) < LENGTH(?) OR (LENGTH(id) = LENGTH(?) AND id <= ?))
+           ORDER BY LENGTH(id) DESC, id DESC
+           LIMIT ?`,
+        )
+        .all(channelId, query.around, query.around, query.around, remaining) as MessageRow[];
+      rows = [...newer.reverse(), ...olderOrEqual];
+    } else if (query.after) {
+      const ascending = this.db.sqlite
+        .query(
+          `SELECT * FROM messages
+           WHERE channel_id = ? AND (LENGTH(id) > LENGTH(?) OR (LENGTH(id) = LENGTH(?) AND id > ?))
+           ORDER BY LENGTH(id) ASC, id ASC
+           LIMIT ?`,
+        )
+        .all(channelId, query.after, query.after, query.after, limit) as MessageRow[];
+      rows = ascending.reverse();
+    } else if (query.before) {
+      rows = this.db.sqlite
+        .query(
+          `SELECT * FROM messages
+           WHERE channel_id = ? AND (LENGTH(id) < LENGTH(?) OR (LENGTH(id) = LENGTH(?) AND id < ?))
+           ORDER BY LENGTH(id) DESC, id DESC
+           LIMIT ?`,
+        )
+        .all(channelId, query.before, query.before, query.before, limit) as MessageRow[];
+    } else {
+      rows = this.db.sqlite
+        .query(
+          `SELECT * FROM messages
+           WHERE channel_id = ?
+           ORDER BY LENGTH(id) DESC, id DESC
+           LIMIT ?`,
+        )
+        .all(channelId, limit) as MessageRow[];
+    }
+
+    return serializeMessageRows(this.db, rows, { viewerUserId: userId, includeReferenced: true });
+  }
+
+  /** Fetches a single message by ID after verifying channel access and history permissions. */
+  getMessage(userId: string, channelId: string, messageId: string): SerializedMessage {
+    const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
+    this.assertCanReadHistory(access);
+    const row = this.getMessageRowOrThrow(channelId, messageId);
+    return this.serializeSingle(row, userId);
+  }
+
+  /** Edits an existing message (only the author may modify content/embeds). */
+  editMessage(userId: string, channelId: string, messageId: string, input: EditMessageInput): SerializedMessage {
+    const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
+    assertThreadMutable(access);
+
+    const existing = this.getMessageRowOrThrow(channelId, messageId);
+    if (existing.type !== MessageTypes.DEFAULT && existing.type !== MessageTypes.REPLY) {
+      throw new ForbiddenError({
+        code: APIErrorCodes.FORBIDDEN,
+        message: 'Cannot edit a system message',
+      });
+    }
+
+    const isAuthor = existing.author_id === userId;
+    if (isAuthor) {
+      assertNotTimedOut(access);
+    } else {
+      const touchesContentOrEmbeds = input.content !== undefined || input.embeds !== undefined;
+      if (touchesContentOrEmbeds) {
+        throw new ForbiddenError({
+          code: APIErrorCodes.CANNOT_EDIT_OTHER_USER_MESSAGE,
+          message: 'Cannot edit a message authored by another user',
+        });
+      }
+      if (!access.isGuild || (!access.isOwner && !hasPermission(access.permissions, PermissionBits.MANAGE_MESSAGES))) {
+        throw new MissingPermissionsError();
+      }
+    }
+
+    const nextContent = input.content !== undefined ? (input.content ?? '') : existing.content;
+    const nextEmbeds = input.embeds !== undefined ? input.embeds : safeJsonParse<unknown[]>(existing.embeds_json, []);
+    if (!nextContent.trim() && nextEmbeds.length === 0) {
+      throw new BadRequestError({
+        code: APIErrorCodes.CANNOT_SEND_EMPTY_MESSAGE,
+        message: 'Cannot edit a message to be empty',
+      });
+    }
+    if (nextContent.length > MAX_MESSAGE_CONTENT_LENGTH) {
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_FORM_BODY,
+        message: `Message content exceeds ${MAX_MESSAGE_CONTENT_LENGTH} characters`,
+      });
+    }
+
+    const canMentionEveryone =
+      !access.isGuild || access.isOwner || hasPermission(access.permissions, PermissionBits.MENTION_EVERYONE);
+    const mentions =
+      input.content !== undefined || input.allowed_mentions !== undefined
+        ? extractMentions(nextContent, input.allowed_mentions, canMentionEveryone, null)
+        : null;
+
+    const nextFlags =
+      input.flags !== undefined
+        ? (existing.flags & ~SENDABLE_MESSAGE_FLAGS) | (input.flags & SENDABLE_MESSAGE_FLAGS)
+        : existing.flags;
+
+    const editedTimestamp =
+      input.content !== undefined || input.embeds !== undefined
+        ? new Date().toISOString()
+        : existing.edited_timestamp;
+
+    this.db.sqlite
+      .query(
+        `UPDATE messages
+         SET content = ?, embeds_json = ?, flags = ?,
+             mention_everyone = COALESCE(?, mention_everyone),
+             mentions_json = COALESCE(?, mentions_json),
+             mention_roles_json = COALESCE(?, mention_roles_json),
+             edited_timestamp = ?
+         WHERE id = ? AND channel_id = ?`,
+      )
+      .run(
+        nextContent,
+        JSON.stringify(nextEmbeds),
+        nextFlags,
+        mentions ? (mentions.mentionEveryone ? 1 : 0) : null,
+        mentions ? JSON.stringify(mentions.userIds) : null,
+        mentions ? JSON.stringify(mentions.roleIds) : null,
+        editedTimestamp,
+        messageId,
+        channelId,
+      );
+
+    const updated = this.getMessageRowOrThrow(channelId, messageId);
+    const serialized = this.serializeSingle(updated, userId);
+
+    this.bus?.emit('MESSAGE_UPDATE', {
+      ...serialized,
+      guild_id: access.channel.guild_id,
+    } as unknown as {
+      id: string;
+      channel_id: string;
+      guild_id?: string | null;
+      [key: string]: unknown;
+    });
+
+    return serialized;
+  }
+
+  /** Deletes a message (allowed for the message author or moderators with `MANAGE_MESSAGES`). */
+  deleteMessage(userId: string, channelId: string, messageId: string): void {
+    const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
+    assertThreadMutable(access);
+
+    const existing = this.getMessageRowOrThrow(channelId, messageId);
+    const isAuthor = existing.author_id === userId;
+    if (!isAuthor) {
+      if (!access.isGuild || (!access.isOwner && !hasPermission(access.permissions, PermissionBits.MANAGE_MESSAGES))) {
+        throw new MissingPermissionsError();
+      }
+    }
+
+    this.db.writeTransaction(() => {
+      this.db.sqlite.query('DELETE FROM messages WHERE id = ? AND channel_id = ?').run(messageId, channelId);
+
+      if (access.channel.last_message_id === messageId) {
+        const latest = this.db.sqlite
+          .query('SELECT id FROM messages WHERE channel_id = ? ORDER BY LENGTH(id) DESC, id DESC LIMIT 1')
+          .get(channelId) as { id: string } | null;
+        this.db.sqlite
+          .query('UPDATE channels SET last_message_id = ? WHERE id = ?')
+          .run(latest?.id ?? null, channelId);
+      }
+
+      if (access.isThread) {
+        this.db.sqlite
+          .query('UPDATE channels SET message_count = MAX(0, message_count - 1) WHERE id = ?')
+          .run(channelId);
+      }
+    });
+
+    this.bus?.emit('MESSAGE_DELETE', {
+      id: messageId,
+      channel_id: channelId,
+      guild_id: access.channel.guild_id,
+    });
+  }
+
+  /** Bulk-deletes multiple messages in a guild channel, requiring `MANAGE_MESSAGES`. */
+  bulkDeleteMessages(userId: string, channelId: string, messageIds: string[]): void {
+    const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
+    if (!access.isGuild) {
+      throw new BadRequestError({
+        code: APIErrorCodes.CANNOT_EXECUTE_ON_DM,
+        message: 'Cannot execute bulk delete on a DM channel',
+      });
+    }
+    if (!access.isOwner && !hasPermission(access.permissions, PermissionBits.MANAGE_MESSAGES)) {
+      throw new MissingPermissionsError();
+    }
+    assertThreadMutable(access);
+
+    const uniqueIds = [...new Set(messageIds)];
+    if (uniqueIds.length === 0 || uniqueIds.length > 100) {
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_FORM_BODY,
+        message: 'Between 1 and 100 message IDs are required',
+      });
+    }
+
+    const placeholders = uniqueIds.map(() => '?').join(', ');
+    const deletedCount = this.db.writeTransaction(() => {
+      const existing = this.db.sqlite
+        .query(`SELECT id FROM messages WHERE channel_id = ? AND id IN (${placeholders})`)
+        .all(channelId, ...uniqueIds) as Array<{ id: string }>;
+      if (existing.length === 0) return 0;
+
+      const existingIds = existing.map((r) => r.id);
+      const delPlaceholders = existingIds.map(() => '?').join(', ');
+      this.db.sqlite
+        .query(`DELETE FROM messages WHERE channel_id = ? AND id IN (${delPlaceholders})`)
+        .run(channelId, ...existingIds);
+
+      const latest = this.db.sqlite
+        .query('SELECT id FROM messages WHERE channel_id = ? ORDER BY LENGTH(id) DESC, id DESC LIMIT 1')
+        .get(channelId) as { id: string } | null;
+      this.db.sqlite
+        .query('UPDATE channels SET last_message_id = ? WHERE id = ?')
+        .run(latest?.id ?? null, channelId);
+
+      if (access.isThread) {
+        this.db.sqlite
+          .query('UPDATE channels SET message_count = MAX(0, message_count - ?) WHERE id = ?')
+          .run(existingIds.length, channelId);
+      }
+
+      return existingIds.length;
+    });
+
+    if (deletedCount > 0) {
+      this.bus?.emit('MESSAGE_DELETE_BULK', {
+        ids: uniqueIds,
+        channel_id: channelId,
+        guild_id: access.channel.guild_id,
+      });
+    }
+  }
+
+  private validateEmojiOrThrow(emoji: string): string {
+    if (!isValidUnicodeEmoji(emoji)) {
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_FORM_BODY,
+        message: 'Emoji must be a valid single Unicode emoji',
+      });
+    }
+    return emoji;
+  }
+
+  /** Toggles a Unicode reaction on a message for `userId`, returning whether it was added or removed. */
+  toggleReaction(
+    userId: string,
+    channelId: string,
+    messageId: string,
+    emoji: string,
+  ): { added: boolean } {
+    const validEmoji = this.validateEmojiOrThrow(emoji);
+    const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
+    this.assertCanReadHistory(access);
+    assertThreadMutable(access);
+    this.getMessageRowOrThrow(channelId, messageId);
+
+    const existing = this.db.sqlite
+      .query('SELECT 1 FROM reactions WHERE message_id = ? AND user_id = ? AND emoji = ?')
+      .get(messageId, userId, validEmoji);
+
+    if (existing) {
+      this.removeOwnReaction(userId, channelId, messageId, validEmoji);
+      return { added: false };
+    }
+    this.addReaction(userId, channelId, messageId, validEmoji);
+    return { added: true };
+  }
+
+  /** Adds a Unicode reaction for `userId` on a message (idempotent if already present). */
+  addReaction(userId: string, channelId: string, messageId: string, emoji: string): void {
+    const validEmoji = this.validateEmojiOrThrow(emoji);
+    const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
+    assertNotTimedOut(access);
+    assertThreadMutable(access);
+    this.assertCanReadHistory(access);
+    this.getMessageRowOrThrow(channelId, messageId);
+
+    const alreadyReacted = this.db.sqlite
+      .query('SELECT 1 FROM reactions WHERE message_id = ? AND user_id = ? AND emoji = ?')
+      .get(messageId, userId, validEmoji);
+    if (alreadyReacted) return;
+
+    const existingEmojiCount = (
+      this.db.sqlite
+        .query('SELECT COUNT(*) AS count FROM reactions WHERE message_id = ? AND emoji = ?')
+        .get(messageId, validEmoji) as { count: number }
+    ).count;
+
+    if (existingEmojiCount === 0 && access.isGuild && !access.isOwner) {
+      if (!hasPermission(access.permissions, PermissionBits.ADD_REACTIONS)) {
+        throw new MissingPermissionsError();
+      }
+      const distinctCount = (
+        this.db.sqlite
+          .query('SELECT COUNT(DISTINCT emoji) AS count FROM reactions WHERE message_id = ?')
+          .get(messageId) as { count: number }
+      ).count;
+      if (distinctCount >= MAX_REACTIONS_PER_MESSAGE) {
+        throw new BadRequestError({
+          code: APIErrorCodes.MAX_REACTIONS,
+          message: `Maximum number of reactions (${MAX_REACTIONS_PER_MESSAGE}) reached`,
+        });
+      }
+    }
+
+    this.db.sqlite
+      .query('INSERT OR IGNORE INTO reactions (message_id, user_id, emoji, created_at) VALUES (?, ?, ?, ?)')
+      .run(messageId, userId, validEmoji, new Date().toISOString());
+
+    this.bus?.emit('MESSAGE_REACTION_ADD', {
+      user_id: userId,
+      channel_id: channelId,
+      message_id: messageId,
+      guild_id: access.channel.guild_id,
+      emoji: { id: null, name: validEmoji },
+    });
+  }
+
+  /** Removes `userId`'s own Unicode reaction from a message. */
+  removeOwnReaction(userId: string, channelId: string, messageId: string, emoji: string): void {
+    const validEmoji = this.validateEmojiOrThrow(emoji);
+    const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
+    assertThreadMutable(access);
+    this.assertCanReadHistory(access);
+    this.getMessageRowOrThrow(channelId, messageId);
+
+    const res = this.db.sqlite
+      .query('DELETE FROM reactions WHERE message_id = ? AND user_id = ? AND emoji = ?')
+      .run(messageId, userId, validEmoji);
+    if (res.changes > 0) {
+      this.bus?.emit('MESSAGE_REACTION_REMOVE', {
+        user_id: userId,
+        channel_id: channelId,
+        message_id: messageId,
+        guild_id: access.channel.guild_id,
+        emoji: { id: null, name: validEmoji },
+      });
+    }
+  }
+
+  /** Removes a target user's reaction from a message (requires `MANAGE_MESSAGES` when targeting another user). */
+  removeUserReaction(
+    userId: string,
+    channelId: string,
+    messageId: string,
+    emoji: string,
+    targetUserId: string,
+  ): void {
+    if (targetUserId === userId) {
+      this.removeOwnReaction(userId, channelId, messageId, emoji);
+      return;
+    }
+    const validEmoji = this.validateEmojiOrThrow(emoji);
+    const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
+    assertThreadMutable(access);
+    if (!access.isGuild || (!access.isOwner && !hasPermission(access.permissions, PermissionBits.MANAGE_MESSAGES))) {
+      throw new MissingPermissionsError();
+    }
+    this.getMessageRowOrThrow(channelId, messageId);
+
+    const res = this.db.sqlite
+      .query('DELETE FROM reactions WHERE message_id = ? AND user_id = ? AND emoji = ?')
+      .run(messageId, targetUserId, validEmoji);
+    if (res.changes > 0) {
+      this.bus?.emit('MESSAGE_REACTION_REMOVE', {
+        user_id: targetUserId,
+        channel_id: channelId,
+        message_id: messageId,
+        guild_id: access.channel.guild_id,
+        emoji: { id: null, name: validEmoji },
+      });
+    }
+  }
+
+  /** Removes all reactions of a specific emoji from a message (requires `MANAGE_MESSAGES`). */
+  removeAllReactionsForEmoji(userId: string, channelId: string, messageId: string, emoji: string): void {
+    const validEmoji = this.validateEmojiOrThrow(emoji);
+    const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
+    assertThreadMutable(access);
+    if (!access.isGuild || (!access.isOwner && !hasPermission(access.permissions, PermissionBits.MANAGE_MESSAGES))) {
+      throw new MissingPermissionsError();
+    }
+    this.getMessageRowOrThrow(channelId, messageId);
+
+    const res = this.db.sqlite
+      .query('DELETE FROM reactions WHERE message_id = ? AND emoji = ?')
+      .run(messageId, validEmoji);
+    if (res.changes > 0) {
+      this.bus?.emit('MESSAGE_REACTION_REMOVE_EMOJI', {
+        channel_id: channelId,
+        message_id: messageId,
+        guild_id: access.channel.guild_id,
+        emoji: { id: null, name: validEmoji },
+      });
+    }
+  }
+
+  /** Removes all reactions from a message (requires `MANAGE_MESSAGES`). */
+  removeAllReactions(userId: string, channelId: string, messageId: string): void {
+    const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
+    assertThreadMutable(access);
+    if (!access.isGuild || (!access.isOwner && !hasPermission(access.permissions, PermissionBits.MANAGE_MESSAGES))) {
+      throw new MissingPermissionsError();
+    }
+    this.getMessageRowOrThrow(channelId, messageId);
+
+    const res = this.db.sqlite.query('DELETE FROM reactions WHERE message_id = ?').run(messageId);
+    if (res.changes > 0) {
+      this.bus?.emit('MESSAGE_REACTION_REMOVE_ALL', {
+        channel_id: channelId,
+        message_id: messageId,
+        guild_id: access.channel.guild_id,
+      });
+    }
+  }
+
+  /** Lists users who reacted to a message with a given Unicode emoji. */
+  listReactionUsers(
+    userId: string,
+    channelId: string,
+    messageId: string,
+    emoji: string,
+    options: { limit?: number; after?: string } = {},
+  ): { items: UserPartialResponse[]; has_more: boolean; next_after: string | null } {
+    const validEmoji = this.validateEmojiOrThrow(emoji);
+    const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
+    this.assertCanReadHistory(access);
+    this.getMessageRowOrThrow(channelId, messageId);
+
+    const limit = Math.max(1, Math.min(MAX_REACTION_USERS_LIMIT, Math.trunc(options.limit ?? DEFAULT_REACTION_USERS_LIMIT)));
+    const rows = options.after
+      ? (this.db.sqlite
+          .query(
+            `SELECT user_id FROM reactions
+             WHERE message_id = ? AND emoji = ?
+               AND (LENGTH(user_id) > LENGTH(?) OR (LENGTH(user_id) = LENGTH(?) AND user_id > ?))
+             ORDER BY LENGTH(user_id) ASC, user_id ASC
+             LIMIT ?`,
+          )
+          .all(messageId, validEmoji, options.after, options.after, options.after, limit + 1) as Array<{
+          user_id: string;
+        }>)
+      : (this.db.sqlite
+          .query(
+            `SELECT user_id FROM reactions
+             WHERE message_id = ? AND emoji = ?
+             ORDER BY LENGTH(user_id) ASC, user_id ASC
+             LIMIT ?`,
+          )
+          .all(messageId, validEmoji, limit + 1) as Array<{ user_id: string }>);
+
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const userMap = loadPartialUsersMap(
+      this.db,
+      pageRows.map((r) => r.user_id),
+    );
+    const items = pageRows
+      .map((r) => userMap.get(r.user_id))
+      .filter((u): u is UserPartialResponse => Boolean(u));
+
+    return {
+      items,
+      has_more: hasMore,
+      next_after: hasMore && pageRows.length > 0 ? pageRows[pageRows.length - 1]!.user_id : null,
+    };
+  }
+
+  /** Pins a message in a channel (requires `PIN_MESSAGES` in guild channels). */
+  pinMessage(userId: string, channelId: string, messageId: string): void {
+    const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
+    assertThreadMutable(access);
+    if (access.isGuild && !access.isOwner && !hasPermission(access.permissions, PermissionBits.PIN_MESSAGES)) {
+      throw new MissingPermissionsError();
+    }
+
+    const row = this.getMessageRowOrThrow(channelId, messageId);
+    if (row.type !== MessageTypes.DEFAULT && row.type !== MessageTypes.REPLY) {
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_REQUEST,
+        message: 'Cannot pin a system message',
+      });
+    }
+    if (row.pinned) return;
+
+    const nowIso = new Date().toISOString();
+    this.db.writeTransaction(() => {
+      this.db.sqlite.query('UPDATE messages SET pinned = 1 WHERE id = ? AND channel_id = ?').run(messageId, channelId);
+      this.db.sqlite.query('UPDATE channels SET last_pin_timestamp = ? WHERE id = ?').run(nowIso, channelId);
+    });
+
+    const updated = this.getMessageRowOrThrow(channelId, messageId);
+    this.bus?.emit('CHANNEL_PINS_UPDATE', {
+      channel_id: channelId,
+      guild_id: access.channel.guild_id,
+      last_pin_timestamp: nowIso,
+    });
+    this.bus?.emit('MESSAGE_UPDATE', {
+      ...this.serializeSingle(updated, userId),
+      guild_id: access.channel.guild_id,
+    } as unknown as {
+      id: string;
+      channel_id: string;
+      guild_id?: string | null;
+      [key: string]: unknown;
+    });
+  }
+
+  /** Unpins a message in a channel (requires `PIN_MESSAGES` in guild channels). */
+  unpinMessage(userId: string, channelId: string, messageId: string): void {
+    const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
+    assertThreadMutable(access);
+    if (access.isGuild && !access.isOwner && !hasPermission(access.permissions, PermissionBits.PIN_MESSAGES)) {
+      throw new MissingPermissionsError();
+    }
+
+    const row = this.getMessageRowOrThrow(channelId, messageId);
+    if (!row.pinned) return;
+
+    this.db.sqlite.query('UPDATE messages SET pinned = 0 WHERE id = ? AND channel_id = ?').run(messageId, channelId);
+
+    const updated = this.getMessageRowOrThrow(channelId, messageId);
+    this.bus?.emit('CHANNEL_PINS_UPDATE', {
+      channel_id: channelId,
+      guild_id: access.channel.guild_id,
+      last_pin_timestamp: access.channel.last_pin_timestamp ? toIsoTimestamp(access.channel.last_pin_timestamp) : null,
+    });
+    this.bus?.emit('MESSAGE_UPDATE', {
+      ...this.serializeSingle(updated, userId),
+      guild_id: access.channel.guild_id,
+    } as unknown as {
+      id: string;
+      channel_id: string;
+      guild_id?: string | null;
+      [key: string]: unknown;
+    });
+  }
+
+  /** Lists pinned messages in a channel. */
+  listPinnedMessages(
+    userId: string,
+    channelId: string,
+    options: { limit?: number; before?: string } = {},
+  ): { items: Array<{ message: Omit<SerializedMessage, 'referenced_message' | 'reactions'>; pinned_at: string }>; has_more: boolean } {
+    const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
+    if (access.isGuild && !access.isOwner && !hasPermission(access.permissions, PermissionBits.READ_MESSAGE_HISTORY)) {
+      return { items: [], has_more: false };
+    }
+
+    const limit = Math.max(1, Math.min(50, Math.trunc(options.limit ?? 50)));
+    const rows = options.before
+      ? (this.db.sqlite
+          .query(
+            `SELECT * FROM messages
+             WHERE channel_id = ? AND pinned = 1 AND created_at < ?
+             ORDER BY LENGTH(id) DESC, id DESC
+             LIMIT ?`,
+          )
+          .all(channelId, options.before, limit + 1) as MessageRow[])
+      : (this.db.sqlite
+          .query(
+            `SELECT * FROM messages
+             WHERE channel_id = ? AND pinned = 1
+             ORDER BY LENGTH(id) DESC, id DESC
+             LIMIT ?`,
+          )
+          .all(channelId, limit + 1) as MessageRow[]);
+
+    const hasMore = rows.length > limit;
+    const sliced = hasMore ? rows.slice(0, limit) : rows;
+    const serialized = serializeMessageRows(this.db, sliced, { viewerUserId: userId, includeReferenced: false });
+
+    return {
+      items: serialized.map((msg) => {
+        const { reactions: _reactions, ...rest } = msg;
+        return {
+          message: rest,
+          pinned_at: msg.timestamp,
+        };
+      }),
+      has_more: hasMore,
+    };
+  }
+
+  /** Records a typing indicator in `EphemeralStore` and emits `TYPING_START`. */
+  startTyping(userId: string, channelId: string): void {
+    const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
+    assertNotTimedOut(access);
+    assertThreadMutable(access);
+    if (access.isGuild && !access.isOwner && !hasPermission(access.permissions, PermissionBits.SEND_MESSAGES)) {
+      throw new MissingPermissionsError();
+    }
+
+    const entry = this.store.setTyping(channelId, userId);
+    this.bus?.emit('TYPING_START', {
+      channel_id: channelId,
+      guild_id: access.channel.guild_id,
+      user_id: userId,
+      timestamp: Math.floor(entry.startedAt / 1000),
+    });
+  }
+
+  /** Acknowledges read state for a single channel and message, returning the authoritative read state. */
+  ackReadState(
+    userId: string,
+    channelId: string,
+    messageId: string,
+    options: { mentionCount?: number; manual?: boolean } = {},
+  ): ReadStateResponse {
+    const access = resolveChannelAccess(this.db, channelId, userId);
+    const existing = this.db.sqlite
+      .query('SELECT * FROM read_states WHERE user_id = ? AND channel_id = ?')
+      .get(userId, channelId) as ReadStateRow | null;
+
+    const nextLastMessageId =
+      !options.manual && existing?.last_message_id && compareSnowflakes(existing.last_message_id, messageId) > 0
+        ? existing.last_message_id
+        : messageId;
+    const nextMentionCount = Math.max(0, Math.trunc(options.mentionCount ?? 0));
+    const flags = access.isThread
+      ? ReadStateFlags.IS_THREAD
+      : access.isGuild
+        ? ReadStateFlags.IS_GUILD_CHANNEL
+        : 0;
+    const nowIso = new Date().toISOString();
+    const lastViewed = Math.floor(Date.now() / 1000);
+
+    this.db.sqlite
+      .query(
+        `INSERT INTO read_states (user_id, channel_id, last_message_id, mention_count, flags, last_viewed, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(user_id, channel_id) DO UPDATE SET
+           last_message_id = excluded.last_message_id,
+           mention_count = excluded.mention_count,
+           flags = excluded.flags,
+           last_viewed = excluded.last_viewed,
+           updated_at = excluded.updated_at`,
+      )
+      .run(userId, channelId, nextLastMessageId, nextMentionCount, flags, lastViewed, nowIso);
+
+    this.bus?.emit('READ_STATE_UPDATE', {
+      user_id: userId,
+      channel_id: channelId,
+      last_message_id: nextLastMessageId,
+      mention_count: nextMentionCount,
+    });
+
+    return {
+      id: channelId,
+      last_message_id: nextLastMessageId,
+      mention_count: nextMentionCount,
+      flags,
+      last_pin_timestamp: access.channel.last_pin_timestamp ? toIsoTimestamp(access.channel.last_pin_timestamp) : null,
+    };
+  }
+
+  /** Acknowledges read states for one or more channels and returns the resulting states. */
+  ackReadStates(
+    userId: string,
+    entries: Array<{ channel_id: string; message_id: string; mention_count?: number; manual?: boolean }>,
+  ): ReadStateResponse[] {
+    return entries.map((entry) =>
+      this.ackReadState(userId, entry.channel_id, entry.message_id, {
+        mentionCount: entry.mention_count,
+        manual: entry.manual,
+      }),
+    );
+  }
+
+  /** Lists all recorded read states for `userId`. */
+  listReadStates(userId: string): ReadStateResponse[] {
+    const rows = this.db.sqlite
+      .query(
+        `SELECT rs.*, c.last_pin_timestamp
+         FROM read_states rs
+         JOIN channels c ON c.id = rs.channel_id
+         WHERE rs.user_id = ?`,
+      )
+      .all(userId) as Array<ReadStateRow & { last_pin_timestamp: string | null }>;
+
+    return rows.map((row) => ({
+      id: row.channel_id,
+      last_message_id: row.last_message_id,
+      mention_count: row.mention_count,
+      flags: row.flags,
+      last_pin_timestamp: row.last_pin_timestamp ? toIsoTimestamp(row.last_pin_timestamp) : null,
+    }));
+  }
+}

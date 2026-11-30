@@ -1,0 +1,362 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+import type { Context, Hono } from 'hono';
+import { z } from 'zod';
+import { type AppEnv, requireAuth } from '../auth/AuthMiddleware';
+import { APIErrorCodes } from '../core/Constants';
+import { BadRequestError, ValidationError } from '../core/Errors';
+import type { MessageService } from './MessageService';
+
+const SnowflakeSchema = z.string().regex(/^\d+$/, 'Invalid snowflake ID');
+
+const AllowedMentionsSchema = z.object({
+  parse: z.array(z.enum(['roles', 'users', 'everyone'])).max(10).optional(),
+  users: z.array(SnowflakeSchema).max(100).optional(),
+  roles: z.array(SnowflakeSchema).max(100).optional(),
+  replied_user: z.boolean().optional(),
+});
+
+const MessageReferenceSchema = z.object({
+  message_id: SnowflakeSchema,
+  channel_id: SnowflakeSchema.optional(),
+  guild_id: SnowflakeSchema.optional(),
+  type: z.number().int().min(0).max(1).optional(),
+});
+
+const SendMessageSchema = z.object({
+  content: z.string().max(4000).nullish(),
+  embeds: z.array(z.unknown()).max(10).optional(),
+  message_reference: MessageReferenceSchema.nullish(),
+  allowed_mentions: AllowedMentionsSchema.nullish(),
+  flags: z.number().int().min(0).optional(),
+  nonce: z
+    .union([z.string().min(1).max(32), z.number().int().nonnegative().transform(String)])
+    .nullish(),
+  tts: z.boolean().optional(),
+});
+
+const EditMessageSchema = z.object({
+  content: z.string().max(4000).nullish(),
+  embeds: z.array(z.unknown()).max(10).optional(),
+  allowed_mentions: AllowedMentionsSchema.nullish(),
+  flags: z.number().int().min(0).optional(),
+});
+
+const ListMessagesQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(100).optional(),
+  before: SnowflakeSchema.optional(),
+  after: SnowflakeSchema.optional(),
+  around: SnowflakeSchema.optional(),
+});
+
+const BulkDeleteSchema = z
+  .object({
+    message_ids: z.array(SnowflakeSchema).min(1).max(100).optional(),
+    messages: z.array(SnowflakeSchema).min(1).max(100).optional(),
+  })
+  .transform((val, ctx) => {
+    const ids = val.message_ids ?? val.messages;
+    if (!ids) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'message_ids or messages is required',
+        path: ['message_ids'],
+      });
+      return z.NEVER;
+    }
+    return { message_ids: ids };
+  });
+
+const MessageAckSchema = z.object({
+  mention_count: z.number().int().min(0).optional(),
+  manual: z.boolean().optional(),
+});
+
+const ReadStateAckSchema = z.object({
+  read_states: z
+    .array(
+      z.object({
+        channel_id: SnowflakeSchema,
+        message_id: SnowflakeSchema,
+        mention_count: z.number().int().min(0).optional(),
+        manual: z.boolean().optional(),
+      }),
+    )
+    .min(1)
+    .max(100),
+});
+
+const ReadStateAckBulkSchema = z.object({
+  read_states: z
+    .array(
+      z.object({
+        channel_id: SnowflakeSchema,
+        message_id: SnowflakeSchema,
+      }),
+    )
+    .min(1)
+    .max(100),
+});
+
+const PinsQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(50).optional(),
+  before: z.string().optional(),
+});
+
+const ReactionUsersQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(100).optional(),
+  after: SnowflakeSchema.optional(),
+});
+
+async function parseJson<T extends z.ZodTypeAny>(
+  ctx: Context<AppEnv>,
+  schema: T,
+  options: { allowEmpty?: boolean } = {},
+): Promise<z.infer<T>> {
+  let raw: unknown;
+  if (options.allowEmpty) {
+    const text = await ctx.req.text();
+    if (!text.trim()) {
+      raw = {};
+    } else {
+      try {
+        raw = JSON.parse(text);
+      } catch {
+        throw new BadRequestError({
+          code: APIErrorCodes.INVALID_FORM_BODY,
+          message: 'Invalid JSON request body',
+        });
+      }
+    }
+  } else {
+    try {
+      raw = await ctx.req.json();
+    } catch {
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_FORM_BODY,
+        message: 'Invalid JSON request body',
+      });
+    }
+  }
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) {
+    throw ValidationError.fromZodError(parsed.error);
+  }
+  return parsed.data;
+}
+
+function parseQuery<T extends z.ZodTypeAny>(ctx: Context<AppEnv>, schema: T): z.infer<T> {
+  const parsed = schema.safeParse(ctx.req.query());
+  if (!parsed.success) {
+    throw ValidationError.fromZodError(parsed.error);
+  }
+  return parsed.data;
+}
+
+function requireSnowflakeParam(value: string, field: string): string {
+  const parsed = SnowflakeSchema.safeParse(value);
+  if (!parsed.success) {
+    throw ValidationError.fromPath(field, 'invalid_snowflake', `Invalid ${field}`);
+  }
+  return parsed.data;
+}
+
+function decodeEmojiParam(raw: string): string {
+  if (!raw.includes('%')) return raw;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+export interface MessageControllerDeps {
+  messageService: MessageService;
+}
+
+/** Registers message CRUD, reaction, pin, typing, and read-state HTTP endpoints. */
+export function MessageController(app: Hono<AppEnv>, deps: MessageControllerDeps): void {
+  const { messageService } = deps;
+
+  // ---- Messages ----
+  app.get('/channels/:channel_id/messages', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
+    const query = parseQuery(ctx, ListMessagesQuerySchema);
+    return ctx.json(messageService.listMessages(user.id, channelId, query));
+  });
+
+  app.get('/channels/:channel_id/messages/pins', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
+    const query = parseQuery(ctx, PinsQuerySchema);
+    return ctx.json(messageService.listPinnedMessages(user.id, channelId, query));
+  });
+
+  app.get('/channels/:channel_id/messages/:message_id', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
+    const messageId = requireSnowflakeParam(ctx.req.param('message_id'), 'message_id');
+    return ctx.json(messageService.getMessage(user.id, channelId, messageId));
+  });
+
+  app.post('/channels/:channel_id/messages', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
+    const body = await parseJson(ctx, SendMessageSchema);
+    return ctx.json(messageService.sendMessage(user.id, channelId, body));
+  });
+
+  app.patch('/channels/:channel_id/messages/:message_id', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
+    const messageId = requireSnowflakeParam(ctx.req.param('message_id'), 'message_id');
+    const body = await parseJson(ctx, EditMessageSchema);
+    return ctx.json(messageService.editMessage(user.id, channelId, messageId, body));
+  });
+
+  app.delete('/channels/:channel_id/messages/ack', requireAuth, (ctx) => {
+    return ctx.body(null, 204);
+  });
+
+  app.post('/channels/:channel_id/messages/bulk-delete', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
+    const body = await parseJson(ctx, BulkDeleteSchema);
+    messageService.bulkDeleteMessages(user.id, channelId, body.message_ids);
+    return ctx.body(null, 204);
+  });
+
+  app.delete('/channels/:channel_id/messages/:message_id', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
+    const messageId = requireSnowflakeParam(ctx.req.param('message_id'), 'message_id');
+    messageService.deleteMessage(user.id, channelId, messageId);
+    return ctx.body(null, 204);
+  });
+
+  app.post('/channels/:channel_id/messages/:message_id/ack', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
+    const messageId = requireSnowflakeParam(ctx.req.param('message_id'), 'message_id');
+    const body = await parseJson(ctx, MessageAckSchema, { allowEmpty: true });
+    messageService.ackReadState(user.id, channelId, messageId, {
+      mentionCount: body.mention_count,
+      manual: body.manual,
+    });
+    return ctx.body(null, 204);
+  });
+
+  // ---- Typing ----
+  app.post('/channels/:channel_id/typing', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
+    messageService.startTyping(user.id, channelId);
+    return ctx.body(null, 204);
+  });
+
+  // ---- Pins ----
+  app.put('/channels/:channel_id/pins/:message_id', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
+    const messageId = requireSnowflakeParam(ctx.req.param('message_id'), 'message_id');
+    messageService.pinMessage(user.id, channelId, messageId);
+    return ctx.body(null, 204);
+  });
+
+  app.delete('/channels/:channel_id/pins/:message_id', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
+    const messageId = requireSnowflakeParam(ctx.req.param('message_id'), 'message_id');
+    messageService.unpinMessage(user.id, channelId, messageId);
+    return ctx.body(null, 204);
+  });
+
+  // ---- Reactions ----
+  app.get('/channels/:channel_id/messages/:message_id/reactions/:emoji/users', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
+    const messageId = requireSnowflakeParam(ctx.req.param('message_id'), 'message_id');
+    const emoji = decodeEmojiParam(ctx.req.param('emoji'));
+    const query = parseQuery(ctx, ReactionUsersQuerySchema);
+    return ctx.json(messageService.listReactionUsers(user.id, channelId, messageId, emoji, query));
+  });
+
+  app.get('/channels/:channel_id/messages/:message_id/reactions/:emoji', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
+    const messageId = requireSnowflakeParam(ctx.req.param('message_id'), 'message_id');
+    const emoji = decodeEmojiParam(ctx.req.param('emoji'));
+    const query = parseQuery(ctx, ReactionUsersQuerySchema);
+    const result = messageService.listReactionUsers(user.id, channelId, messageId, emoji, query);
+    ctx.header('X-Has-More', result.has_more ? 'true' : 'false');
+    if (result.next_after !== null) {
+      ctx.header('X-Next-After', result.next_after);
+    }
+    return ctx.json(result.items);
+  });
+
+  app.put('/channels/:channel_id/messages/:message_id/reactions/:emoji/@me', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
+    const messageId = requireSnowflakeParam(ctx.req.param('message_id'), 'message_id');
+    const emoji = decodeEmojiParam(ctx.req.param('emoji'));
+    messageService.addReaction(user.id, channelId, messageId, emoji);
+    return ctx.body(null, 204);
+  });
+
+  app.delete('/channels/:channel_id/messages/:message_id/reactions/:emoji/@me', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
+    const messageId = requireSnowflakeParam(ctx.req.param('message_id'), 'message_id');
+    const emoji = decodeEmojiParam(ctx.req.param('emoji'));
+    messageService.removeOwnReaction(user.id, channelId, messageId, emoji);
+    return ctx.body(null, 204);
+  });
+
+  app.delete('/channels/:channel_id/messages/:message_id/reactions/:emoji/:target_id', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
+    const messageId = requireSnowflakeParam(ctx.req.param('message_id'), 'message_id');
+    const emoji = decodeEmojiParam(ctx.req.param('emoji'));
+    const targetId = requireSnowflakeParam(ctx.req.param('target_id'), 'target_id');
+    messageService.removeUserReaction(user.id, channelId, messageId, emoji, targetId);
+    return ctx.body(null, 204);
+  });
+
+  app.delete('/channels/:channel_id/messages/:message_id/reactions/:emoji', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
+    const messageId = requireSnowflakeParam(ctx.req.param('message_id'), 'message_id');
+    const emoji = decodeEmojiParam(ctx.req.param('emoji'));
+    messageService.removeAllReactionsForEmoji(user.id, channelId, messageId, emoji);
+    return ctx.body(null, 204);
+  });
+
+  app.delete('/channels/:channel_id/messages/:message_id/reactions', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
+    const messageId = requireSnowflakeParam(ctx.req.param('message_id'), 'message_id');
+    messageService.removeAllReactions(user.id, channelId, messageId);
+    return ctx.body(null, 204);
+  });
+
+  // ---- Read States ----
+  app.get('/users/@me/read-states', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    return ctx.json(messageService.listReadStates(user.id));
+  });
+
+  app.post('/read-states/ack', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJson(ctx, ReadStateAckSchema);
+    return ctx.json({ read_states: messageService.ackReadStates(user.id, body.read_states) });
+  });
+
+  app.post('/read-states/ack-bulk', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJson(ctx, ReadStateAckBulkSchema);
+    messageService.ackReadStates(user.id, body.read_states);
+    return ctx.body(null, 204);
+  });
+}
