@@ -159,10 +159,12 @@ export function AuthController(app: Hono<AppEnv>, deps: AuthControllerDeps): voi
       }
       const code = ctx.req.query('code');
       const state = ctx.req.query('state');
+      const clientBinding = ctx.req.query('client_binding');
       if (!code || !state) {
         throw ValidationError.fromPath(!code ? 'code' : 'state', APIErrorCodes.INVALID_FORM_BODY, 'Missing OAuth callback parameters');
       }
       const result = await oidcService.completeLogin(code, state, {
+        clientBinding: clientBinding || undefined,
         origin: resolveOrigin(ctx, trustProxy),
       });
       return ctx.json(result);

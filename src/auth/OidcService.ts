@@ -80,6 +80,7 @@ interface ResolvedOidcClaims {
 
 const DISCOVERY_CACHE_TTL_MS = 60 * 60 * 1000;
 const JWKS_CACHE_TTL_MS = 60 * 60 * 1000;
+export const SSO_MOBILE_CALLBACK_URI = 'fluxer://auth/sso/callback';
 const ID_TOKEN_ALGORITHMS = [
   'RS256',
   'RS384',
@@ -255,7 +256,7 @@ export class OidcService {
       return defaultUri;
     }
     const publicUrl = this.config.server.publicUrl.replace(/\/+$/, '');
-    if (trimmed === `${publicUrl}/auth/sso/callback` || trimmed === 'fluxer://auth/sso/callback') {
+    if (trimmed === `${publicUrl}/auth/sso/callback` || trimmed === SSO_MOBILE_CALLBACK_URI) {
       return trimmed;
     }
     throw ValidationError.fromPath('redirect_uri', 'INVALID_URL_FORMAT', 'Invalid SSO redirect_uri');
@@ -329,7 +330,7 @@ export class OidcService {
     if (!discoveredIssuer || normalizeIssuer(discoveredIssuer) !== normalizedIssuer) {
       throw ssoUnavailable('OIDC discovery issuer mismatch');
     }
-    if (!authorizationEndpoint || !tokenEndpoint || (!jwksUri && !userinfoEndpoint)) {
+    if (!authorizationEndpoint || !tokenEndpoint || !jwksUri) {
       throw ssoUnavailable('OIDC discovery metadata missing required endpoints');
     }
 
@@ -411,14 +412,24 @@ export class OidcService {
       });
     }
 
-    if (options.clientBinding !== undefined && stateEntry.clientBindingHash) {
-      const actual = Buffer.from(sha256Base64Url(options.clientBinding), 'utf8');
-      const expected = Buffer.from(stateEntry.clientBindingHash, 'utf8');
-      if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
-        throw new BadRequestError({
-          code: APIErrorCodes.INVALID_TOKEN,
-          message: 'Invalid SSO client binding',
-        });
+    const isMobileCallback = stateEntry.redirectUri === SSO_MOBILE_CALLBACK_URI;
+    if (stateEntry.clientBindingHash) {
+      if (options.clientBinding === undefined || options.clientBinding === '') {
+        if (!isMobileCallback) {
+          throw new BadRequestError({
+            code: APIErrorCodes.INVALID_TOKEN,
+            message: 'Missing SSO client binding',
+          });
+        }
+      } else {
+        const actual = Buffer.from(sha256Base64Url(options.clientBinding), 'utf8');
+        const expected = Buffer.from(stateEntry.clientBindingHash, 'utf8');
+        if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
+          throw new BadRequestError({
+            code: APIErrorCodes.INVALID_TOKEN,
+            message: 'Invalid SSO client binding',
+          });
+        }
       }
     }
 
@@ -635,10 +646,10 @@ export class OidcService {
       });
     }
 
-    if (expectedNonce && payload.nonce !== undefined && payload.nonce !== expectedNonce) {
+    if (expectedNonce && (typeof payload.nonce !== 'string' || payload.nonce !== expectedNonce)) {
       throw new BadRequestError({
         code: APIErrorCodes.INVALID_TOKEN,
-        message: 'OIDC id_token nonce mismatch',
+        message: 'OIDC id_token missing or mismatched nonce',
       });
     }
 
@@ -688,22 +699,21 @@ export class OidcService {
     metadata: OidcDiscoveryMetadata,
     expectedNonce: string | undefined,
   ): Promise<ResolvedOidcClaims> {
-    const idClaims = tokens.id_token ? await this.verifyIdToken(tokens.id_token, metadata, expectedNonce) : null;
+    if (!tokens.id_token) {
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_TOKEN,
+        message: 'OIDC token response missing required id_token',
+      });
+    }
+    const idClaims = await this.verifyIdToken(tokens.id_token, metadata, expectedNonce);
     const userInfo =
       tokens.access_token && metadata.userinfo_endpoint
         ? await this.fetchUserInfo(metadata.userinfo_endpoint, tokens.access_token)
         : null;
 
-    if (!idClaims && !userInfo) {
-      throw new BadRequestError({
-        code: APIErrorCodes.INVALID_TOKEN,
-        message: 'OIDC token response contained neither id_token nor userinfo claims',
-      });
-    }
-
-    const idSub = idClaims ? readStringClaim(idClaims, 'sub') : undefined;
+    const idSub = readStringClaim(idClaims, 'sub');
     const infoSub = userInfo ? readStringClaim(userInfo, 'sub') : undefined;
-    if (idClaims && userInfo && (!idSub || !infoSub || idSub !== infoSub)) {
+    if (userInfo && (!idSub || !infoSub || idSub !== infoSub)) {
       throw new ForbiddenError({
         code: APIErrorCodes.ACCESS_DENIED,
         message: 'OIDC subject mismatch between id_token and userinfo',
@@ -850,6 +860,12 @@ export class OidcService {
             throw new ForbiddenError({
               code: APIErrorCodes.ACCESS_DENIED,
               message: 'Automatic linking to existing accounts by email is disabled',
+            });
+          }
+          if (!existingByEmail.email_verified) {
+            throw new ForbiddenError({
+              code: APIErrorCodes.EMAIL_VERIFICATION_REQUIRED,
+              message: 'Refusing to link OIDC identity to an unverified local account',
             });
           }
           if (existingByEmail.disabled || existingByEmail.is_bot) {

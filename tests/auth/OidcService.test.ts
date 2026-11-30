@@ -159,6 +159,7 @@ function createOidcHarness(
     db,
     snowflakes,
     store,
+    emailDriver: config.email.driver === 'none' ? undefined : { kind: config.email.driver, async send() {} },
     oidcService,
   });
   const harness = { db, store, oidcService, app };
@@ -368,14 +369,14 @@ describe('OidcService & SSO Routes', () => {
       email: 'bob@example.com',
     });
 
-    // Subsequent login via GET /auth/callback with same (issuer, sub) logs into the SAME user
+    // Subsequent login via GET /auth/callback with same (issuer, sub) requires client_binding and logs into the SAME user
     const thirdStart = (await (
       await app.request('/auth/sso/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({}),
       })
-    ).json()) as { authorization_url: string; state: string };
+    ).json()) as { authorization_url: string; state: string; client_binding: string };
     const thirdNonce = new URL(thirdStart.authorization_url).searchParams.get('nonce');
 
     idp.nextTokenHandler = async () => {
@@ -392,7 +393,7 @@ describe('OidcService & SSO Routes', () => {
     };
 
     const callbackRes = await app.request(
-      `/auth/callback?code=callback-code&state=${encodeURIComponent(thirdStart.state)}`,
+      `/auth/callback?code=callback-code&state=${encodeURIComponent(thirdStart.state)}&client_binding=${encodeURIComponent(thirdStart.client_binding)}`,
     );
     expect(callbackRes.status).toBe(200);
     const callbackBody = (await callbackRes.json()) as { token: string; user_id: string };
@@ -553,7 +554,9 @@ describe('OidcService & SSO Routes', () => {
         { status: 200, headers: { 'Content-Type': 'application/json' } },
       );
 
-    await expect(disallowHarness.oidcService.completeLogin('c1', s1.state)).rejects.toMatchObject({ status: 403 });
+    await expect(
+      disallowHarness.oidcService.completeLogin('c1', s1.state, { clientBinding: s1.client_binding }),
+    ).rejects.toMatchObject({ status: 403 });
     expect(disallowHarness.db.sqlite.query('SELECT * FROM user_oidc_links').all()).toEqual([]);
 
     // Policy B: allowVerifiedEmailLinking = true links cleanly when email_verified: true
@@ -593,7 +596,9 @@ describe('OidcService & SSO Routes', () => {
         { status: 200, headers: { 'Content-Type': 'application/json' } },
       );
 
-    const linkedSession = await allowHarness.oidcService.completeLogin('c2', s2.state);
+    const linkedSession = await allowHarness.oidcService.completeLogin('c2', s2.state, {
+      clientBinding: s2.client_binding,
+    });
     expect('token' in linkedSession).toBe(true);
     if (!('token' in linkedSession)) throw new Error('Expected session response');
     expect(linkedSession.user_id).toBe(regCarol.user_id);
@@ -635,7 +640,9 @@ describe('OidcService & SSO Routes', () => {
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } },
       );
-    await expect(oidcService.completeLogin('c-domain', s1.state)).rejects.toMatchObject({ status: 403 });
+    await expect(
+      oidcService.completeLogin('c-domain', s1.state, { clientBinding: s1.client_binding }),
+    ).rejects.toMatchObject({ status: 403 });
 
     // 2. Allowed domain with autoRegister=false and no existing user rejects with 403
     const s2 = await oidcService.startLogin();
@@ -652,7 +659,9 @@ describe('OidcService & SSO Routes', () => {
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } },
       );
-    await expect(oidcService.completeLogin('c-autoreg', s2.state)).rejects.toMatchObject({ status: 403 });
+    await expect(
+      oidcService.completeLogin('c-autoreg', s2.state, { clientBinding: s2.client_binding }),
+    ).rejects.toMatchObject({ status: 403 });
 
     // 3. Invalid JWT signature (signed with wrong key) is rejected
     const rogueKeyPair = await generateKeyPair('RS256');
@@ -676,7 +685,9 @@ describe('OidcService & SSO Routes', () => {
         headers: { 'Content-Type': 'application/json' },
       });
     };
-    await expect(oidcService.completeLogin('c-bad-sig', s3.state)).rejects.toMatchObject({ status: 400 });
+    await expect(
+      oidcService.completeLogin('c-bad-sig', s3.state, { clientBinding: s3.client_binding }),
+    ).rejects.toMatchObject({ status: 400 });
 
     // 4. Explicit authenticated linking attaches (issuer, sub) to the logged-in user
     const regUser = (await (
@@ -702,7 +713,9 @@ describe('OidcService & SSO Routes', () => {
         { status: 200, headers: { 'Content-Type': 'application/json' } },
       );
 
-    const linkResult = await oidcService.completeLogin('c-link', linkStart.state);
+    const linkResult = await oidcService.completeLogin('c-link', linkStart.state, {
+      clientBinding: linkStart.client_binding,
+    });
     expect(linkResult).toEqual({ linked: true, redirect_to: '/settings' });
 
     const storedLink = db.sqlite
@@ -729,6 +742,239 @@ describe('OidcService & SSO Routes', () => {
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } },
       );
-    await expect(oidcService.completeLogin('c-nonce', s5.state)).rejects.toMatchObject({ status: 400 });
+    await expect(
+      oidcService.completeLogin('c-nonce', s5.state, { clientBinding: s5.client_binding }),
+    ).rejects.toMatchObject({ status: 400 });
+  });
+
+  test('Round 1 security fixes: requires client_binding (except mobile callback), requires id_token + nonce + jwks_uri, and blocks unverified-local pre-hijacking', async () => {
+    const idp = await createMockIdp();
+    const { app, db } = createOidcHarness(idp, {
+      email: { driver: 'resend', resendApiKey: 're_test' },
+      registration: { mode: 'open' },
+      oidc: {
+        enabled: true,
+        providerName: 'Authelia',
+        issuerUrl: idp.issuer,
+        clientId: 'fluxer-client',
+        clientSecret: 'fluxer-secret',
+        autoRegister: true,
+        allowVerifiedEmailLinking: true,
+        allowedDomains: [],
+      },
+    });
+
+    // 1. Omitted and null client_binding on POST /v1/auth/sso/complete are rejected; GET /auth/callback cannot bypass client_binding
+    const startOmitted = (await (
+      await app.request('/v1/auth/sso/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+    ).json()) as { state: string };
+
+    const omittedRes = await app.request('/v1/auth/sso/complete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: 'c1', state: startOmitted.state }),
+    });
+    expect(omittedRes.status).toBe(400);
+
+    const startNull = (await (
+      await app.request('/v1/auth/sso/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+    ).json()) as { state: string };
+
+    const nullRes = await app.request('/v1/auth/sso/complete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: 'c2', state: startNull.state, client_binding: null }),
+    });
+    expect(nullRes.status).toBe(400);
+
+    const startCallback = (await (
+      await app.request('/v1/auth/sso/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+    ).json()) as { state: string };
+
+    const callbackBypassRes = await app.request(
+      `/auth/callback?code=c3&state=${encodeURIComponent(startCallback.state)}`,
+    );
+    expect(callbackBypassRes.status).toBe(400);
+    expect(idp.tokenHits).toBe(0);
+
+    // Mobile callback redirect_uri ('fluxer://auth/sso/callback') permits omitting client_binding
+    const mobileStart = (await (
+      await app.request('/v1/auth/sso/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ redirect_uri: 'fluxer://auth/sso/callback' }),
+      })
+    ).json()) as { authorization_url: string; state: string };
+    const mobileNonce = new URL(mobileStart.authorization_url).searchParams.get('nonce');
+    idp.nextTokenHandler = async () =>
+      new Response(
+        JSON.stringify({
+          id_token: await signIdToken(idp, {
+            sub: 'mobile-user-1',
+            email: 'mobile@example.com',
+            email_verified: true,
+            nonce: mobileNonce,
+          }),
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    const mobileComplete = await app.request('/v1/auth/sso/complete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: 'c-mobile', state: mobileStart.state }),
+    });
+    expect(mobileComplete.status).toBe(200);
+
+    // 2. Omitted nonce in id_token is rejected; missing id_token (access_token only) is rejected
+    const startNoNonce = (await (
+      await app.request('/v1/auth/sso/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+    ).json()) as { state: string; client_binding: string };
+    idp.nextTokenHandler = async () =>
+      new Response(
+        JSON.stringify({
+          id_token: await signIdToken(idp, {
+            sub: 'no-nonce-user',
+            email: 'nononce@example.com',
+            email_verified: true,
+          }),
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    const noNonceRes = await app.request('/v1/auth/sso/complete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        code: 'c-no-nonce',
+        state: startNoNonce.state,
+        client_binding: startNoNonce.client_binding,
+      }),
+    });
+    expect(noNonceRes.status).toBe(400);
+
+    const startNoIdToken = (await (
+      await app.request('/v1/auth/sso/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+    ).json()) as { state: string; client_binding: string };
+    idp.nextTokenHandler = async () =>
+      new Response(JSON.stringify({ access_token: 'only-access-token' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    idp.nextUserinfoHandler = async () =>
+      new Response(
+        JSON.stringify({ sub: 'userinfo-only', email: 'u@example.com', email_verified: true }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    const noIdTokenRes = await app.request('/v1/auth/sso/complete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        code: 'c-no-id-token',
+        state: startNoIdToken.state,
+        client_binding: startNoIdToken.client_binding,
+      }),
+    });
+    expect(noIdTokenRes.status).toBe(400);
+
+    // 3. Discovery without jwks_uri is rejected with 503
+    const noJwksConfig = loadConfig({
+      server: { publicUrl: 'https://chat.example.com' },
+      oidc: {
+        enabled: true,
+        providerName: 'NoJWKS',
+        issuerUrl: 'https://no-jwks.example.com',
+        clientId: 'c1',
+      },
+    });
+    const noJwksOidc = new OidcService({
+      db,
+      config: noJwksConfig,
+      snowflakes: new SnowflakeGenerator({ workerId: 2 }),
+      store: new EphemeralStore({ cleanupIntervalMs: 0 }),
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            issuer: 'https://no-jwks.example.com',
+            authorization_endpoint: 'https://no-jwks.example.com/auth',
+            token_endpoint: 'https://no-jwks.example.com/token',
+            userinfo_endpoint: 'https://no-jwks.example.com/userinfo',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+    });
+    await expect(noJwksOidc.startLogin()).rejects.toMatchObject({ status: 503 });
+
+    // 4. Pre-hijacking risk: attacker registers victim@example.com locally (email_verified = 0 when email.driver !== 'none')
+    const squatterRegRes = await app.request('/v1/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'victim@example.com',
+        username: 'victim_squatter',
+        password: 'attacker-password-123',
+      }),
+    });
+    expect(squatterRegRes.status).toBe(200);
+    const squatterReg = (await squatterRegRes.json()) as { user_id: string };
+
+    const squatterRow = db.sqlite
+      .query('SELECT email_verified FROM users WHERE id = ?')
+      .get(squatterReg.user_id) as { email_verified: number };
+    expect(squatterRow.email_verified).toBe(0);
+
+    const victimStart = (await (
+      await app.request('/v1/auth/sso/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+    ).json()) as { authorization_url: string; state: string; client_binding: string };
+    const victimNonce = new URL(victimStart.authorization_url).searchParams.get('nonce');
+    idp.nextTokenHandler = async () =>
+      new Response(
+        JSON.stringify({
+          id_token: await signIdToken(idp, {
+            sub: 'oidc-victim-real',
+            email: 'victim@example.com',
+            email_verified: true,
+            nonce: victimNonce,
+          }),
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+
+    const preHijackRes = await app.request('/v1/auth/sso/complete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        code: 'c-victim',
+        state: victimStart.state,
+        client_binding: victimStart.client_binding,
+      }),
+    });
+    expect(preHijackRes.status).toBe(403);
+    const victimLink = db.sqlite
+      .query('SELECT * FROM user_oidc_links WHERE subject = ?')
+      .get('oidc-victim-real');
+    expect(victimLink).toBeNull();
   });
 });
