@@ -265,6 +265,18 @@ BEGIN
   DELETE FROM messages_fts WHERE message_id = old.id;
 END;
 
+CREATE TRIGGER IF NOT EXISTS trg_channels_fts_before_delete
+BEFORE DELETE ON channels
+BEGIN
+  DELETE FROM messages_fts WHERE channel_id = old.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_guilds_fts_before_delete
+BEFORE DELETE ON guilds
+BEGIN
+  DELETE FROM messages_fts WHERE guild_id = old.id;
+END;
+
 CREATE TABLE IF NOT EXISTS attachments (
   id TEXT PRIMARY KEY,
   message_id TEXT REFERENCES messages(id) ON DELETE CASCADE,

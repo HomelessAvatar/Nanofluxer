@@ -184,4 +184,125 @@ describe('Database WAL & FTS5', () => {
       db.close();
     }
   });
+
+  test('cleans up messages_fts when a channel or guild is deleted via cascade', () => {
+    const db = openDatabase(':memory:');
+    try {
+      const triggers = db.sqlite
+        .query("SELECT name FROM sqlite_master WHERE type='trigger'")
+        .all() as Array<{ name: string }>;
+      const triggerNames = new Set(triggers.map((t) => t.name));
+      expect(triggerNames.has('trg_channels_fts_before_delete')).toBe(true);
+      expect(triggerNames.has('trg_guilds_fts_before_delete')).toBe(true);
+
+      db.sqlite.query('INSERT INTO users (id, username) VALUES (?, ?)').run('u1', 'carol');
+      db.sqlite.query('INSERT INTO guilds (id, name, owner_id) VALUES (?, ?, ?)').run('g1', 'Guild 1', 'u1');
+      db.sqlite
+        .query('INSERT INTO channels (id, type, guild_id, name) VALUES (?, ?, ?, ?)')
+        .run('c1', 0, 'g1', 'general');
+      db.sqlite
+        .query('INSERT INTO channels (id, type, guild_id, name) VALUES (?, ?, ?, ?)')
+        .run('c2', 0, 'g1', 'random');
+
+      db.sqlite
+        .query('INSERT INTO messages (id, channel_id, guild_id, author_id, content) VALUES (?, ?, ?, ?, ?)')
+        .run('m1', 'c1', 'g1', 'u1', 'alpha channel token');
+      db.sqlite
+        .query('INSERT INTO messages (id, channel_id, guild_id, author_id, content) VALUES (?, ?, ?, ?, ?)')
+        .run('m2', 'c2', 'g1', 'u1', 'beta guild token');
+
+      // Delete channel c1 -> m1 must be purged from messages_fts, m2 remains.
+      db.sqlite.query('DELETE FROM channels WHERE id = ?').run('c1');
+      const alphaHits = db.sqlite
+        .query('SELECT message_id FROM messages_fts WHERE messages_fts MATCH ?')
+        .all('alpha');
+      expect(alphaHits.length).toBe(0);
+
+      const betaHitsBeforeGuildDelete = db.sqlite
+        .query('SELECT message_id FROM messages_fts WHERE messages_fts MATCH ?')
+        .all('beta') as Array<{ message_id: string }>;
+      expect(betaHitsBeforeGuildDelete).toEqual([{ message_id: 'm2' }]);
+
+      // Delete guild g1 -> m2 must be purged from messages_fts as well.
+      db.sqlite.query('DELETE FROM guilds WHERE id = ?').run('g1');
+      const betaHitsAfterGuildDelete = db.sqlite
+        .query('SELECT message_id FROM messages_fts WHERE messages_fts MATCH ?')
+        .all('beta');
+      expect(betaHitsAfterGuildDelete.length).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('writeTransaction acquires an IMMEDIATE WAL write lock and handles read-then-write without SQLITE_BUSY', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'nanofluxer-db-tx-'));
+    const dbPath = join(dir, 'tx.db');
+
+    try {
+      const db1 = openDatabase(dbPath, { busyTimeoutMs: 5000 });
+      const db2 = openDatabase(dbPath, { busyTimeoutMs: 0 });
+      try {
+        db1.sqlite.query('INSERT INTO users (id, username) VALUES (?, ?)').run('u1', 'dave');
+        db1.sqlite.query('INSERT INTO guilds (id, name, owner_id) VALUES (?, ?, ?)').run('g1', 'G', 'u1');
+        db1.sqlite
+          .query('INSERT INTO channels (id, type, guild_id, name) VALUES (?, ?, ?, ?)')
+          .run('c1', 0, 'g1', 'general');
+
+        let observedLockHeld = false;
+        const result = db1.writeTransaction(() => {
+          // Read before write inside writeTransaction:
+          const row = db1.sqlite
+            .query('SELECT COUNT(*) as cnt FROM messages WHERE channel_id = ?')
+            .get('c1') as { cnt: number };
+
+          // Because writeTransaction uses BEGIN IMMEDIATE, db2 (busy_timeout=0) cannot acquire a write lock
+          // even before db1 issues its INSERT.
+          try {
+            db2.sqlite
+              .query('INSERT INTO messages (id, channel_id, guild_id, author_id, content) VALUES (?, ?, ?, ?, ?)')
+              .run('m-blocked', 'c1', 'g1', 'u1', 'should fail');
+          } catch {
+            observedLockHeld = true;
+          }
+
+          db1.sqlite
+            .query('INSERT INTO messages (id, channel_id, guild_id, author_id, content) VALUES (?, ?, ?, ?, ?)')
+            .run(`m-${row.cnt}`, 'c1', 'g1', 'u1', 'immediate write');
+
+          return row.cnt + 1;
+        });
+
+        expect(observedLockHeld).toBe(true);
+        expect(result).toBe(1);
+
+        // Interleaved read-then-write writeTransactions across db1 and db2 (with busy_timeout=5000) succeed cleanly.
+        const db2Safe = openDatabase(dbPath, { busyTimeoutMs: 5000 });
+        try {
+          for (let i = 1; i <= 20; i++) {
+            const handle = i % 2 === 0 ? db1 : db2Safe;
+            handle.writeTransaction(() => {
+              const { cnt } = handle.sqlite
+                .query('SELECT COUNT(*) as cnt FROM messages WHERE channel_id = ?')
+                .get('c1') as { cnt: number };
+              handle.sqlite
+                .query('INSERT INTO messages (id, channel_id, guild_id, author_id, content) VALUES (?, ?, ?, ?, ?)')
+                .run(`m-seq-${i}`, 'c1', 'g1', 'u1', `msg ${cnt}`);
+            });
+          }
+
+          const finalCount = db1.sqlite
+            .query('SELECT COUNT(*) as cnt FROM messages WHERE channel_id = ?')
+            .get('c1') as { cnt: number };
+          expect(finalCount.cnt).toBe(21);
+        } finally {
+          db2Safe.close();
+        }
+      } finally {
+        db2.close();
+        db1.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

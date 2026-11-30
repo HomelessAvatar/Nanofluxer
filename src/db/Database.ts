@@ -23,11 +23,14 @@ export interface OpenDatabaseOptions {
   appVersion?: string;
 }
 
+export type TransactionMode = 'immediate' | 'deferred';
+
 export interface AppDatabase {
   readonly sqlite: Database;
   readonly path: string;
   getAppliedMigrations(): AppliedMigration[];
-  transaction<T>(fn: () => T): T;
+  transaction<T>(fn: () => T, mode?: TransactionMode): T;
+  writeTransaction<T>(fn: () => T): T;
   close(): void;
 }
 
@@ -114,8 +117,12 @@ export function openDatabase(dbPath: string, options: OpenDatabaseOptions = {}):
         .query('SELECT version, name, app_version, applied_at FROM _migrations ORDER BY version ASC')
         .all() as AppliedMigration[];
     },
-    transaction<T>(fn: () => T): T {
-      return sqlite.transaction(fn)();
+    transaction<T>(fn: () => T, mode: TransactionMode = 'immediate'): T {
+      const tx = sqlite.transaction(fn);
+      return mode === 'deferred' ? tx() : tx.immediate();
+    },
+    writeTransaction<T>(fn: () => T): T {
+      return sqlite.transaction(fn).immediate();
     },
     close(): void {
       sqlite.close();
