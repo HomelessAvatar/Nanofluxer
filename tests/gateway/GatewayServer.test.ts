@@ -591,6 +591,7 @@ describe('Real-Time WebSocket Gateway (Bun.serve)', () => {
     aliceConn.client.close();
     await aliceConn.client.waitForClose();
     expect(harness.disconnects.some((d) => d.userId === alice.userId && d.sessionId === sessionId)).toBe(true);
+    expect(harness.store.getPresence(alice.userId)?.status).toBe('offline');
 
     const missedRes = await fetch(`${harness.baseUrl}/v1/channels/${generalId}/messages`, {
       method: 'POST',
@@ -618,6 +619,38 @@ describe('Real-Time WebSocket Gateway (Bun.serve)', () => {
     expect(replayedMsg.d.content).toBe('Missed while offline');
     const resumedFrame = await resumedClient.waitFor((f) => f.t === 'RESUMED');
     expect(resumedFrame.op).toBe(GatewayOpcodes.DISPATCH);
+
+    // Round 1 fix #1: RESUME restores pre-disconnect presence in EphemeralStore & broadcasts to guild peers
+    expect(harness.store.getPresence(alice.userId)?.status).toBe('dnd');
+    expect(harness.store.getPresence(alice.userId)?.customStatus).toBe('Deep work');
+    const bobRestoredPresence = await bobConn.client.waitFor(
+      (f) => f.t === 'PRESENCE_UPDATE' && f.d?.user?.id === alice.userId && f.d?.status === 'dnd',
+    );
+    expect(bobRestoredPresence.d.status).toBe('dnd');
+
+    // Round 1 fix #2: HEARTBEAT acking seq = N advances replayFloor so RESUME with seq < N returns INVALID_SESSION
+    const ackSeq = resumedFrame.s!;
+    resumedClient.send({ op: GatewayOpcodes.HEARTBEAT, d: ackSeq });
+    await resumedClient.waitFor((f) => f.op === GatewayOpcodes.HEARTBEAT_ACK);
+
+    resumedClient.close();
+    await resumedClient.waitForClose();
+
+    const staleSeqResumeClient = new TestWsClient(harness.wsUrl);
+    harness.clients.push(staleSeqResumeClient);
+    await staleSeqResumeClient.waitFor((f) => f.op === GatewayOpcodes.HELLO);
+    staleSeqResumeClient.send({
+      op: GatewayOpcodes.RESUME,
+      d: {
+        token: alice.token,
+        session_id: sessionId,
+        seq: ackSeq - 1,
+      },
+    });
+    const staleInvalidSession = await staleSeqResumeClient.waitFor(
+      (f) => f.op === GatewayOpcodes.INVALID_SESSION,
+    );
+    expect(staleInvalidSession.d).toBe(false);
 
     // Invalid session resume returns INVALID_SESSION (op: 9, d: false)
     const badResumeClient = new TestWsClient(harness.wsUrl);

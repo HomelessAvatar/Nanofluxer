@@ -87,6 +87,15 @@ interface ReplayEntry {
   d: unknown;
 }
 
+interface SessionPresenceSnapshot {
+  status: PresenceStatus;
+  customStatusText: string | null;
+  customStatus: unknown;
+  activities: unknown[];
+  afk: boolean;
+  mobile: boolean;
+}
+
 interface StoredGatewaySession {
   sessionId: string;
   userId: string;
@@ -97,6 +106,7 @@ interface StoredGatewaySession {
   lastAckSeq: number;
   replayFloor: number;
   replayBuffer: ReplayEntry[];
+  presence: SessionPresenceSnapshot;
   guildIds: Set<string>;
   subscriptions: Map<string, Record<string, unknown>>;
   activeSocket: ServerWebSocket<GatewaySocketData> | null;
@@ -575,6 +585,7 @@ export class GatewayServer {
         if (session) {
           session.lastAckSeq = Math.min(seq, session.seq);
           session.replayBuffer = session.replayBuffer.filter((entry) => entry.s > session.lastAckSeq);
+          session.replayFloor = Math.max(session.replayFloor, session.lastAckSeq);
         }
       }
     }
@@ -623,6 +634,7 @@ export class GatewayServer {
     const sessionId = randomBytes(16).toString('hex');
     const guildIds = this.getUserGuildIds(user.id);
 
+    const initialPresence = this.applyInitialPresence(user.id, data.presence);
     const session: StoredGatewaySession = {
       sessionId,
       userId: user.id,
@@ -633,6 +645,7 @@ export class GatewayServer {
       lastAckSeq: 0,
       replayFloor: 0,
       replayBuffer: [],
+      presence: initialPresence,
       guildIds,
       subscriptions: new Map(),
       activeSocket: ws,
@@ -641,14 +654,12 @@ export class GatewayServer {
     };
 
     this.attachSocketToSession(ws, session);
-    this.applyInitialPresence(user.id, data.presence);
 
     const readyPayload = this.buildReadyPayload(user, sessionId);
     this.dispatchToSession(session, 'READY', readyPayload);
 
-    const currentPresence = this.store.getPresence(user.id);
-    if (currentPresence && currentPresence.status !== 'invisible' && currentPresence.status !== 'offline') {
-      this.broadcastPresence(user.id, currentPresence.status, { skipSelf: true });
+    if (initialPresence.status !== 'invisible' && initialPresence.status !== 'offline') {
+      this.broadcastPresence(user.id, initialPresence.status, { skipSelf: true });
     }
   }
 
@@ -723,7 +734,23 @@ export class GatewayServer {
       }
     }
 
+    const restored = session.presence;
+    this.store.setPresence(session.userId, {
+      status: restored.status,
+      customStatus: restored.customStatusText,
+      activities: restored.activities,
+    });
+    this.presenceMeta.set(session.userId, {
+      afk: restored.afk,
+      mobile: restored.mobile,
+      customStatus: restored.customStatus,
+    });
+
     this.dispatchToSession(session, 'RESUMED', { _trace: ['nanofluxer'] });
+
+    if (restored.status !== 'invisible' && restored.status !== 'offline') {
+      this.broadcastPresence(session.userId, restored.status, { skipSelf: true });
+    }
   }
 
   private handlePresenceUpdate(ws: ServerWebSocket<GatewaySocketData>, data: unknown): void {
@@ -747,6 +774,8 @@ export class GatewayServer {
           : null;
 
     const activities = Array.isArray(data.activities) ? data.activities : [];
+    const afk = Boolean(data.afk);
+    const mobile = Boolean(data.mobile);
 
     this.store.setPresence(userId, {
       status,
@@ -754,10 +783,24 @@ export class GatewayServer {
       activities,
     });
     this.presenceMeta.set(userId, {
-      afk: Boolean(data.afk),
-      mobile: Boolean(data.mobile),
+      afk,
+      mobile,
       customStatus,
     });
+
+    if (ws.data.sessionId) {
+      const session = this.sessionsById.get(ws.data.sessionId);
+      if (session) {
+        session.presence = {
+          status,
+          customStatusText,
+          customStatus,
+          activities,
+          afk,
+          mobile,
+        };
+      }
+    }
 
     this.broadcastPresence(userId, status);
   }
@@ -981,7 +1024,7 @@ export class GatewayServer {
 
   // ==================== Presence Helpers ====================
 
-  private applyInitialPresence(userId: string, rawPresence: unknown): void {
+  private applyInitialPresence(userId: string, rawPresence: unknown): SessionPresenceSnapshot {
     let status: PresenceStatus = 'online';
     let afk = false;
     let mobile = false;
@@ -1014,6 +1057,7 @@ export class GatewayServer {
       activities,
     });
     this.presenceMeta.set(userId, { afk, mobile, customStatus });
+    return { status, customStatusText, customStatus, activities, afk, mobile };
   }
 
   private buildPresenceRecord(user: UserPartialResponse, status: PresenceStatus): Record<string, unknown> {
