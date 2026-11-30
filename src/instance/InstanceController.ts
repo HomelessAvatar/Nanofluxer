@@ -102,7 +102,7 @@ export function InstanceController(app: Hono<AppEnv>, deps: InstanceControllerDe
         stripe_serviceable: false,
         self_hosted: true,
         presigned_attachment_uploads: false,
-        proxy_attachments_through_api: true,
+        proxy_attachments_through_api: !config.media.publicCaddyServe,
         emails_enabled: emailsEnabled,
         phone_verification_enabled: false,
         discovery_enabled: false,

@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type { UserPartialResponse } from '../auth/AuthService';
+import type {
+  AttachmentRow,
+  AttachmentService,
+  FormattedAttachmentUrl,
+  SerializedAttachment,
+} from '../media/AttachmentService';
 import {
   APIErrorCodes,
   ChannelTypes,
@@ -38,6 +44,7 @@ export interface MessageServiceDeps {
   snowflakes: SnowflakeGenerator;
   store: EphemeralStore;
   bus?: EventBus;
+  attachmentService?: AttachmentService;
 }
 
 export interface ChannelRow {
@@ -118,9 +125,21 @@ export interface MessageReferenceInput {
   type?: number;
 }
 
+export interface SendAttachmentInput {
+  id?: number | string;
+  upload_filename?: string;
+  filename?: string;
+  title?: string | null;
+  description?: string | null;
+  flags?: number;
+  content_type?: string;
+  file_size?: number;
+}
+
 export interface SendMessageInput {
   content?: string | null;
   embeds?: unknown[];
+  attachments?: SendAttachmentInput[];
   message_reference?: MessageReferenceInput | null;
   allowed_mentions?: AllowedMentionsInput | null;
   flags?: number;
@@ -163,6 +182,7 @@ export interface SerializedMessage {
   mentions: UserPartialResponse[];
   mention_roles: string[];
   embeds: unknown[];
+  attachments: SerializedAttachment[];
   reactions: ReactionSummary[];
   message_reference?: {
     channel_id: string;
@@ -305,11 +325,62 @@ export function loadReactionsMap(
   return result;
 }
 
-/** Batch-serializes message rows including authors, mentions, reactions, and optional referenced messages. */
+export function loadAttachmentsMap(
+  db: AppDatabase,
+  messageIds: string[],
+  formatAttachmentUrl?: (row: AttachmentRow) => FormattedAttachmentUrl,
+): Map<string, SerializedAttachment[]> {
+  const result = new Map<string, SerializedAttachment[]>();
+  const unique = [...new Set(messageIds)];
+  if (unique.length === 0) return result;
+
+  const placeholders = unique.map(() => '?').join(', ');
+  const rows = db.sqlite
+    .query(
+      `SELECT * FROM attachments
+       WHERE message_id IN (${placeholders})
+       ORDER BY LENGTH(id) ASC, id ASC`,
+    )
+    .all(...unique) as AttachmentRow[];
+
+  for (const row of rows) {
+    if (!row.message_id) continue;
+    let list = result.get(row.message_id);
+    if (!list) {
+      list = [];
+      result.set(row.message_id, list);
+    }
+    const fallbackUrl = `/media/files/${row.channel_id}/${row.id}/${encodeURIComponent(row.filename)}`;
+    const formatted = formatAttachmentUrl
+      ? formatAttachmentUrl(row)
+      : { url: fallbackUrl, proxy_url: fallbackUrl, expires_at: null };
+    list.push({
+      id: row.id,
+      filename: row.filename,
+      ...(row.description !== null ? { description: row.description } : {}),
+      content_type: row.content_type,
+      content_hash: row.sha256,
+      size: row.size,
+      url: formatted.url,
+      proxy_url: formatted.proxy_url,
+      width: row.width,
+      height: row.height,
+      flags: row.flags,
+      expires_at: formatted.expires_at,
+    });
+  }
+  return result;
+}
+
+/** Batch-serializes message rows including authors, mentions, attachments, reactions, and optional referenced messages. */
 export function serializeMessageRows(
   db: AppDatabase,
   rows: MessageRow[],
-  options: { viewerUserId?: string; includeReferenced?: boolean } = {},
+  options: {
+    viewerUserId?: string;
+    includeReferenced?: boolean;
+    formatAttachmentUrl?: (row: AttachmentRow) => FormattedAttachmentUrl;
+  } = {},
 ): SerializedMessage[] {
   if (rows.length === 0) return [];
 
@@ -339,12 +410,10 @@ export function serializeMessageRows(
     }
   }
 
+  const allMessageIds = allRows.map((r) => r.id);
   const userMap = loadPartialUsersMap(db, userIds);
-  const reactionsMap = loadReactionsMap(
-    db,
-    allRows.map((r) => r.id),
-    options.viewerUserId,
-  );
+  const reactionsMap = loadReactionsMap(db, allMessageIds, options.viewerUserId);
+  const attachmentsMap = loadAttachmentsMap(db, allMessageIds, options.formatAttachmentUrl);
 
   const toBase = (row: MessageRow): Omit<SerializedMessage, 'referenced_message'> => {
     const mentionIds = safeJsonParse<string[]>(row.mentions_json, []);
@@ -373,6 +442,7 @@ export function serializeMessageRows(
       mentions: mentionUsers,
       mention_roles: safeJsonParse<string[]>(row.mention_roles_json, []),
       embeds: safeJsonParse<unknown[]>(row.embeds_json, []),
+      attachments: attachmentsMap.get(row.id) ?? [],
       reactions: reactionsMap.get(row.id) ?? [],
       ...(parsedRef ? { message_reference: parsedRef } : {}),
       timestamp: toIsoTimestamp(row.created_at),
@@ -516,7 +586,7 @@ export function resolveChannelAccess(
   };
 }
 
-function assertNotTimedOut(access: ChannelAccessInfo): void {
+export function assertNotTimedOut(access: ChannelAccessInfo): void {
   if (access.isGuild && access.timedOut && !access.isOwner && !hasPermission(access.permissions, PermissionBits.ADMINISTRATOR)) {
     throw new ForbiddenError({
       code: APIErrorCodes.COMMUNICATION_DISABLED,
@@ -525,7 +595,7 @@ function assertNotTimedOut(access: ChannelAccessInfo): void {
   }
 }
 
-function assertThreadMutable(access: ChannelAccessInfo): void {
+export function assertThreadMutable(access: ChannelAccessInfo): void {
   if (!access.isThread) return;
   if (access.threadLocked && !access.isThreadModerator) {
     throw new BadRequestError({
@@ -612,12 +682,14 @@ export class MessageService {
   private readonly snowflakes: SnowflakeGenerator;
   private readonly store: EphemeralStore;
   private readonly bus?: EventBus;
+  private readonly attachmentService?: AttachmentService;
 
   constructor(deps: MessageServiceDeps) {
     this.db = deps.db;
     this.snowflakes = deps.snowflakes;
     this.store = deps.store;
     this.bus = deps.bus;
+    this.attachmentService = deps.attachmentService;
   }
 
   private getMessageRowOrThrow(channelId: string, messageId: string): MessageRow {
@@ -630,8 +702,20 @@ export class MessageService {
     return row;
   }
 
+  private formatAttachmentUrl = (row: AttachmentRow): FormattedAttachmentUrl => {
+    if (this.attachmentService) {
+      return this.attachmentService.formatAttachmentUrl(row);
+    }
+    const fallback = `/media/files/${row.channel_id}/${row.id}/${encodeURIComponent(row.filename)}`;
+    return { url: fallback, proxy_url: fallback, expires_at: null };
+  };
+
   private serializeSingle(row: MessageRow, viewerUserId?: string): SerializedMessage {
-    return serializeMessageRows(this.db, [row], { viewerUserId, includeReferenced: true })[0]!;
+    return serializeMessageRows(this.db, [row], {
+      viewerUserId,
+      includeReferenced: true,
+      formatAttachmentUrl: this.formatAttachmentUrl,
+    })[0]!;
   }
 
   private assertCanReadHistory(access: ChannelAccessInfo): void {
@@ -685,7 +769,15 @@ export class MessageService {
     const rawContent = input.content ?? '';
     const trimmedContent = rawContent.trim();
     const embeds = Array.isArray(input.embeds) ? input.embeds : [];
-    if (!trimmedContent && embeds.length === 0) {
+    const attachmentInputs = Array.isArray(input.attachments) ? input.attachments : [];
+
+    if (attachmentInputs.length > 0 && access.isGuild && !access.isOwner) {
+      if (!hasPermission(access.permissions, PermissionBits.ATTACH_FILES)) {
+        throw new MissingPermissionsError();
+      }
+    }
+
+    if (!trimmedContent && embeds.length === 0 && attachmentInputs.length === 0) {
       throw new BadRequestError({
         code: APIErrorCodes.CANNOT_SEND_EMPTY_MESSAGE,
         message: 'Cannot send an empty message',
@@ -774,6 +866,45 @@ export class MessageService {
           .run(messageId, channelId);
       } else {
         this.db.sqlite.query('UPDATE channels SET last_message_id = ? WHERE id = ?').run(messageId, channelId);
+      }
+
+      if (attachmentInputs.length > 0) {
+        const seenIds = new Set<string>();
+        for (const item of attachmentInputs) {
+          const attId = item.upload_filename ?? (typeof item.id === 'string' ? item.id : undefined);
+          if (!attId || seenIds.has(attId)) {
+            throw new BadRequestError({
+              code: APIErrorCodes.INVALID_FORM_BODY,
+              message: 'Invalid or duplicate attachment reference',
+            });
+          }
+          seenIds.add(attId);
+
+          const attRow = this.db.sqlite
+            .query(
+              `SELECT id, flags, description FROM attachments
+               WHERE id = ? AND channel_id = ? AND uploader_id = ? AND message_id IS NULL
+                 AND status IN ('uploaded', 'completed')`,
+            )
+            .get(attId, channelId, userId) as { id: string; flags: number; description: string | null } | null;
+          if (!attRow) {
+            throw new BadRequestError({
+              code: APIErrorCodes.INVALID_FORM_BODY,
+              message: 'Uploaded attachment not found or not ready',
+            });
+          }
+
+          const nextDescription = item.description !== undefined ? (item.description ?? null) : attRow.description;
+          const CLIENT_ATTACHMENT_FLAGS = (1 << 3) | (1 << 4);
+          const nextFlags = item.flags !== undefined ? (item.flags & CLIENT_ATTACHMENT_FLAGS) : attRow.flags;
+          this.db.sqlite
+            .query(
+              `UPDATE attachments
+               SET message_id = ?, description = ?, flags = ?, status = 'attached'
+               WHERE id = ? AND message_id IS NULL`,
+            )
+            .run(messageId, nextDescription, nextFlags, attId);
+        }
       }
 
       if (!access.isGuild) {
@@ -866,7 +997,11 @@ export class MessageService {
         .all(channelId, limit) as MessageRow[];
     }
 
-    return serializeMessageRows(this.db, rows, { viewerUserId: userId, includeReferenced: true });
+    return serializeMessageRows(this.db, rows, {
+      viewerUserId: userId,
+      includeReferenced: true,
+      formatAttachmentUrl: this.formatAttachmentUrl,
+    });
   }
 
   /** Fetches a single message by ID after verifying channel access and history permissions. */
@@ -908,7 +1043,10 @@ export class MessageService {
 
     const nextContent = input.content !== undefined ? (input.content ?? '') : existing.content;
     const nextEmbeds = input.embeds !== undefined ? input.embeds : safeJsonParse<unknown[]>(existing.embeds_json, []);
-    if (!nextContent.trim() && nextEmbeds.length === 0) {
+    const hasAttachments = Boolean(
+      this.db.sqlite.query('SELECT 1 FROM attachments WHERE message_id = ? LIMIT 1').get(messageId),
+    );
+    if (!nextContent.trim() && nextEmbeds.length === 0 && !hasAttachments) {
       throw new BadRequestError({
         code: APIErrorCodes.CANNOT_SEND_EMPTY_MESSAGE,
         message: 'Cannot edit a message to be empty',
@@ -977,7 +1115,7 @@ export class MessageService {
   }
 
   /** Deletes a message (allowed for the message author or moderators with `MANAGE_MESSAGES`). */
-  deleteMessage(userId: string, channelId: string, messageId: string): void {
+  async deleteMessage(userId: string, channelId: string, messageId: string): Promise<void> {
     const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
     assertThreadMutable(access);
 
@@ -988,6 +1126,12 @@ export class MessageService {
         throw new MissingPermissionsError();
       }
     }
+
+    const storageKeys = (
+      this.db.sqlite.query('SELECT storage_key FROM attachments WHERE message_id = ?').all(messageId) as Array<{
+        storage_key: string;
+      }>
+    ).map((r) => r.storage_key);
 
     this.db.writeTransaction(() => {
       this.db.sqlite.query('DELETE FROM messages WHERE id = ? AND channel_id = ?').run(messageId, channelId);
@@ -1008,6 +1152,10 @@ export class MessageService {
       }
     });
 
+    if (storageKeys.length > 0 && this.attachmentService) {
+      await this.attachmentService.deleteAttachmentFiles(storageKeys);
+    }
+
     this.bus?.emit('MESSAGE_DELETE', {
       id: messageId,
       channel_id: channelId,
@@ -1016,7 +1164,7 @@ export class MessageService {
   }
 
   /** Bulk-deletes multiple messages in a guild channel, requiring `MANAGE_MESSAGES`. */
-  bulkDeleteMessages(userId: string, channelId: string, messageIds: string[]): void {
+  async bulkDeleteMessages(userId: string, channelId: string, messageIds: string[]): Promise<void> {
     const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
     if (!access.isGuild) {
       throw new BadRequestError({
@@ -1038,6 +1186,7 @@ export class MessageService {
     }
 
     const placeholders = uniqueIds.map(() => '?').join(', ');
+    const deletedStorageKeys: string[] = [];
     const deletedCount = this.db.writeTransaction(() => {
       const existing = this.db.sqlite
         .query(`SELECT id FROM messages WHERE channel_id = ? AND id IN (${placeholders})`)
@@ -1046,6 +1195,12 @@ export class MessageService {
 
       const existingIds = existing.map((r) => r.id);
       const delPlaceholders = existingIds.map(() => '?').join(', ');
+      const attachmentRows = this.db.sqlite
+        .query(`SELECT storage_key FROM attachments WHERE message_id IN (${delPlaceholders})`)
+        .all(...existingIds) as Array<{ storage_key: string }>;
+      for (const row of attachmentRows) {
+        deletedStorageKeys.push(row.storage_key);
+      }
       this.db.sqlite
         .query(`DELETE FROM messages WHERE channel_id = ? AND id IN (${delPlaceholders})`)
         .run(channelId, ...existingIds);
@@ -1065,6 +1220,10 @@ export class MessageService {
 
       return existingIds.length;
     });
+
+    if (deletedStorageKeys.length > 0 && this.attachmentService) {
+      await this.attachmentService.deleteAttachmentFiles(deletedStorageKeys);
+    }
 
     if (deletedCount > 0) {
       this.bus?.emit('MESSAGE_DELETE_BULK', {
@@ -1412,7 +1571,11 @@ export class MessageService {
 
     const hasMore = rows.length > limit;
     const sliced = hasMore ? rows.slice(0, limit) : rows;
-    const serialized = serializeMessageRows(this.db, sliced, { viewerUserId: userId, includeReferenced: false });
+    const serialized = serializeMessageRows(this.db, sliced, {
+      viewerUserId: userId,
+      includeReferenced: false,
+      formatAttachmentUrl: this.formatAttachmentUrl,
+    });
 
     return {
       items: serialized.map((msg) => {

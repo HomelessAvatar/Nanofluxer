@@ -9,6 +9,7 @@ import {
 } from '../core/Constants';
 import { MissingAccessError, NotFoundError, ValidationError } from '../core/Errors';
 import type { AppDatabase } from '../db/Database';
+import type { AttachmentService } from '../media/AttachmentService';
 import {
   type ChannelRow,
   isPrivateChannelType,
@@ -24,6 +25,7 @@ import { computeChannelPermissions, hasPermission } from '../permissions/Permiss
 
 export interface SearchServiceDeps {
   db: AppDatabase;
+  attachmentService?: AttachmentService;
 }
 
 export type SearchScope =
@@ -158,9 +160,11 @@ function serializeSearchChannel(db: AppDatabase, row: ChannelRow, currentUserId:
 /** Domain service executing permission-scoped SQLite FTS5 message search. */
 export class SearchService {
   private readonly db: AppDatabase;
+  private readonly attachmentService?: AttachmentService;
 
   constructor(deps: SearchServiceDeps) {
     this.db = deps.db;
+    this.attachmentService = deps.attachmentService;
   }
 
   private isGuildChannelSearchable(channel: ChannelRow, userId: string): boolean {
@@ -428,6 +432,9 @@ export class SearchService {
     const serializedMessages = serializeMessageRows(this.db, rows, {
       viewerUserId: query.userId,
       includeReferenced: false,
+      formatAttachmentUrl: this.attachmentService
+        ? (row) => this.attachmentService!.formatAttachmentUrl(row)
+        : undefined,
     }).map(({ referenced_message: _ref, ...rest }) => rest);
 
     const referencedChannelIds = new Set(rows.map((r) => r.channel_id));

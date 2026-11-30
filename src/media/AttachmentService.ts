@@ -1,0 +1,700 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import type { AppConfig } from '../config/Config';
+import { APIErrorCodes, PermissionBits } from '../core/Constants';
+import {
+  BadRequestError,
+  ConflictError,
+  ForbiddenError,
+  MissingAccessError,
+  MissingPermissionsError,
+  NotFoundError,
+  PayloadTooLargeError,
+  UnauthorizedError,
+} from '../core/Errors';
+import type { SnowflakeGenerator } from '../core/Snowflake';
+import type { AppDatabase } from '../db/Database';
+import {
+  assertNotTimedOut,
+  assertThreadMutable,
+  resolveChannelAccess,
+} from '../message/MessageService';
+import { hasPermission } from '../permissions/Permissions';
+import type { ReadStreamRange, ReadStreamResult, StorageDriver } from '../storage/StorageDriver';
+
+const MAX_FILENAME_LENGTH = 200;
+const CONTROL_AND_UNSAFE_FILENAME_CHARS_RE = /[\u0000-\u001f\u007f<>:"|?*]/g;
+const SNOWFLAKE_RE = /^\d+$/;
+const MIME_TYPE_RE = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i;
+
+const EXTENSION_MIME_MAP: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+  '.txt': 'text/plain; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
+  '.json': 'application/json',
+  '.pdf': 'application/pdf',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.flac': 'audio/flac',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.zip': 'application/zip',
+};
+
+const DANGEROUS_INLINE_MIME_TYPES = new Set([
+  'text/html',
+  'application/xhtml+xml',
+  'image/svg+xml',
+  'application/xml',
+  'text/xml',
+]);
+
+export interface AttachmentRow {
+  id: string;
+  message_id: string | null;
+  channel_id: string;
+  uploader_id: string | null;
+  filename: string;
+  content_type: string | null;
+  size: number;
+  storage_key: string;
+  sha256: string | null;
+  width: number | null;
+  height: number | null;
+  description: string | null;
+  flags: number;
+  status: string;
+  expires_at: string | null;
+  created_at: string;
+}
+
+export interface AttachmentServiceDeps {
+  db: AppDatabase;
+  config: AppConfig;
+  snowflakes: SnowflakeGenerator;
+  storage: StorageDriver;
+}
+
+export interface PresignedUploadRequestItem {
+  id: number | string;
+  filename: string;
+  file_size: number;
+  content_type?: string;
+}
+
+export interface PresignedUploadResponseItem {
+  id: number | string;
+  attachment_id: string;
+  upload_mode: 'singlepart';
+  filename: string;
+  upload_filename: string;
+  upload_url: string;
+  file_size: number;
+  content_type: string;
+  expires_at: string;
+}
+
+export interface CompleteUploadRequestItem {
+  upload_filename: string;
+  upload_id?: string;
+}
+
+export interface CompleteUploadResponseItem {
+  upload_filename: string;
+  attachment_id: string;
+  filename: string;
+  content_type: string | null;
+  size: number;
+  sha256: string | null;
+  url: string;
+}
+
+export interface FormattedAttachmentUrl {
+  url: string;
+  proxy_url: string;
+  expires_at: string | null;
+}
+
+export interface SerializedAttachment {
+  id: string;
+  filename: string;
+  description?: string;
+  content_type: string | null;
+  content_hash: string | null;
+  size: number;
+  url: string;
+  proxy_url: string;
+  width: number | null;
+  height: number | null;
+  flags: number;
+  expires_at: string | null;
+}
+
+export interface ReadableAttachment {
+  row: AttachmentRow;
+  size: number;
+  etag: string;
+  contentType: string;
+  disposition: string;
+  cacheControl: string;
+  openStream: (range?: ReadStreamRange) => Promise<ReadStreamResult>;
+}
+
+interface UploadTokenPayload {
+  p: 'upload';
+  id: string;
+  ch: string;
+  u: string;
+  exp: number;
+}
+
+/** Strips path traversal segments, separators, and control characters from untrusted filenames. */
+export function sanitizeFilename(raw: string): string {
+  const withoutControls = raw.replace(CONTROL_AND_UNSAFE_FILENAME_CHARS_RE, '');
+  const segments = withoutControls
+    .split(/[\\/]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0 && s !== '.' && s !== '..');
+  let base = segments.length > 0 ? segments[segments.length - 1]! : '';
+  base = base.replace(/\.{2,}/g, '.').replace(/^\.+/, '').trim();
+  if (!base || base === '.' || base === '..') {
+    return 'file';
+  }
+  if (base.length > MAX_FILENAME_LENGTH) {
+    const dotIndex = base.lastIndexOf('.');
+    if (dotIndex > 0 && base.length - dotIndex <= 16) {
+      const ext = base.slice(dotIndex);
+      base = `${base.slice(0, MAX_FILENAME_LENGTH - ext.length)}${ext}`;
+    } else {
+      base = base.slice(0, MAX_FILENAME_LENGTH);
+    }
+  }
+  return base;
+}
+
+/** Validates whether a raw route/URL filename segment is strictly a safe single basename. */
+export function isSafeRouteFilename(filename: string): boolean {
+  if (!filename || filename.length > MAX_FILENAME_LENGTH) return false;
+  if (filename === '.' || filename === '..' || filename.includes('..')) return false;
+  if (filename.includes('/') || filename.includes('\\') || filename.includes('\0')) return false;
+  if (/[\u0000-\u001f\u007f]/.test(filename)) return false;
+  return true;
+}
+
+export function inferContentType(filename: string, explicit?: string | null): string {
+  if (explicit) {
+    const trimmed = explicit.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+    if (MIME_TYPE_RE.test(trimmed)) {
+      return trimmed;
+    }
+  }
+  const dotIdx = filename.lastIndexOf('.');
+  if (dotIdx >= 0) {
+    const ext = filename.slice(dotIdx).toLowerCase();
+    const mapped = EXTENSION_MIME_MAP[ext];
+    if (mapped) return mapped;
+  }
+  return 'application/octet-stream';
+}
+
+function constantTimeEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+/** Manages attachment upload presigning, streaming disk persistence, HMAC tokens, URL refresh, and access-checked reads. */
+export class AttachmentService {
+  private readonly db: AppDatabase;
+  private readonly config: AppConfig;
+  private readonly snowflakes: SnowflakeGenerator;
+  private readonly storage: StorageDriver;
+  private readonly signingSecret: string;
+  private readonly publicBaseUrl: string;
+
+  constructor(deps: AttachmentServiceDeps) {
+    this.db = deps.db;
+    this.config = deps.config;
+    this.snowflakes = deps.snowflakes;
+    this.storage = deps.storage;
+    const configuredSecret = deps.config.media.signingSecret.trim();
+    this.signingSecret = configuredSecret.length > 0 ? configuredSecret : randomBytes(32).toString('hex');
+    this.publicBaseUrl = deps.config.server.publicUrl.replace(/\/+$/, '');
+  }
+
+  private signHmac(message: string): string {
+    return createHmac('sha256', this.signingSecret).update(message).digest('base64url');
+  }
+
+  private createUploadToken(payload: UploadTokenPayload): string {
+    const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+    const sig = this.signHmac(`upload:${encoded}`);
+    return `${encoded}.${sig}`;
+  }
+
+  private verifyUploadToken(token: string | undefined, expectedAttachmentId: string): UploadTokenPayload {
+    if (!token) {
+      throw new UnauthorizedError({ code: APIErrorCodes.INVALID_TOKEN, message: 'Missing upload token' });
+    }
+    const dot = token.indexOf('.');
+    if (dot <= 0 || dot === token.length - 1) {
+      throw new ForbiddenError({ code: APIErrorCodes.INVALID_TOKEN, message: 'Invalid upload token' });
+    }
+    const encoded = token.slice(0, dot);
+    const sig = token.slice(dot + 1);
+    const expectedSig = this.signHmac(`upload:${encoded}`);
+    if (!constantTimeEquals(sig, expectedSig)) {
+      throw new ForbiddenError({ code: APIErrorCodes.INVALID_TOKEN, message: 'Invalid upload token signature' });
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+    } catch {
+      throw new ForbiddenError({ code: APIErrorCodes.INVALID_TOKEN, message: 'Malformed upload token' });
+    }
+
+    const record = parsed as Partial<UploadTokenPayload> | null;
+    if (
+      !record ||
+      record.p !== 'upload' ||
+      typeof record.id !== 'string' ||
+      typeof record.ch !== 'string' ||
+      typeof record.u !== 'string' ||
+      typeof record.exp !== 'number' ||
+      record.id !== expectedAttachmentId
+    ) {
+      throw new ForbiddenError({ code: APIErrorCodes.INVALID_TOKEN, message: 'Invalid upload token payload' });
+    }
+
+    if (Date.now() > record.exp) {
+      throw new ForbiddenError({ code: APIErrorCodes.INVALID_TOKEN, message: 'Upload token expired' });
+    }
+
+    return record as UploadTokenPayload;
+  }
+
+  private signReadParams(channelId: string, attachmentId: string, filename: string): { ex: number; hm: string } {
+    const ex = Math.floor(Date.now() / 1000) + this.config.media.readUrlTtlSeconds;
+    const hm = this.signHmac(`read:${channelId}:${attachmentId}:${filename}:${ex}`);
+    return { ex, hm };
+  }
+
+  private verifyReadSignature(
+    channelId: string,
+    attachmentId: string,
+    filename: string,
+    exRaw: string | undefined,
+    hmRaw: string | undefined,
+  ): void {
+    if (!exRaw || !hmRaw || !/^\d+$/.test(exRaw)) {
+      throw new ForbiddenError({ code: APIErrorCodes.INVALID_TOKEN, message: 'Missing or invalid media signature' });
+    }
+    const ex = Number(exRaw);
+    const expected = this.signHmac(`read:${channelId}:${attachmentId}:${filename}:${ex}`);
+    if (!constantTimeEquals(hmRaw, expected)) {
+      throw new ForbiddenError({ code: APIErrorCodes.INVALID_TOKEN, message: 'Invalid media signature' });
+    }
+    if (Math.floor(Date.now() / 1000) > ex) {
+      throw new ForbiddenError({ code: APIErrorCodes.INVALID_TOKEN, message: 'Media signature expired' });
+    }
+  }
+
+  private assertCanUploadToChannel(userId: string, channelId: string): void {
+    const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
+    assertNotTimedOut(access);
+    assertThreadMutable(access);
+    if (access.isGuild && !access.isOwner) {
+      if (
+        !hasPermission(access.permissions, PermissionBits.SEND_MESSAGES) ||
+        !hasPermission(access.permissions, PermissionBits.ATTACH_FILES)
+      ) {
+        throw new MissingPermissionsError();
+      }
+    }
+  }
+
+  /** Creates pending attachment rows and signed singlepart PUT upload URLs for a channel. */
+  async requestUploadTargets(
+    userId: string,
+    channelId: string,
+    items: PresignedUploadRequestItem[],
+  ): Promise<PresignedUploadResponseItem[]> {
+    this.assertCanUploadToChannel(userId, channelId);
+
+    const maxBytes = this.config.media.maxFileSizeBytes;
+    for (const item of items) {
+      if (item.file_size > maxBytes) {
+        throw new PayloadTooLargeError(maxBytes);
+      }
+    }
+
+    const expiresAtMs = Date.now() + this.config.media.uploadUrlTtlSeconds * 1000;
+    const expiresAtIso = new Date(expiresAtMs).toISOString();
+    const results: PresignedUploadResponseItem[] = [];
+
+    for (const item of items) {
+      const safeFilename = sanitizeFilename(item.filename);
+      const attachmentId = this.snowflakes.generateString();
+      const contentType = inferContentType(safeFilename, item.content_type);
+      const storageKey = `attachments/${channelId}/${attachmentId}/${safeFilename}`;
+
+      await this.storage.createUploadTarget({
+        uploadId: attachmentId,
+        storageKey,
+        contentType,
+        maxBytes,
+        expiresAt: expiresAtIso,
+      });
+
+      this.db.sqlite
+        .query(
+          `INSERT INTO attachments (
+            id, message_id, channel_id, uploader_id, filename, content_type,
+            size, storage_key, status, expires_at
+          ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+        )
+        .run(attachmentId, channelId, userId, safeFilename, contentType, item.file_size, storageKey, expiresAtIso);
+
+      const token = this.createUploadToken({
+        p: 'upload',
+        id: attachmentId,
+        ch: channelId,
+        u: userId,
+        exp: expiresAtMs,
+      });
+
+      results.push({
+        id: item.id,
+        attachment_id: attachmentId,
+        upload_mode: 'singlepart',
+        filename: safeFilename,
+        upload_filename: attachmentId,
+        upload_url: `${this.publicBaseUrl}/media/upload/${attachmentId}?token=${encodeURIComponent(token)}`,
+        file_size: item.file_size,
+        content_type: contentType,
+        expires_at: expiresAtIso,
+      });
+    }
+
+    return results;
+  }
+
+  /** Streams an incoming binary PUT payload directly to disk while enforcing `maxFileSizeBytes`. */
+  async handleStreamingUpload(params: {
+    attachmentId: string;
+    token: string | undefined;
+    contentLengthHeader: string | undefined;
+    bodyStream: ReadableStream<Uint8Array> | null;
+    authenticatedUserId?: string;
+  }): Promise<{
+    id: string;
+    attachment_id: string;
+    upload_filename: string;
+    filename: string;
+    size: number;
+    sha256: string;
+    etag: string;
+    status: 'uploaded';
+  }> {
+    let tokenPayload: UploadTokenPayload;
+    try {
+      tokenPayload = this.verifyUploadToken(params.token, params.attachmentId);
+    } catch (error) {
+      await params.bodyStream?.cancel().catch(() => undefined);
+      throw error;
+    }
+
+    if (params.authenticatedUserId && params.authenticatedUserId !== tokenPayload.u) {
+      await params.bodyStream?.cancel().catch(() => undefined);
+      throw new MissingAccessError();
+    }
+
+    const row = this.db.sqlite
+      .query('SELECT * FROM attachments WHERE id = ? AND channel_id = ?')
+      .get(params.attachmentId, tokenPayload.ch) as AttachmentRow | null;
+    if (!row) {
+      await params.bodyStream?.cancel().catch(() => undefined);
+      throw new NotFoundError({ message: 'Attachment upload target not found' });
+    }
+    if (row.uploader_id !== tokenPayload.u) {
+      await params.bodyStream?.cancel().catch(() => undefined);
+      throw new MissingAccessError();
+    }
+    if (row.status !== 'pending') {
+      await params.bodyStream?.cancel().catch(() => undefined);
+      throw new ConflictError({ message: 'Attachment upload already finalized' });
+    }
+
+    const maxBytes = this.config.media.maxFileSizeBytes;
+    if (params.contentLengthHeader !== undefined) {
+      const declaredLength = Number(params.contentLengthHeader);
+      if (!Number.isFinite(declaredLength) || declaredLength < 0 || !Number.isInteger(declaredLength)) {
+        await params.bodyStream?.cancel().catch(() => undefined);
+        throw new BadRequestError({ message: 'Invalid Content-Length header' });
+      }
+      if (declaredLength > maxBytes) {
+        await params.bodyStream?.cancel().catch(() => undefined);
+        throw new PayloadTooLargeError(maxBytes);
+      }
+    }
+
+    const stream =
+      params.bodyStream ??
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.close();
+        },
+      });
+
+    const written = await this.storage.writeStream(row.storage_key, stream, { maxBytes });
+
+    this.db.sqlite
+      .query("UPDATE attachments SET size = ?, sha256 = ?, status = 'uploaded' WHERE id = ? AND status = 'pending'")
+      .run(written.size, written.sha256, row.id);
+
+    return {
+      id: row.id,
+      attachment_id: row.id,
+      upload_filename: row.id,
+      filename: row.filename,
+      size: written.size,
+      sha256: written.sha256,
+      etag: written.etag,
+      status: 'uploaded',
+    };
+  }
+
+  /** Finalizes uploaded attachments so they can be linked to a message. */
+  async completeUploads(
+    userId: string,
+    channelId: string,
+    uploads: CompleteUploadRequestItem[],
+  ): Promise<CompleteUploadResponseItem[]> {
+    this.assertCanUploadToChannel(userId, channelId);
+
+    const results: CompleteUploadResponseItem[] = [];
+    for (const item of uploads) {
+      const row = this.db.sqlite
+        .query('SELECT * FROM attachments WHERE id = ? AND channel_id = ?')
+        .get(item.upload_filename, channelId) as AttachmentRow | null;
+      if (!row) {
+        throw new NotFoundError({ message: 'Uploaded attachment not found' });
+      }
+      if (row.uploader_id !== userId) {
+        throw new MissingAccessError();
+      }
+      if (row.status !== 'uploaded' && row.status !== 'completed') {
+        throw new BadRequestError({ message: 'Attachment upload has not received data yet' });
+      }
+      if (this.storage.statObject) {
+        const meta = await this.storage.statObject(row.storage_key);
+        if (!meta) {
+          throw new NotFoundError({ message: 'Uploaded attachment object missing from storage' });
+        }
+      }
+
+      if (row.status !== 'completed') {
+        this.db.sqlite
+          .query("UPDATE attachments SET status = 'completed' WHERE id = ? AND status = 'uploaded'")
+          .run(row.id);
+      }
+
+      const formatted = this.formatAttachmentUrl(row);
+      results.push({
+        upload_filename: row.id,
+        attachment_id: row.id,
+        filename: row.filename,
+        content_type: row.content_type,
+        size: row.size,
+        sha256: row.sha256,
+        url: formatted.url,
+      });
+    }
+    return results;
+  }
+
+  /** Formats the public or signed read URL for an attachment row. */
+  formatAttachmentUrl(row: Pick<AttachmentRow, 'id' | 'channel_id' | 'filename'>): FormattedAttachmentUrl {
+    const base = `${this.publicBaseUrl}/media/files/${row.channel_id}/${row.id}/${encodeURIComponent(row.filename)}`;
+    if (!this.config.media.signedReadUrls) {
+      return { url: base, proxy_url: base, expires_at: null };
+    }
+    const { ex, hm } = this.signReadParams(row.channel_id, row.id, row.filename);
+    const signed = `${base}?ex=${ex}&hm=${hm}`;
+    return {
+      url: signed,
+      proxy_url: signed,
+      expires_at: new Date(ex * 1000).toISOString(),
+    };
+  }
+
+  /** Re-signs instance attachment URLs and returns non-instance URLs unchanged. */
+  refreshUrls(urls: string[]): Array<{ original: string; refreshed: string }> {
+    let publicOrigin: string | null = null;
+    let publicPathPrefix = '';
+    try {
+      const parsedBase = new URL(this.publicBaseUrl);
+      publicOrigin = parsedBase.origin;
+      publicPathPrefix = parsedBase.pathname.replace(/\/+$/, '');
+    } catch {
+      publicOrigin = null;
+    }
+
+    return urls.map((original) => {
+      let target: URL;
+      let isRelative = false;
+      try {
+        target = new URL(original);
+      } catch {
+        if (!original.startsWith('/')) {
+          return { original, refreshed: original };
+        }
+        isRelative = true;
+        target = new URL(original, this.publicBaseUrl);
+      }
+
+      if (!isRelative && publicOrigin && target.origin !== publicOrigin) {
+        return { original, refreshed: original };
+      }
+
+      let pathname = target.pathname;
+      if (publicPathPrefix && pathname.startsWith(`${publicPathPrefix}/`)) {
+        pathname = pathname.slice(publicPathPrefix.length);
+      }
+      pathname = pathname.replace(/^\/v\d+(?=\/)/, '');
+
+      const match = /^\/media\/files\/(\d+)\/(\d+)\/([^/]+)$/.exec(pathname);
+      if (!match) {
+        return { original, refreshed: original };
+      }
+
+      const channelId = match[1]!;
+      const attachmentId = match[2]!;
+      let decodedFilename: string;
+      try {
+        decodedFilename = decodeURIComponent(match[3]!);
+      } catch {
+        return { original, refreshed: original };
+      }
+      if (!SNOWFLAKE_RE.test(channelId) || !SNOWFLAKE_RE.test(attachmentId) || !isSafeRouteFilename(decodedFilename)) {
+        return { original, refreshed: original };
+      }
+
+      const base = `${this.publicBaseUrl}/media/files/${channelId}/${attachmentId}/${encodeURIComponent(decodedFilename)}`;
+      const preservedParams = new URLSearchParams();
+      for (const [k, v] of target.searchParams.entries()) {
+        if (k !== 'ex' && k !== 'hm') {
+          preservedParams.append(k, v);
+        }
+      }
+
+      if (this.config.media.signedReadUrls) {
+        const { ex, hm } = this.signReadParams(channelId, attachmentId, decodedFilename);
+        preservedParams.set('ex', String(ex));
+        preservedParams.set('hm', hm);
+      }
+
+      const qs = preservedParams.toString();
+      return {
+        original,
+        refreshed: qs ? `${base}?${qs}` : base,
+      };
+    });
+  }
+
+  /** Resolves an attachment for reading after enforcing auth, channel/DM access, and HMAC read signature. */
+  async resolveReadableAttachment(params: {
+    userId?: string;
+    channelId: string;
+    attachmentId: string;
+    rawFilename: string;
+    ex?: string;
+    hm?: string;
+    download?: boolean;
+  }): Promise<ReadableAttachment> {
+    let decodedFilename: string;
+    try {
+      decodedFilename = decodeURIComponent(params.rawFilename);
+    } catch {
+      throw new NotFoundError({ message: 'Attachment not found' });
+    }
+
+    if (!isSafeRouteFilename(decodedFilename)) {
+      throw new BadRequestError({ message: 'Invalid attachment filename' });
+    }
+
+    if (!this.config.media.publicCaddyServe) {
+      if (!params.userId) {
+        throw new UnauthorizedError({ code: APIErrorCodes.UNAUTHORIZED });
+      }
+      const access = resolveChannelAccess(this.db, params.channelId, params.userId);
+      if (access.isGuild && !access.isOwner && !hasPermission(access.permissions, PermissionBits.READ_MESSAGE_HISTORY)) {
+        throw new MissingAccessError();
+      }
+    }
+
+    if (this.config.media.signedReadUrls) {
+      this.verifyReadSignature(params.channelId, params.attachmentId, decodedFilename, params.ex, params.hm);
+    }
+
+    const row = this.db.sqlite
+      .query('SELECT * FROM attachments WHERE id = ? AND channel_id = ?')
+      .get(params.attachmentId, params.channelId) as AttachmentRow | null;
+    if (!row || row.filename !== decodedFilename) {
+      throw new NotFoundError({ message: 'Attachment not found' });
+    }
+
+    const isReadableStatus =
+      row.status === 'attached' ||
+      (!this.config.media.publicCaddyServe &&
+        params.userId !== undefined &&
+        row.uploader_id === params.userId &&
+        (row.status === 'uploaded' || row.status === 'completed'));
+    if (!isReadableStatus) {
+      throw new NotFoundError({ message: 'Attachment not found' });
+    }
+
+    const stat = this.storage.statObject ? await this.storage.statObject(row.storage_key) : null;
+    const size = stat ? stat.size : row.size;
+    if (this.storage.statObject && !stat) {
+      throw new NotFoundError({ message: 'Attachment file not found' });
+    }
+
+    const etag = `"${row.sha256 ?? `${row.id}-${size}`}"`;
+    const contentType = row.content_type || inferContentType(row.filename);
+    const baseMime = contentType.split(';', 1)[0]?.trim().toLowerCase() ?? 'application/octet-stream';
+    const dispositionType = params.download || DANGEROUS_INLINE_MIME_TYPES.has(baseMime) ? 'attachment' : 'inline';
+    const headerFilename = row.filename.replace(/["\\\r\n]/g, '_');
+    const disposition = `${dispositionType}; filename="${headerFilename}"; filename*=UTF-8''${encodeURIComponent(row.filename)}`;
+    const cacheVisibility = this.config.media.publicCaddyServe ? 'public' : 'private';
+    const cacheControl = `${cacheVisibility}, max-age=${this.config.media.readUrlTtlSeconds}`;
+
+    return {
+      row,
+      size,
+      etag,
+      contentType,
+      disposition,
+      cacheControl,
+      openStream: (range?: ReadStreamRange) => this.storage.openReadStream(row.storage_key, range),
+    };
+  }
+
+  /** Deletes physical media objects from storage (best-effort for message/channel cleanup). */
+  async deleteAttachmentFiles(storageKeys: string[]): Promise<void> {
+    if (storageKeys.length === 0) return;
+    await Promise.allSettled(storageKeys.map((key) => this.storage.deleteObject(key)));
+  }
+}

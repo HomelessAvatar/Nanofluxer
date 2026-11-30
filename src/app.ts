@@ -19,12 +19,16 @@ import {
   type PushConfigProviderHook,
   type SsoProviderHook,
 } from './instance/InstanceController';
+import { AttachmentController } from './media/AttachmentController';
+import { AttachmentService } from './media/AttachmentService';
 import { MessageController } from './message/MessageController';
 import { MessageService } from './message/MessageService';
 import type { EphemeralStore } from './runtime/EphemeralStore';
 import type { EventBus } from './runtime/EventBus';
 import { SearchController } from './search/SearchController';
 import { SearchService } from './search/SearchService';
+import { LocalStorageDriver } from './storage/LocalStorageDriver';
+import type { StorageDriver } from './storage/StorageDriver';
 
 export interface HttpAppDeps {
   config: AppConfig;
@@ -33,9 +37,11 @@ export interface HttpAppDeps {
   store: EphemeralStore;
   bus?: EventBus;
   emailDriver?: EmailDriver;
+  storageDriver?: StorageDriver;
   authService?: AuthService;
   oidcService?: OidcService;
   guildService?: GuildService;
+  attachmentService?: AttachmentService;
   messageService?: MessageService;
   searchService?: SearchService;
   ssoProvider?: SsoProviderHook;
@@ -46,6 +52,7 @@ export interface HttpAppDeps {
       authService: AuthService;
       emailDriver: EmailDriver;
       guildService: GuildService;
+      attachmentService: AttachmentService;
       messageService: MessageService;
       searchService: SearchService;
     },
@@ -81,6 +88,15 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
       snowflakes: deps.snowflakes,
       bus: deps.bus,
     });
+  const storageDriver = deps.storageDriver ?? new LocalStorageDriver(deps.config.media.dataDir);
+  const attachmentService =
+    deps.attachmentService ??
+    new AttachmentService({
+      db: deps.db,
+      config: deps.config,
+      snowflakes: deps.snowflakes,
+      storage: storageDriver,
+    });
   const messageService =
     deps.messageService ??
     new MessageService({
@@ -88,11 +104,13 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
       snowflakes: deps.snowflakes,
       store: deps.store,
       bus: deps.bus,
+      attachmentService,
     });
   const searchService =
     deps.searchService ??
     new SearchService({
       db: deps.db,
+      attachmentService,
     });
 
   const routes = new Hono<AppEnv>({ strict: true });
@@ -130,9 +148,17 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
   AuthController(routes, { authService, oidcService, config: deps.config });
   GatewayController(routes, { config: deps.config, db: deps.db });
   GuildController(routes, { guildService });
+  AttachmentController(routes, { attachmentService, config: deps.config });
   MessageController(routes, { messageService });
   SearchController(routes, { searchService });
-  deps.registerRoutes?.(routes, { authService, emailDriver, guildService, messageService, searchService });
+  deps.registerRoutes?.(routes, {
+    authService,
+    emailDriver,
+    guildService,
+    attachmentService,
+    messageService,
+    searchService,
+  });
 
   const app = new Hono<AppEnv>({ strict: true });
   app.onError(errorHandler);

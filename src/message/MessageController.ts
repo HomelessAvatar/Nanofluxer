@@ -23,9 +23,21 @@ const MessageReferenceSchema = z.object({
   type: z.number().int().min(0).max(1).optional(),
 });
 
+const MessageAttachmentInputSchema = z.object({
+  id: z.union([z.coerce.number().int(), z.string().min(1)]).optional(),
+  upload_filename: z.string().min(1).max(1024).optional(),
+  filename: z.string().min(1).max(1024).optional(),
+  title: z.string().min(1).max(1024).nullish(),
+  description: z.string().min(1).max(4096).nullish(),
+  flags: z.number().int().min(0).optional(),
+  content_type: z.string().max(255).optional(),
+  file_size: z.number().int().nonnegative().optional(),
+});
+
 const SendMessageSchema = z.object({
   content: z.string().max(4000).nullish(),
   embeds: z.array(z.unknown()).max(10).optional(),
+  attachments: z.array(MessageAttachmentInputSchema).max(10).optional(),
   message_reference: MessageReferenceSchema.nullish(),
   allowed_mentions: AllowedMentionsSchema.nullish(),
   flags: z.number().int().min(0).optional(),
@@ -223,15 +235,15 @@ export function MessageController(app: Hono<AppEnv>, deps: MessageControllerDeps
     const user = ctx.get('user')!;
     const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
     const body = await parseJson(ctx, BulkDeleteSchema);
-    messageService.bulkDeleteMessages(user.id, channelId, body.message_ids);
+    await messageService.bulkDeleteMessages(user.id, channelId, body.message_ids);
     return ctx.body(null, 204);
   });
 
-  app.delete('/channels/:channel_id/messages/:message_id', requireAuth, (ctx) => {
+  app.delete('/channels/:channel_id/messages/:message_id', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
     const messageId = requireSnowflakeParam(ctx.req.param('message_id'), 'message_id');
-    messageService.deleteMessage(user.id, channelId, messageId);
+    await messageService.deleteMessage(user.id, channelId, messageId);
     return ctx.body(null, 204);
   });
 
