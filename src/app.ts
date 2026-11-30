@@ -13,6 +13,7 @@ import type { AppDatabase } from './db/Database';
 import { createEmailDriver, type EmailDriver } from './email/EmailDriver';
 import { GuildController } from './guild/GuildController';
 import { GuildService } from './guild/GuildService';
+import { GatewayController } from './gateway/GatewayController';
 import {
   InstanceController,
   type PushConfigProviderHook,
@@ -127,6 +128,7 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
     pushConfigProvider: deps.pushConfigProvider,
   });
   AuthController(routes, { authService, oidcService, config: deps.config });
+  GatewayController(routes, { config: deps.config, db: deps.db });
   GuildController(routes, { guildService });
   MessageController(routes, { messageService });
   SearchController(routes, { searchService });

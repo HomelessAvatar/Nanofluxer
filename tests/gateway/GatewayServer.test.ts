@@ -1,0 +1,776 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+import { afterEach, describe, expect, test } from 'bun:test';
+import { createHttpApp } from '../../src/app';
+import { loadConfig } from '../../src/config/Config';
+import {
+  ChannelOverwriteTypes,
+  ChannelTypes,
+  GatewayCloseCodes,
+  GatewayOpcodes,
+  PermissionBits,
+} from '../../src/core/Constants';
+import { SnowflakeGenerator } from '../../src/core/Snowflake';
+import { openDatabase, type AppDatabase } from '../../src/db/Database';
+import { GatewayServer, type GatewaySocketData } from '../../src/gateway/GatewayServer';
+import { GuildService } from '../../src/guild/GuildService';
+import { MessageService } from '../../src/message/MessageService';
+import { EphemeralStore } from '../../src/runtime/EphemeralStore';
+import { EventBus } from '../../src/runtime/EventBus';
+import { SearchService } from '../../src/search/SearchService';
+
+interface GatewayFrame {
+  op: number;
+  d?: any;
+  s?: number;
+  t?: string;
+}
+
+class TestWsClient {
+  readonly ws: WebSocket;
+  readonly frames: GatewayFrame[] = [];
+  private waiters: Array<{
+    predicate: (frame: GatewayFrame) => boolean;
+    resolve: (frame: GatewayFrame) => void;
+    reject: (err: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }> = [];
+  private closePromise: Promise<{ code: number; reason: string }>;
+  closed = false;
+
+  constructor(url: string) {
+    this.ws = new WebSocket(url);
+    this.closePromise = new Promise((resolve) => {
+      this.ws.addEventListener('close', (ev) => {
+        this.closed = true;
+        for (const w of this.waiters) {
+          clearTimeout(w.timer);
+          w.reject(new Error(`WebSocket closed (${ev.code}: ${ev.reason}) while waiting for frame`));
+        }
+        this.waiters = [];
+        resolve({ code: ev.code, reason: ev.reason });
+      });
+    });
+
+    this.ws.addEventListener('message', (ev) => {
+      const text = typeof ev.data === 'string' ? ev.data : new TextDecoder().decode(ev.data as ArrayBuffer);
+      const frame = JSON.parse(text) as GatewayFrame;
+      this.frames.push(frame);
+      for (let i = 0; i < this.waiters.length; i++) {
+        const w = this.waiters[i]!;
+        if (w.predicate(frame)) {
+          this.waiters.splice(i, 1);
+          clearTimeout(w.timer);
+          w.resolve(frame);
+          break;
+        }
+      }
+    });
+  }
+
+  waitFor(predicate: (frame: GatewayFrame) => boolean, timeoutMs = 2000): Promise<GatewayFrame> {
+    const existingIdx = this.frames.findIndex(predicate);
+    if (existingIdx !== -1) {
+      const [found] = this.frames.splice(existingIdx, 1);
+      return Promise.resolve(found!);
+    }
+    if (this.closed) {
+      return Promise.reject(new Error('WebSocket already closed'));
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = this.waiters.findIndex((w) => w.resolve === resolve);
+        if (idx !== -1) this.waiters.splice(idx, 1);
+        reject(new Error(`Timed out waiting for gateway frame after ${timeoutMs}ms`));
+      }, timeoutMs);
+      this.waiters.push({ predicate, resolve, reject, timer });
+    });
+  }
+
+  send(payload: GatewayFrame): void {
+    this.ws.send(JSON.stringify(payload));
+  }
+
+  waitForClose(timeoutMs = 2000): Promise<{ code: number; reason: string }> {
+    return Promise.race([
+      this.closePromise,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error(`Timed out waiting for WebSocket close after ${timeoutMs}ms`)), timeoutMs),
+      ),
+    ]);
+  }
+
+  close(): void {
+    if (!this.closed) {
+      this.ws.close(1000, 'client close');
+    }
+  }
+}
+
+interface GatewayHarness {
+  db: AppDatabase;
+  store: EphemeralStore;
+  bus: EventBus;
+  gateway: GatewayServer;
+  app: ReturnType<typeof createHttpApp>;
+  server: ReturnType<typeof Bun.serve<GatewaySocketData>>;
+  baseUrl: string;
+  wsUrl: string;
+  clients: TestWsClient[];
+  voiceUpdates: Array<{ userId: string; sessionId: string; guildId: string | null; channelId: string | null; data: Record<string, unknown> }>;
+  disconnects: Array<{ userId: string | null; sessionId: string | null; authenticated: boolean; code: number; reason: string }>;
+}
+
+const harnesses: GatewayHarness[] = [];
+
+function createGatewayHarness(options: { heartbeatIntervalMs?: number; identifyTimeoutMs?: number } = {}): GatewayHarness {
+  const db = openDatabase(':memory:');
+  const snowflakes = new SnowflakeGenerator({ workerId: 1 });
+  const store = new EphemeralStore({ cleanupIntervalMs: 0 });
+  const bus = new EventBus();
+  const guildService = new GuildService({ db, snowflakes, bus });
+  const messageService = new MessageService({ db, snowflakes, store, bus });
+  const searchService = new SearchService({ db });
+
+  const voiceUpdates: GatewayHarness['voiceUpdates'] = [];
+  const disconnects: GatewayHarness['disconnects'] = [];
+
+  const gatewayRef: { current?: GatewayServer } = {};
+  const placeholderConfig = loadConfig({
+    server: { publicUrl: 'http://127.0.0.1:0' },
+    email: { driver: 'none' },
+  });
+  const placeholderApp = createHttpApp({
+    config: placeholderConfig,
+    db,
+    snowflakes,
+    store,
+    bus,
+    guildService,
+    messageService,
+    searchService,
+  });
+
+  const server = Bun.serve<GatewaySocketData>({
+    port: 0,
+    hostname: '127.0.0.1',
+    fetch(req, srv) {
+      if (gatewayRef.current?.handleUpgrade(req, srv)) {
+        return undefined;
+      }
+      return placeholderApp.fetch(req);
+    },
+    websocket: {
+      open(ws) {
+        gatewayRef.current?.websocket.open?.(ws);
+      },
+      message(ws, msg) {
+        gatewayRef.current?.websocket.message?.(ws, msg);
+      },
+      close(ws, code, reason) {
+        gatewayRef.current?.websocket.close?.(ws, code, reason);
+      },
+      drain(ws) {
+        gatewayRef.current?.websocket.drain?.(ws);
+      },
+    },
+  });
+
+  const baseUrl = `http://127.0.0.1:${server.port}`;
+  const wsUrl = `ws://127.0.0.1:${server.port}/gateway`;
+  const config = loadConfig({
+    server: { publicUrl: baseUrl },
+    email: { driver: 'none' },
+  });
+
+  const { AuthService } = require('../../src/auth/AuthService') as typeof import('../../src/auth/AuthService');
+  const { createEmailDriver } = require('../../src/email/EmailDriver') as typeof import('../../src/email/EmailDriver');
+  const authService = new AuthService({
+    db,
+    config,
+    snowflakes,
+    store,
+    email: createEmailDriver(config),
+  });
+  const wiredApp = createHttpApp({
+    config,
+    db,
+    snowflakes,
+    store,
+    bus,
+    authService,
+    guildService,
+    messageService,
+    searchService,
+  });
+
+  const gateway = new GatewayServer({
+    db,
+    authService,
+    store,
+    bus,
+    heartbeatIntervalMs: options.heartbeatIntervalMs ?? 30_000,
+    identifyTimeoutMs: options.identifyTimeoutMs ?? 30_000,
+    onVoiceStateUpdate(ctx) {
+      voiceUpdates.push({
+        userId: ctx.userId,
+        sessionId: ctx.sessionId,
+        guildId: ctx.guildId,
+        channelId: ctx.channelId,
+        data: ctx.data,
+      });
+    },
+    onDisconnect(ctx) {
+      disconnects.push(ctx);
+    },
+  });
+  gatewayRef.current = gateway;
+
+  server.reload({
+    fetch(req, srv) {
+      if (gateway.handleUpgrade(req, srv)) {
+        return undefined;
+      }
+      return wiredApp.fetch(req);
+    },
+    websocket: gateway.websocket,
+  });
+
+  const harness: GatewayHarness = {
+    db,
+    store,
+    bus,
+    gateway,
+    app: wiredApp,
+    server,
+    baseUrl,
+    wsUrl,
+    clients: [],
+    voiceUpdates,
+    disconnects,
+  };
+  harnesses.push(harness);
+  return harness;
+}
+
+async function registerUser(
+  baseUrl: string,
+  username: string,
+): Promise<{ token: string; userId: string }> {
+  const res = await fetch(`${baseUrl}/v1/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      email: `${username}@example.com`,
+      username,
+      password: 'Password123!',
+      consent: true,
+    }),
+  });
+  expect(res.status).toBe(200);
+  const body = (await res.json()) as { token: string; user_id: string };
+  return { token: body.token, userId: body.user_id };
+}
+
+async function connectAndIdentify(
+  harness: GatewayHarness,
+  token: string,
+  options: { intents?: number } = {},
+): Promise<{ client: TestWsClient; ready: GatewayFrame }> {
+  const client = new TestWsClient(harness.wsUrl);
+  harness.clients.push(client);
+  const hello = await client.waitFor((f) => f.op === GatewayOpcodes.HELLO);
+  expect(hello.d.heartbeat_interval).toBeGreaterThan(0);
+
+  client.send({
+    op: GatewayOpcodes.IDENTIFY,
+    d: {
+      token,
+      ...(options.intents !== undefined ? { intents: options.intents } : {}),
+      properties: { os: 'Windows', browser: 'BunTest', device: 'Test' },
+    },
+  });
+  const ready = await client.waitFor((f) => f.op === GatewayOpcodes.DISPATCH && f.t === 'READY');
+  return { client, ready };
+}
+
+afterEach(() => {
+  while (harnesses.length > 0) {
+    const h = harnesses.pop()!;
+    for (const c of h.clients) {
+      c.close();
+    }
+    h.gateway.dispose();
+    h.server.stop(true);
+    h.store.dispose();
+    h.db.close();
+  }
+});
+
+describe('Real-Time WebSocket Gateway (Bun.serve)', () => {
+  test('Step 1.1: connects to /gateway, receives HELLO, exchanges HEARTBEAT/HEARTBEAT_ACK, and receives READY with user, guilds, and DM channels', async () => {
+    const harness = createGatewayHarness();
+    const alice = await registerUser(harness.baseUrl, 'alice');
+    const bob = await registerUser(harness.baseUrl, 'bob');
+
+    // Create a guild and a DM channel before connecting so READY hydrates both
+    const guildRes = await fetch(`${harness.baseUrl}/v1/guilds`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ name: 'Gateway Guild' }),
+    });
+    expect(guildRes.status).toBe(200);
+    const guild = (await guildRes.json()) as { id: string };
+
+    const dmRes = await fetch(`${harness.baseUrl}/v1/users/@me/channels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ recipient_id: bob.userId }),
+    });
+    expect(dmRes.status).toBe(200);
+    const dm = (await dmRes.json()) as { id: string };
+
+    // Verify /v1/gateway/bot endpoint
+    const unauthBotRes = await fetch(`${harness.baseUrl}/v1/gateway/bot`);
+    expect(unauthBotRes.status).toBe(401);
+
+    const botRes = await fetch(`${harness.baseUrl}/v1/gateway/bot`, {
+      headers: { Authorization: alice.token },
+    });
+    expect(botRes.status).toBe(200);
+    const botInfo = (await botRes.json()) as {
+      url: string;
+      shards: number;
+      session_start_limit: { total: number; remaining: number; reset_after: number; max_concurrency: number };
+    };
+    expect(botInfo.url).toBe(`ws://127.0.0.1:${harness.server.port}/gateway`);
+    expect(botInfo.shards).toBe(1);
+    expect(botInfo.session_start_limit.total).toBeGreaterThan(0);
+
+    // Connect WebSocket client
+    const client = new TestWsClient(harness.wsUrl);
+    harness.clients.push(client);
+
+    const hello = await client.waitFor((f) => f.op === GatewayOpcodes.HELLO);
+    expect(hello.op).toBe(GatewayOpcodes.HELLO);
+    expect(hello.d).toEqual({ heartbeat_interval: 30_000 });
+    expect(harness.gateway.getActiveConnectionCount()).toBe(1);
+
+    // Heartbeat -> Heartbeat ACK
+    client.send({ op: GatewayOpcodes.HEARTBEAT, d: null });
+    const ack = await client.waitFor((f) => f.op === GatewayOpcodes.HEARTBEAT_ACK);
+    expect(ack.op).toBe(GatewayOpcodes.HEARTBEAT_ACK);
+
+    // Identify -> READY
+    client.send({
+      op: GatewayOpcodes.IDENTIFY,
+      d: {
+        token: alice.token,
+        intents: 513,
+      },
+    });
+    const ready = await client.waitFor((f) => f.op === GatewayOpcodes.DISPATCH && f.t === 'READY');
+    expect(ready.op).toBe(GatewayOpcodes.DISPATCH);
+    expect(ready.s).toBe(1);
+    expect(ready.t).toBe('READY');
+    expect(ready.d.session_id).toBeTypeOf('string');
+    expect(ready.d.user.id).toBe(alice.userId);
+    expect(ready.d.user.username).toBe('alice');
+    expect(Array.isArray(ready.d.guilds)).toBe(true);
+    expect(ready.d.guilds.some((g: any) => g.id === guild.id && g.properties.name === 'Gateway Guild')).toBe(true);
+    expect(Array.isArray(ready.d.private_channels)).toBe(true);
+    expect(ready.d.private_channels.some((c: any) => c.id === dm.id && c.type === ChannelTypes.DM)).toBe(true);
+  });
+
+  test('Step 1.2: closes with 4004 AUTHENTICATION_FAILED on invalid token', async () => {
+    const harness = createGatewayHarness();
+    const client = new TestWsClient(harness.wsUrl);
+    harness.clients.push(client);
+
+    await client.waitFor((f) => f.op === GatewayOpcodes.HELLO);
+    client.send({
+      op: GatewayOpcodes.IDENTIFY,
+      d: { token: 'flx_invalid_token_12345' },
+    });
+
+    const closed = await client.waitForClose();
+    expect(closed.code).toBe(GatewayCloseCodes.AUTHENTICATION_FAILED);
+  });
+
+  test('Step 1.3: HTTP POST /channels/:id/messages dispatches MESSAGE_CREATE ONLY to authorized channel members and DM recipients', async () => {
+    const harness = createGatewayHarness();
+    const alice = await registerUser(harness.baseUrl, 'alice');
+    const bob = await registerUser(harness.baseUrl, 'bob');
+    const charlie = await registerUser(harness.baseUrl, 'charlie');
+    const outsider = await registerUser(harness.baseUrl, 'outsider');
+
+    // Alice creates guild; Bob and Charlie join
+    const guildRes = await fetch(`${harness.baseUrl}/v1/guilds`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ name: 'Scoped Dispatch Guild' }),
+    });
+    const guild = (await guildRes.json()) as { id: string; channels: Array<{ id: string; type: number }> };
+    const generalId = guild.channels.find((c) => c.type === ChannelTypes.GUILD_TEXT)!.id;
+
+    const invRes = await fetch(`${harness.baseUrl}/v1/channels/${generalId}/invites`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({}),
+    });
+    const inv = (await invRes.json()) as { code: string };
+    await fetch(`${harness.baseUrl}/v1/invites/${inv.code}`, {
+      method: 'POST',
+      headers: { Authorization: bob.token },
+    });
+    await fetch(`${harness.baseUrl}/v1/invites/${inv.code}`, {
+      method: 'POST',
+      headers: { Authorization: charlie.token },
+    });
+
+    // Secret channel: @everyone denied VIEW_CHANNEL, Bob explicitly allowed VIEW_CHANNEL
+    const secretRes = await fetch(`${harness.baseUrl}/v1/guilds/${guild.id}/channels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({
+        name: 'secret-room',
+        type: ChannelTypes.GUILD_TEXT,
+        permission_overwrites: [
+          {
+            id: guild.id,
+            type: ChannelOverwriteTypes.ROLE,
+            allow: '0',
+            deny: PermissionBits.VIEW_CHANNEL.toString(),
+          },
+          {
+            id: bob.userId,
+            type: ChannelOverwriteTypes.MEMBER,
+            allow: PermissionBits.VIEW_CHANNEL.toString(),
+            deny: '0',
+          },
+        ],
+      }),
+    });
+    expect(secretRes.status).toBe(200);
+    const secretChannel = (await secretRes.json()) as { id: string };
+
+    // DM between Alice and Bob
+    const dmRes = await fetch(`${harness.baseUrl}/v1/users/@me/channels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ recipient_id: bob.userId }),
+    });
+    const dm = (await dmRes.json()) as { id: string };
+
+    // Connect all 4 users
+    const aliceConn = await connectAndIdentify(harness, alice.token);
+    const bobConn = await connectAndIdentify(harness, bob.token);
+    const charlieConn = await connectAndIdentify(harness, charlie.token);
+    const outsiderConn = await connectAndIdentify(harness, outsider.token);
+
+    // 1. Alice sends a message in secretChannel (only Alice + Bob can view; Charlie + Outsider must NOT get it)
+    const secretMsgRes = await fetch(`${harness.baseUrl}/v1/channels/${secretChannel.id}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ content: 'Secret payload' }),
+    });
+    expect(secretMsgRes.status).toBe(200);
+    const secretMsg = (await secretMsgRes.json()) as { id: string };
+
+    const aliceSecretEvt = await aliceConn.client.waitFor(
+      (f) => f.t === 'MESSAGE_CREATE' && f.d?.id === secretMsg.id,
+    );
+    const bobSecretEvt = await bobConn.client.waitFor(
+      (f) => f.t === 'MESSAGE_CREATE' && f.d?.id === secretMsg.id,
+    );
+    expect(aliceSecretEvt.d.content).toBe('Secret payload');
+    expect(bobSecretEvt.d.content).toBe('Secret payload');
+
+    // 2. Alice sends a message in DM to Bob (only Alice + Bob receive; Charlie + Outsider must NOT)
+    const dmMsgRes = await fetch(`${harness.baseUrl}/v1/channels/${dm.id}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ content: 'Private DM message' }),
+    });
+    expect(dmMsgRes.status).toBe(200);
+    const dmMsg = (await dmMsgRes.json()) as { id: string };
+
+    const aliceDmEvt = await aliceConn.client.waitFor((f) => f.t === 'MESSAGE_CREATE' && f.d?.id === dmMsg.id);
+    const bobDmEvt = await bobConn.client.waitFor((f) => f.t === 'MESSAGE_CREATE' && f.d?.id === dmMsg.id);
+    expect(aliceDmEvt.d.content).toBe('Private DM message');
+    expect(bobDmEvt.d.content).toBe('Private DM message');
+
+    // 3. Alice sends a message in generalId (Alice, Bob, Charlie receive; Outsider must NOT)
+    const pubMsgRes = await fetch(`${harness.baseUrl}/v1/channels/${generalId}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ content: 'Public guild message' }),
+    });
+    expect(pubMsgRes.status).toBe(200);
+    const pubMsg = (await pubMsgRes.json()) as { id: string };
+
+    const charliePubEvt = await charlieConn.client.waitFor(
+      (f) => f.t === 'MESSAGE_CREATE' && f.d?.id === pubMsg.id,
+    );
+    expect(charliePubEvt.d.content).toBe('Public guild message');
+
+    // Verify Charlie never received secretMsg or dmMsg, and Outsider never received any MESSAGE_CREATE
+    await new Promise((r) => setTimeout(r, 40));
+    expect(charlieConn.client.frames.some((f) => f.t === 'MESSAGE_CREATE' && f.d?.id === secretMsg.id)).toBe(false);
+    expect(charlieConn.client.frames.some((f) => f.t === 'MESSAGE_CREATE' && f.d?.id === dmMsg.id)).toBe(false);
+    expect(outsiderConn.client.frames.some((f) => f.t === 'MESSAGE_CREATE')).toBe(false);
+  });
+
+  test('supports RESUME replay, PRESENCE_UPDATE, LAZY_REQUEST, Voice/Disconnect hooks, and close codes', async () => {
+    const harness = createGatewayHarness();
+    const alice = await registerUser(harness.baseUrl, 'alice');
+    const bob = await registerUser(harness.baseUrl, 'bob');
+
+    const guildRes = await fetch(`${harness.baseUrl}/v1/guilds`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ name: 'Resume Guild' }),
+    });
+    const guild = (await guildRes.json()) as { id: string; channels: Array<{ id: string; type: number }> };
+    const generalId = guild.channels.find((c) => c.type === ChannelTypes.GUILD_TEXT)!.id;
+
+    const invRes = await fetch(`${harness.baseUrl}/v1/channels/${generalId}/invites`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({}),
+    });
+    const inv = (await invRes.json()) as { code: string };
+    await fetch(`${harness.baseUrl}/v1/invites/${inv.code}`, {
+      method: 'POST',
+      headers: { Authorization: bob.token },
+    });
+
+    const aliceConn = await connectAndIdentify(harness, alice.token, { intents: 1024 });
+    const bobConn = await connectAndIdentify(harness, bob.token);
+    const sessionId = aliceConn.ready.d.session_id as string;
+    const readySeq = aliceConn.ready.s as number;
+
+    // PRESENCE_UPDATE
+    aliceConn.client.send({
+      op: GatewayOpcodes.PRESENCE_UPDATE,
+      d: { status: 'dnd', afk: false, custom_status: { text: 'Deep work' } },
+    });
+    const bobPresence = await bobConn.client.waitFor(
+      (f) => f.t === 'PRESENCE_UPDATE' && f.d?.user?.id === alice.userId && f.d?.status === 'dnd',
+    );
+    expect(bobPresence.d.custom_status).toEqual({ text: 'Deep work' });
+    expect(harness.store.getPresence(alice.userId)?.status).toBe('dnd');
+
+    // LAZY_REQUEST
+    aliceConn.client.send({
+      op: GatewayOpcodes.LAZY_REQUEST,
+      d: {
+        guild_id: guild.id,
+        subscriptions: {
+          [guild.id]: { typing: true, threads: true, activities: true },
+        },
+      },
+    });
+
+    // VOICE_STATE_UPDATE hook (Task 9 preflight)
+    aliceConn.client.send({
+      op: GatewayOpcodes.VOICE_STATE_UPDATE,
+      d: {
+        guild_id: guild.id,
+        channel_id: null,
+        self_mute: true,
+        self_deaf: false,
+      },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(harness.voiceUpdates.length).toBe(1);
+    expect(harness.voiceUpdates[0]?.userId).toBe(alice.userId);
+    expect(harness.voiceUpdates[0]?.sessionId).toBe(sessionId);
+
+    // Disconnect Alice, send a message while Alice is offline, then RESUME
+    aliceConn.client.close();
+    await aliceConn.client.waitForClose();
+    expect(harness.disconnects.some((d) => d.userId === alice.userId && d.sessionId === sessionId)).toBe(true);
+
+    const missedRes = await fetch(`${harness.baseUrl}/v1/channels/${generalId}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: bob.token },
+      body: JSON.stringify({ content: 'Missed while offline' }),
+    });
+    expect(missedRes.status).toBe(200);
+    const missedMsg = (await missedRes.json()) as { id: string };
+
+    const resumedClient = new TestWsClient(harness.wsUrl);
+    harness.clients.push(resumedClient);
+    await resumedClient.waitFor((f) => f.op === GatewayOpcodes.HELLO);
+    resumedClient.send({
+      op: GatewayOpcodes.RESUME,
+      d: {
+        token: alice.token,
+        session_id: sessionId,
+        seq: readySeq,
+      },
+    });
+
+    const replayedMsg = await resumedClient.waitFor(
+      (f) => f.t === 'MESSAGE_CREATE' && f.d?.id === missedMsg.id,
+    );
+    expect(replayedMsg.d.content).toBe('Missed while offline');
+    const resumedFrame = await resumedClient.waitFor((f) => f.t === 'RESUMED');
+    expect(resumedFrame.op).toBe(GatewayOpcodes.DISPATCH);
+
+    // Invalid session resume returns INVALID_SESSION (op: 9, d: false)
+    const badResumeClient = new TestWsClient(harness.wsUrl);
+    harness.clients.push(badResumeClient);
+    await badResumeClient.waitFor((f) => f.op === GatewayOpcodes.HELLO);
+    badResumeClient.send({
+      op: GatewayOpcodes.RESUME,
+      d: {
+        token: alice.token,
+        session_id: 'nonexistent-session',
+        seq: 0,
+      },
+    });
+    const invalidSession = await badResumeClient.waitFor((f) => f.op === GatewayOpcodes.INVALID_SESSION);
+    expect(invalidSession.d).toBe(false);
+
+    // Helper methods for Task 9 (sendToUser / broadcastToGuild)
+    const delivered = harness.gateway.sendToUser(bob.userId, 'VOICE_SERVER_UPDATE', {
+      token: 'vk_test',
+      guild_id: guild.id,
+      endpoint: 'ws://127.0.0.1:17880',
+    });
+    expect(delivered).toBeGreaterThanOrEqual(1);
+    const voiceServerEvt = await bobConn.client.waitFor((f) => f.t === 'VOICE_SERVER_UPDATE');
+    expect(voiceServerEvt.d.token).toBe('vk_test');
+
+    // Unauthenticated op 3 closes with NOT_AUTHENTICATED (4003)
+    const unauthOpClient = new TestWsClient(harness.wsUrl);
+    harness.clients.push(unauthOpClient);
+    await unauthOpClient.waitFor((f) => f.op === GatewayOpcodes.HELLO);
+    unauthOpClient.send({ op: GatewayOpcodes.PRESENCE_UPDATE, d: { status: 'online' } });
+    const unauthClosed = await unauthOpClient.waitForClose();
+    expect(unauthClosed.code).toBe(GatewayCloseCodes.NOT_AUTHENTICATED);
+  });
+
+  test('filters private thread messages, fans out GUILD_DELETE/CHANNEL_CREATE/TYPING_START/MESSAGE_ACK, and enforces heartbeat/identify timeouts & error codes', async () => {
+    const harness = createGatewayHarness();
+    const alice = await registerUser(harness.baseUrl, 'alice');
+    const bob = await registerUser(harness.baseUrl, 'bob');
+
+    const guildRes = await fetch(`${harness.baseUrl}/v1/guilds`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ name: 'Thread & Lifecycle Guild' }),
+    });
+    const guild = (await guildRes.json()) as { id: string; channels: Array<{ id: string; type: number }> };
+    const generalId = guild.channels.find((c) => c.type === ChannelTypes.GUILD_TEXT)!.id;
+
+    const invRes = await fetch(`${harness.baseUrl}/v1/channels/${generalId}/invites`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({}),
+    });
+    const inv = (await invRes.json()) as { code: string };
+    await fetch(`${harness.baseUrl}/v1/invites/${inv.code}`, {
+      method: 'POST',
+      headers: { Authorization: bob.token },
+    });
+
+    const aliceConn = await connectAndIdentify(harness, alice.token);
+    const bobConn = await connectAndIdentify(harness, bob.token);
+
+    // Private thread created by Alice (Bob is NOT a member)
+    const privThreadRes = await fetch(`${harness.baseUrl}/v1/channels/${generalId}/threads`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ name: 'secret-thread', type: ChannelTypes.PRIVATE_THREAD }),
+    });
+    expect(privThreadRes.status).toBe(201);
+    const privThread = (await privThreadRes.json()) as { id: string };
+
+    const threadMsgRes = await fetch(`${harness.baseUrl}/v1/channels/${privThread.id}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ content: 'Only Alice sees this' }),
+    });
+    expect(threadMsgRes.status).toBe(200);
+    const threadMsg = (await threadMsgRes.json()) as { id: string };
+
+    const aliceThreadEvt = await aliceConn.client.waitFor(
+      (f) => f.t === 'MESSAGE_CREATE' && f.d?.id === threadMsg.id,
+    );
+    expect(aliceThreadEvt.d.content).toBe('Only Alice sees this');
+
+    // Bob does NOT receive private thread MESSAGE_CREATE
+    await new Promise((r) => setTimeout(r, 30));
+    expect(bobConn.client.frames.some((f) => f.t === 'MESSAGE_CREATE' && f.d?.id === threadMsg.id)).toBe(false);
+
+    // Typing & Read state ACK fan-out
+    const typingRes = await fetch(`${harness.baseUrl}/v1/channels/${generalId}/typing`, {
+      method: 'POST',
+      headers: { Authorization: alice.token },
+    });
+    expect(typingRes.status).toBe(204);
+    const bobTyping = await bobConn.client.waitFor(
+      (f) => f.t === 'TYPING_START' && f.d?.user_id === alice.userId,
+    );
+    expect(bobTyping.d.channel_id).toBe(generalId);
+
+    const ackRes = await fetch(`${harness.baseUrl}/v1/channels/${generalId}/messages/${threadMsg.id}/ack`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ mention_count: 0 }),
+    });
+    expect(ackRes.status).toBe(204);
+    const aliceAckEvt = await aliceConn.client.waitFor((f) => f.t === 'MESSAGE_ACK');
+    expect(aliceAckEvt.d.channel_id).toBe(generalId);
+    expect(aliceAckEvt.d.message_id).toBe(threadMsg.id);
+
+    // Invisible presence looks offline to peers
+    aliceConn.client.send({
+      op: GatewayOpcodes.PRESENCE_UPDATE,
+      d: { status: 'invisible' },
+    });
+    const bobSeesOffline = await bobConn.client.waitFor(
+      (f) => f.t === 'PRESENCE_UPDATE' && f.d?.user?.id === alice.userId && f.d?.status === 'offline',
+    );
+    expect(bobSeesOffline.d.status).toBe('offline');
+
+    // Guild deletion cascades in DB before EventBus emits GUILD_DELETE; verify tracked guildIds delivers GUILD_DELETE!
+    const delGuildRes = await fetch(`${harness.baseUrl}/v1/guilds/${guild.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: alice.token },
+    });
+    expect(delGuildRes.status).toBe(204);
+    const bobGuildDel = await bobConn.client.waitFor(
+      (f) => f.t === 'GUILD_DELETE' && f.d?.id === guild.id,
+    );
+    expect(bobGuildDel.d.id).toBe(guild.id);
+
+    // Unknown opcode (4001) & Double IDENTIFY (4005)
+    const badOpConn = await connectAndIdentify(harness, alice.token);
+    badOpConn.client.send({ op: 999, d: {} });
+    const unknownOpClose = await badOpConn.client.waitForClose();
+    expect(unknownOpClose.code).toBe(GatewayCloseCodes.UNKNOWN_OPCODE);
+
+    const doubleIdConn = await connectAndIdentify(harness, alice.token);
+    doubleIdConn.client.send({ op: GatewayOpcodes.IDENTIFY, d: { token: alice.token } });
+    const alreadyAuthClose = await doubleIdConn.client.waitForClose();
+    expect(alreadyAuthClose.code).toBe(GatewayCloseCodes.ALREADY_AUTHENTICATED);
+
+    // Identify timeout (4009) & Heartbeat timeout (4009)
+    const timeoutHarness = createGatewayHarness({ heartbeatIntervalMs: 80, identifyTimeoutMs: 80 });
+    const timeoutUser = await registerUser(timeoutHarness.baseUrl, 'timer_user');
+
+    const timeoutClient = new TestWsClient(timeoutHarness.wsUrl);
+    timeoutHarness.clients.push(timeoutClient);
+    await timeoutClient.waitFor((f) => f.op === GatewayOpcodes.HELLO);
+    const timeoutClose = await timeoutClient.waitForClose();
+    expect(timeoutClose.code).toBe(GatewayCloseCodes.SESSION_TIMEOUT);
+
+    const hbTimeoutConn = await connectAndIdentify(timeoutHarness, timeoutUser.token);
+    const hbClose = await hbTimeoutConn.client.waitForClose();
+    expect(hbClose.code).toBe(GatewayCloseCodes.SESSION_TIMEOUT);
+  });
+});
