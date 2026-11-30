@@ -189,28 +189,53 @@ export interface DomainEventMap {
     guild_id: string | null;
     channel_id: string | null;
     session_id: string;
+    connection_id?: string | null;
+    deaf?: boolean;
+    mute?: boolean;
+    self_deaf?: boolean;
+    self_mute?: boolean;
+    self_stream?: boolean;
+    self_video?: boolean;
+    suppress?: boolean;
+    member?: Record<string, unknown>;
     [key: string]: unknown;
   };
   VOICE_SERVER_UPDATE: {
     token: string;
     guild_id: string | null;
     channel_id?: string | null;
+    connection_id?: string | null;
     endpoint: string | null;
+    user_id?: string;
     [key: string]: unknown;
   };
   CALL_CREATE: {
     channel_id: string;
     message_id?: string;
+    region?: string | null;
     ringing?: string[];
+    voice_states?: unknown[];
     [key: string]: unknown;
   };
   CALL_UPDATE: {
     channel_id: string;
+    message_id?: string;
+    region?: string | null;
     ringing?: string[];
+    voice_states?: unknown[];
     [key: string]: unknown;
   };
   CALL_DELETE: {
     channel_id: string;
+    [key: string]: unknown;
+  };
+  CALL_RING: {
+    channel_id: string;
+    caller_id: string;
+    caller_name: string;
+    caller_avatar: string | null;
+    recipients: string[];
+    ttl: 0;
     [key: string]: unknown;
   };
   AUDIT_LOG_ENTRY_CREATE: {

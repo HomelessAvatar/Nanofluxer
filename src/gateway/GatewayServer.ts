@@ -24,6 +24,7 @@ import {
 } from '../permissions/Permissions';
 import type { EphemeralStore, PresenceStatus, VoiceStateEntry } from '../runtime/EphemeralStore';
 import type { DomainEvent, DomainEventMap, EventBus } from '../runtime/EventBus';
+import type { LiveKitService } from '../voice/LiveKitService';
 
 export interface GatewaySocketData {
   connectionId: string;
@@ -72,6 +73,7 @@ export interface GatewayServerDeps {
   authService: AuthService;
   store: EphemeralStore;
   bus: EventBus;
+  liveKitService?: LiveKitService;
   heartbeatIntervalMs?: number;
   identifyTimeoutMs?: number;
   resumeTtlMs?: number;
@@ -280,9 +282,13 @@ export class GatewayServer {
     this.identifyTimeoutMs = Math.max(50, deps.identifyTimeoutMs ?? this.heartbeatIntervalMs);
     this.resumeTtlMs = Math.max(100, deps.resumeTtlMs ?? DEFAULT_RESUME_TTL_MS);
     this.replayBufferLimit = Math.max(1, deps.replayBufferLimit ?? DEFAULT_REPLAY_BUFFER_LIMIT);
-    this.onVoiceStateUpdateHook = deps.onVoiceStateUpdate;
+    this.onVoiceStateUpdateHook =
+      deps.onVoiceStateUpdate ??
+      (deps.liveKitService ? (ctx) => deps.liveKitService!.handleGatewayVoiceStateUpdate(ctx) : undefined);
     this.onVoiceSignalHook = deps.onVoiceSignal;
-    this.onDisconnectHook = deps.onDisconnect;
+    this.onDisconnectHook =
+      deps.onDisconnect ??
+      (deps.liveKitService ? (ctx) => deps.liveKitService!.handleGatewayDisconnect(ctx) : undefined);
 
     this.unsubscribeBus = deps.bus.subscribe((event) => {
       this.handleDomainEvent(event);
@@ -567,6 +573,29 @@ export class GatewayServer {
         }
       } catch {
         // Isolate disconnect hook errors.
+      }
+    } else if (!this.disposing && authenticated && userId && sessionId) {
+      const voiceState = this.store.getUserVoiceState(userId);
+      if (voiceState && voiceState.sessionId === sessionId) {
+        this.store.clearUserVoiceState(userId);
+        const leavePayload = {
+          user_id: userId,
+          guild_id: voiceState.guildId,
+          channel_id: null,
+          session_id: voiceState.sessionId,
+          deaf: voiceState.deaf,
+          mute: voiceState.mute,
+          self_deaf: false,
+          self_mute: false,
+          self_stream: false,
+          self_video: false,
+          suppress: false,
+        };
+        if (voiceState.guildId) {
+          this.broadcastToGuild(voiceState.guildId, 'VOICE_STATE_UPDATE', leavePayload);
+        } else {
+          this.fanOutToDmRecipients(voiceState.channelId, 'VOICE_STATE_UPDATE', leavePayload);
+        }
       }
     }
   }
@@ -1210,15 +1239,21 @@ export class GatewayServer {
         }
         return;
 
-      case 'VOICE_STATE_UPDATE':
-        if (event.payload.guild_id) {
-          this.broadcastToGuild(event.payload.guild_id, 'VOICE_STATE_UPDATE', event.payload);
-        } else if (event.payload.channel_id) {
-          this.fanOutToDmRecipients(event.payload.channel_id, 'VOICE_STATE_UPDATE', event.payload);
+      case 'VOICE_STATE_UPDATE': {
+        const { _dmChannelId, ...wirePayload } = event.payload as DomainEventMap['VOICE_STATE_UPDATE'] & {
+          _dmChannelId?: string;
+        };
+        if (wirePayload.guild_id) {
+          this.broadcastToGuild(wirePayload.guild_id, 'VOICE_STATE_UPDATE', wirePayload);
+        } else if (wirePayload.channel_id) {
+          this.fanOutToDmRecipients(wirePayload.channel_id, 'VOICE_STATE_UPDATE', wirePayload);
+        } else if (typeof _dmChannelId === 'string') {
+          this.fanOutToDmRecipients(_dmChannelId, 'VOICE_STATE_UPDATE', wirePayload);
         } else {
-          this.sendToUser(event.payload.user_id, 'VOICE_STATE_UPDATE', event.payload);
+          this.sendToUser(wirePayload.user_id, 'VOICE_STATE_UPDATE', wirePayload);
         }
         return;
+      }
 
       case 'VOICE_SERVER_UPDATE':
         if (typeof event.payload.user_id === 'string') {
@@ -1232,6 +1267,9 @@ export class GatewayServer {
       case 'CALL_UPDATE':
       case 'CALL_DELETE':
         this.fanOutToDmRecipients(event.payload.channel_id, event.type, event.payload);
+        return;
+
+      case 'CALL_RING':
         return;
     }
   }

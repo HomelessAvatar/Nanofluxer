@@ -1,0 +1,1027 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { jwtVerify, SignJWT } from 'jose';
+import type { UserPartialResponse } from '../auth/AuthService';
+import type { AppConfig } from '../config/Config';
+import {
+  APIErrorCodes,
+  ChannelTypes,
+  GatewayErrorCodes,
+  MessageTypes,
+  PermissionBits,
+} from '../core/Constants';
+import {
+  ApiError,
+  BadRequestError,
+  MissingAccessError,
+  NotFoundError,
+  UnauthorizedError,
+} from '../core/Errors';
+import { SnowflakeGenerator } from '../core/Snowflake';
+import type { AppDatabase } from '../db/Database';
+import type {
+  GatewayDisconnectContext,
+  GatewayVoiceStateUpdateContext,
+} from '../gateway/GatewayServer';
+import {
+  computeChannelPermissions,
+  hasPermission,
+  isMemberTimedOut,
+} from '../permissions/Permissions';
+import type { EphemeralStore, VoiceStateEntry } from '../runtime/EphemeralStore';
+import type { EventBus } from '../runtime/EventBus';
+
+export const LIVEKIT_TRACK_SOURCES = {
+  MICROPHONE: 'microphone',
+  CAMERA: 'camera',
+  SCREEN_SHARE: 'screen_share',
+  SCREEN_SHARE_AUDIO: 'screen_share_audio',
+} as const;
+
+export type LiveKitTrackSource = (typeof LIVEKIT_TRACK_SOURCES)[keyof typeof LIVEKIT_TRACK_SOURCES];
+
+export interface LiveKitServiceDeps {
+  db: AppDatabase;
+  config: AppConfig;
+  store: EphemeralStore;
+  bus?: EventBus;
+  snowflakes?: SnowflakeGenerator;
+  now?: () => number;
+}
+
+export interface MintParticipantTokenParams {
+  userId: string;
+  channelId: string;
+  guildId?: string | null;
+  connectionId?: string;
+  canSpeak?: boolean;
+  canStream?: boolean;
+  canVideo?: boolean;
+  mute?: boolean;
+  deaf?: boolean;
+  ttlSeconds?: number;
+  name?: string;
+}
+
+export interface MintedVoiceToken {
+  token: string;
+  endpoint: string;
+  room: string;
+  identity: string;
+  connectionId: string;
+}
+
+export interface ActiveDmCall {
+  channelId: string;
+  messageId: string;
+  region: string;
+  ringing: Set<string>;
+  createdAt: number;
+}
+
+export interface CallEligibilityResult {
+  ringable: boolean;
+  silent: boolean;
+}
+
+export interface RtcRegionInfo {
+  id: string;
+  name: string;
+  emoji: string;
+}
+
+export interface LiveKitWebhookResult {
+  handled: boolean;
+  event: string;
+}
+
+interface ChannelRow {
+  id: string;
+  type: number;
+  guild_id: string | null;
+  user_limit: number | null;
+  rtc_region: string | null;
+}
+
+interface GuildMemberRow {
+  user_id: string;
+  nick: string | null;
+  avatar_hash: string | null;
+  banner_hash: string | null;
+  joined_at: string;
+  deaf: number;
+  mute: number;
+  username: string;
+  discriminator: string;
+  global_name: string | null;
+  user_avatar_hash: string | null;
+  user_flags: number;
+  is_bot: number;
+}
+
+interface UserCallerRow {
+  id: string;
+  username: string;
+  global_name: string | null;
+  avatar_hash: string | null;
+}
+
+const DEFAULT_LIVEKIT_URL = 'ws://127.0.0.1:17880';
+const DEFAULT_TOKEN_TTL_SECONDS = 600;
+const WEBHOOK_CLOCK_TOLERANCE_SECONDS = 60;
+const DEFAULT_RTC_REGIONS: ReadonlyArray<RtcRegionInfo> = [
+  { id: 'default', name: 'Default', emoji: '🌐' },
+];
+
+function toWebSocketBase(url: string): string {
+  return url.replace(/\/+$/, '').replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
+}
+
+function parsePortFromUrl(rawUrl: string, fallback: number): number {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.port) {
+      const n = Number(parsed.port);
+      if (Number.isInteger(n) && n >= 1 && n <= 65535) return n;
+    }
+  } catch {
+    // Fall back to default port.
+  }
+  return fallback;
+}
+
+function yamlScalar(value: string): string {
+  return JSON.stringify(value);
+}
+
+/** Resolves the client-facing LiveKit WebSocket endpoint URL (`wss://<host>/livekit` or configured URL). */
+export function resolveLiveKitEndpoint(cfg: AppConfig): string {
+  const configured = cfg.voice.livekitUrl.trim().replace(/\/+$/, '');
+  if (configured.length > 0 && configured !== DEFAULT_LIVEKIT_URL) {
+    return configured;
+  }
+  const publicUrl = cfg.server.publicUrl.trim().replace(/\/+$/, '');
+  if (publicUrl.startsWith('https://')) {
+    return `${toWebSocketBase(publicUrl)}/livekit`;
+  }
+  return configured || DEFAULT_LIVEKIT_URL;
+}
+
+/** Computes allowed LiveKit track publish sources from voice permissions. */
+export function computeLiveKitPublishSources(permissions: {
+  canSpeak: boolean;
+  canStream: boolean;
+  canVideo: boolean;
+}): LiveKitTrackSource[] {
+  const sources: LiveKitTrackSource[] = [];
+  if (permissions.canSpeak) {
+    sources.push(LIVEKIT_TRACK_SOURCES.MICROPHONE);
+  }
+  if (permissions.canVideo) {
+    sources.push(LIVEKIT_TRACK_SOURCES.CAMERA);
+  }
+  if (permissions.canStream) {
+    sources.push(LIVEKIT_TRACK_SOURCES.SCREEN_SHARE);
+    sources.push(LIVEKIT_TRACK_SOURCES.SCREEN_SHARE_AUDIO);
+  }
+  return sources;
+}
+
+/** Generates a `livekit.yaml` configuration file from `AppConfig`. */
+export function generateLiveKitConfigYaml(cfg: AppConfig): string {
+  const port = parsePortFromUrl(cfg.voice.livekitInternalUrl, 17880);
+  const apiKey = cfg.voice.livekitApiKey.trim() || 'nanofluxer';
+  const apiSecret = cfg.voice.livekitApiSecret.trim() || 'nanofluxer-change-me-secret';
+  const webhookUrl = `http://${cfg.server.host}:${cfg.server.port}/internal/livekit/webhook`;
+
+  return [
+    `port: ${port}`,
+    'rtc:',
+    `  tcp_port: ${cfg.voice.tcpPort}`,
+    `  udp_port: ${cfg.voice.udpPort}`,
+    '  use_external_ip: true',
+    'room:',
+    `  dynacast: ${cfg.voice.dynacast ? 'true' : 'false'}`,
+    'keys:',
+    `  ${yamlScalar(apiKey)}: ${yamlScalar(apiSecret)}`,
+    'webhook:',
+    `  api_key: ${yamlScalar(apiKey)}`,
+    '  urls:',
+    `    - ${yamlScalar(webhookUrl)}`,
+    '',
+  ].join('\n');
+}
+
+function toIsoTimestamp(value: string | null | undefined): string {
+  if (!value) return new Date().toISOString();
+  if (value.includes('T') && (value.endsWith('Z') || /[+-]\d{2}:\d{2}$/.test(value))) {
+    return value;
+  }
+  const normalized = value.includes('T') ? value : `${value.replace(' ', 'T')}Z`;
+  const parsed = Date.parse(normalized);
+  return Number.isNaN(parsed) ? new Date().toISOString() : new Date(parsed).toISOString();
+}
+
+function serializeVoiceState(
+  entry: VoiceStateEntry,
+  connectionId?: string,
+  member?: Record<string, unknown>,
+): Record<string, unknown> {
+  return {
+    user_id: entry.userId,
+    guild_id: entry.guildId,
+    channel_id: entry.channelId,
+    session_id: entry.sessionId,
+    ...(connectionId ? { connection_id: connectionId } : {}),
+    deaf: entry.deaf,
+    mute: entry.mute,
+    self_deaf: entry.selfDeaf,
+    self_mute: entry.selfMute,
+    self_stream: entry.selfStream,
+    self_video: entry.selfVideo,
+    suppress: entry.suppress,
+    ...(member ? { member } : {}),
+  };
+}
+
+/** Manages LiveKit HS256 JWT minting, Gateway voice state transitions, DM calls, and webhook verification. */
+export class LiveKitService {
+  private readonly db: AppDatabase;
+  private readonly config: AppConfig;
+  private readonly store: EphemeralStore;
+  private readonly bus?: EventBus;
+  private readonly snowflakes: SnowflakeGenerator;
+  private readonly now: () => number;
+  private readonly apiKey: string;
+  private readonly apiSecret: string;
+  private readonly secretKeyBytes: Uint8Array;
+  private readonly connectionIdsByUser = new Map<string, string>();
+  private readonly activeCalls = new Map<string, ActiveDmCall>();
+
+  constructor(deps: LiveKitServiceDeps) {
+    this.db = deps.db;
+    this.config = deps.config;
+    this.store = deps.store;
+    this.bus = deps.bus;
+    this.snowflakes = deps.snowflakes ?? new SnowflakeGenerator({ workerId: 1 });
+    this.now = deps.now ?? (() => Date.now());
+    this.apiKey = deps.config.voice.livekitApiKey.trim() || 'nanofluxer';
+    this.apiSecret = deps.config.voice.livekitApiSecret.trim() || randomBytes(32).toString('hex');
+    this.secretKeyBytes = new TextEncoder().encode(this.apiSecret);
+  }
+
+  /** Returns Gateway hooks suitable for `GatewayServer.setHooks(...)`. */
+  createGatewayHooks(): {
+    onVoiceStateUpdate: (ctx: GatewayVoiceStateUpdateContext) => Promise<void>;
+    onDisconnect: (ctx: GatewayDisconnectContext) => void;
+  } {
+    return {
+      onVoiceStateUpdate: (ctx) => this.handleGatewayVoiceStateUpdate(ctx),
+      onDisconnect: (ctx) => this.handleGatewayDisconnect(ctx),
+    };
+  }
+
+  /** Computes the LiveKit room name for a guild voice channel or DM/Group DM channel. */
+  getRoomName(guildId: string | null | undefined, channelId: string): string {
+    return guildId ? `guild_${guildId}_channel_${channelId}` : `dm_channel_${channelId}`;
+  }
+
+  /** Returns the client-facing LiveKit WebSocket endpoint URL. */
+  getEndpoint(): string {
+    return resolveLiveKitEndpoint(this.config);
+  }
+
+  /** Mints a signed HS256 LiveKit participant access token using `jose`. */
+  async mintParticipantToken(params: MintParticipantTokenParams): Promise<MintedVoiceToken> {
+    const connectionId = params.connectionId ?? randomUUID();
+    const room = this.getRoomName(params.guildId, params.channelId);
+    const identity = `user_${params.userId}_${connectionId}`;
+    const mute = Boolean(params.mute);
+    const deaf = Boolean(params.deaf);
+    const canSpeak = (params.canSpeak ?? true) && !mute;
+    const canStream = params.canStream ?? true;
+    const canVideo = params.canVideo ?? true;
+
+    const canPublishSources = computeLiveKitPublishSources({
+      canSpeak,
+      canStream,
+      canVideo,
+    });
+    const canSubscribe = !deaf;
+    const canPublish = !deaf && canPublishSources.length > 0;
+    const canPublishData = !deaf;
+
+    const metadata = JSON.stringify({
+      user_id: params.userId,
+      channel_id: params.channelId,
+      connection_id: connectionId,
+      ...(params.guildId ? { guild_id: params.guildId } : { dm_call: 'true' }),
+    });
+
+    const nowSec = Math.floor(this.now() / 1000);
+    const ttl = params.ttlSeconds ?? DEFAULT_TOKEN_TTL_SECONDS;
+
+    const token = await new SignJWT({
+      jti: identity,
+      metadata,
+      ...(params.name ? { name: params.name } : {}),
+      ...(mute ? { attributes: { server_mute: 'true' } } : {}),
+      video: {
+        roomJoin: true,
+        room,
+        canPublish,
+        canSubscribe,
+        canPublishData,
+        canPublishSources,
+      },
+    })
+      .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
+      .setIssuer(this.apiKey)
+      .setSubject(identity)
+      .setIssuedAt(nowSec)
+      .setNotBefore(nowSec)
+      .setExpirationTime(nowSec + ttl)
+      .sign(this.secretKeyBytes);
+
+    return {
+      token,
+      endpoint: this.getEndpoint(),
+      room,
+      identity,
+      connectionId,
+    };
+  }
+
+  /** Handles Gateway `op: 4` (`VOICE_STATE_UPDATE`) for guild voice channels and DM/Group DM calls. */
+  async handleGatewayVoiceStateUpdate(ctx: GatewayVoiceStateUpdateContext): Promise<void> {
+    if (!this.config.voice.enabled) {
+      throw new ApiError({
+        code: GatewayErrorCodes.UNKNOWN_ERROR,
+        status: 503,
+        message: 'Voice is disabled on this instance',
+      });
+    }
+
+    if (ctx.channelId === null) {
+      this.cleanupUserVoiceState(ctx.userId);
+      return;
+    }
+
+    const channel = this.db.sqlite
+      .query('SELECT id, type, guild_id, user_limit, rtc_region FROM channels WHERE id = ?')
+      .get(ctx.channelId) as ChannelRow | null;
+
+    if (!channel) {
+      throw new ApiError({
+        code: GatewayErrorCodes.VOICE_CHANNEL_NOT_FOUND,
+        status: 404,
+        message: 'Voice channel not found',
+      });
+    }
+
+    const prevState = this.store.getUserVoiceState(ctx.userId);
+    const isJoiningChannel = !prevState || prevState.channelId !== channel.id;
+
+    if (channel.guild_id !== null) {
+      await this.joinOrUpdateGuildVoice(ctx, channel, prevState, isJoiningChannel);
+    } else {
+      await this.joinOrUpdateDmVoice(ctx, channel, prevState, isJoiningChannel);
+    }
+  }
+
+  /** Handles abrupt Gateway WebSocket disconnect (Review Focus #4). */
+  handleGatewayDisconnect(ctx: GatewayDisconnectContext): void {
+    if (!ctx.authenticated || !ctx.userId || !ctx.sessionId) {
+      return;
+    }
+    this.cleanupUserVoiceState(ctx.userId, ctx.sessionId);
+  }
+
+  /** Clears a user's voice state in `EphemeralStore` (optionally scoped to `expectedSessionId`) and broadcasts leave. */
+  cleanupUserVoiceState(userId: string, expectedSessionId?: string): VoiceStateEntry | null {
+    const existing = this.store.getUserVoiceState(userId);
+    if (!existing) {
+      return null;
+    }
+    if (expectedSessionId !== undefined && existing.sessionId !== expectedSessionId) {
+      return null;
+    }
+
+    this.store.clearUserVoiceState(userId);
+    this.connectionIdsByUser.delete(userId);
+
+    this.bus?.emit('VOICE_STATE_UPDATE', {
+      user_id: userId,
+      guild_id: existing.guildId,
+      channel_id: null,
+      session_id: existing.sessionId,
+      deaf: existing.deaf,
+      mute: existing.mute,
+      self_deaf: false,
+      self_mute: false,
+      self_stream: false,
+      self_video: false,
+      suppress: false,
+      ...(existing.guildId === null ? { _dmChannelId: existing.channelId } : {}),
+    });
+
+    if (existing.guildId === null) {
+      this.syncDmCallAfterLeave(existing.channelId);
+    }
+
+    return existing;
+  }
+
+  /** Checks whether `userId` can initiate/ring a call in DM or Group DM `channelId`. */
+  checkCallEligibility(userId: string, channelId: string): CallEligibilityResult {
+    this.requireCallChannel(userId, channelId);
+    if (!this.config.voice.enabled) {
+      return { ringable: false, silent: false };
+    }
+    const existing = this.store.getUserVoiceState(userId);
+    if (existing && existing.channelId === channelId) {
+      return { ringable: false, silent: false };
+    }
+    return { ringable: true, silent: false };
+  }
+
+  /** Updates the RTC region of an active DM/Group DM call. */
+  updateCallRegion(userId: string, channelId: string, region?: string | null): void {
+    this.requireCallChannel(userId, channelId);
+    const call = this.activeCalls.get(channelId);
+    if (!call) {
+      throw new NotFoundError({
+        code: APIErrorCodes.NO_ACTIVE_CALL,
+        message: 'No active call in this channel',
+      });
+    }
+    if (region !== undefined) {
+      call.region = region === null || region.trim() === '' ? 'default' : region.trim();
+      this.emitCallEvent('CALL_UPDATE', call);
+    }
+  }
+
+  /** Rings recipients in a DM/Group DM call, emitting `CALL_UPDATE` and `CALL_RING` (`ttl: 0`). */
+  ringCallRecipients(userId: string, channelId: string, explicitRecipients?: string[]): void {
+    const { recipientIds } = this.requireCallChannel(userId, channelId);
+    const otherRecipients = recipientIds.filter((id) => id !== userId);
+
+    if (explicitRecipients !== undefined) {
+      const allowed = new Set(otherRecipients);
+      for (const targetId of explicitRecipients) {
+        if (!allowed.has(targetId)) {
+          throw new BadRequestError({
+            code: APIErrorCodes.VALIDATION_ERROR,
+            message: 'All ring recipients must belong to this DM channel',
+          });
+        }
+      }
+    }
+
+    const recipientsToRing =
+      explicitRecipients !== undefined ? [...new Set(explicitRecipients)] : otherRecipients;
+
+    // Reopen DM channel for participants if closed
+    this.db.sqlite
+      .query('UPDATE dm_recipients SET closed = 0 WHERE channel_id = ?')
+      .run(channelId);
+
+    let call = this.activeCalls.get(channelId);
+    if (!call) {
+      call = this.createActiveDmCall(channelId, userId, recipientsToRing);
+      this.emitCallEvent('CALL_CREATE', call);
+    } else {
+      for (const recipientId of recipientsToRing) {
+        call.ringing.add(recipientId);
+      }
+    }
+
+    this.emitCallEvent('CALL_UPDATE', call);
+
+    if (recipientsToRing.length > 0) {
+      const caller = this.getCallerInfo(userId);
+      this.bus?.emit('CALL_RING', {
+        channel_id: channelId,
+        caller_id: userId,
+        caller_name: caller.name,
+        caller_avatar: caller.avatar,
+        recipients: recipientsToRing,
+        ttl: 0,
+      });
+    }
+  }
+
+  /** Stops ringing specified recipients (or caller) in an active DM/Group DM call. */
+  stopRingingCallRecipients(userId: string, channelId: string, explicitRecipients?: string[]): void {
+    this.requireCallChannel(userId, channelId);
+    const call = this.activeCalls.get(channelId);
+    if (!call) {
+      throw new NotFoundError({
+        code: APIErrorCodes.NO_ACTIVE_CALL,
+        message: 'No active call in this channel',
+      });
+    }
+
+    const toStop = explicitRecipients && explicitRecipients.length > 0 ? explicitRecipients : [userId];
+    for (const id of toStop) {
+      call.ringing.delete(id);
+    }
+
+    const remainingVoiceStates = this.store.getChannelVoiceStates(channelId);
+    if (remainingVoiceStates.length === 0 && call.ringing.size === 0) {
+      this.activeCalls.delete(channelId);
+      this.bus?.emit('CALL_DELETE', { channel_id: channelId });
+      return;
+    }
+
+    this.emitCallEvent('CALL_UPDATE', call);
+  }
+
+  /** Lists available RTC regions for a channel after verifying channel access. */
+  listRtcRegions(userId: string, channelId: string): RtcRegionInfo[] {
+    const channel = this.db.sqlite
+      .query('SELECT id, type, guild_id, user_limit, rtc_region FROM channels WHERE id = ?')
+      .get(channelId) as ChannelRow | null;
+    if (!channel) {
+      throw new NotFoundError({ code: APIErrorCodes.UNKNOWN_CHANNEL, message: 'Unknown channel' });
+    }
+    if (channel.guild_id === null) {
+      const isRecipient = Boolean(
+        this.db.sqlite
+          .query('SELECT 1 FROM dm_recipients WHERE channel_id = ? AND user_id = ?')
+          .get(channelId, userId),
+      );
+      if (!isRecipient) {
+        throw new MissingAccessError();
+      }
+    } else {
+      const perms = computeChannelPermissions(this.db, channel.guild_id, channelId, userId);
+      if (!hasPermission(perms, PermissionBits.VIEW_CHANNEL)) {
+        throw new MissingAccessError();
+      }
+    }
+    return [...DEFAULT_RTC_REGIONS];
+  }
+
+  /** Verifies a LiveKit webhook request JWT + SHA-256 body digest and processes leave/room events. */
+  async handleWebhook(rawBody: string, authHeader: string | undefined): Promise<LiveKitWebhookResult> {
+    const token = extractBearerToken(authHeader);
+    if (!token) {
+      throw new UnauthorizedError({
+        code: APIErrorCodes.MISSING_AUTHORIZATION,
+        message: 'Missing LiveKit webhook authorization header',
+      });
+    }
+
+    let claims: Record<string, unknown>;
+    try {
+      const verified = await jwtVerify(token, this.secretKeyBytes, {
+        algorithms: ['HS256'],
+        issuer: this.apiKey,
+        clockTolerance: WEBHOOK_CLOCK_TOLERANCE_SECONDS,
+      });
+      claims = verified.payload as Record<string, unknown>;
+    } catch {
+      throw new UnauthorizedError({
+        code: APIErrorCodes.INVALID_TOKEN,
+        message: 'Invalid LiveKit webhook signature',
+      });
+    }
+
+    const sha256Claim = typeof claims.sha256 === 'string' ? claims.sha256 : null;
+    if (!sha256Claim) {
+      throw new BadRequestError({
+        code: APIErrorCodes.BAD_REQUEST,
+        message: 'Missing sha256 claim in LiveKit webhook JWT',
+      });
+    }
+
+    const actualDigest = createHash('sha256').update(rawBody, 'utf8').digest();
+    const claimedDigest = Buffer.from(sha256Claim, 'base64');
+    if (actualDigest.length !== claimedDigest.length || !timingSafeEqual(actualDigest, claimedDigest)) {
+      throw new UnauthorizedError({
+        code: APIErrorCodes.INVALID_TOKEN,
+        message: 'LiveKit webhook payload digest mismatch',
+      });
+    }
+
+    let payload: Record<string, unknown>;
+    try {
+      payload = JSON.parse(rawBody) as Record<string, unknown>;
+    } catch {
+      throw new BadRequestError({
+        code: APIErrorCodes.BAD_REQUEST,
+        message: 'Invalid LiveKit webhook JSON payload',
+      });
+    }
+
+    const eventName = typeof payload.event === 'string' ? payload.event : 'unknown';
+
+    if (eventName === 'participant_left' || eventName === 'participant_connection_aborted') {
+      const participant = payload.participant as { metadata?: string } | undefined;
+      if (participant?.metadata) {
+        const meta = parseParticipantMetadata(participant.metadata);
+        if (meta) {
+          const current = this.store.getUserVoiceState(meta.userId);
+          const currentConnId = this.connectionIdsByUser.get(meta.userId);
+          const sameChannel = current?.channelId === meta.channelId;
+          const sameConnection = !meta.connectionId || !currentConnId || currentConnId === meta.connectionId;
+          if (sameChannel && sameConnection) {
+            this.cleanupUserVoiceState(meta.userId);
+          }
+        }
+      }
+      return { handled: true, event: eventName };
+    }
+
+    if (eventName === 'room_finished') {
+      const room = payload.room as { name?: string } | undefined;
+      if (room?.name && room.name.startsWith('dm_channel_')) {
+        const channelId = room.name.slice('dm_channel_'.length);
+        if (this.activeCalls.has(channelId)) {
+          this.activeCalls.delete(channelId);
+          this.bus?.emit('CALL_DELETE', { channel_id: channelId });
+        }
+      }
+      return { handled: true, event: eventName };
+    }
+
+    return { handled: false, event: eventName };
+  }
+
+  private async joinOrUpdateGuildVoice(
+    ctx: GatewayVoiceStateUpdateContext,
+    channel: ChannelRow,
+    prevState: VoiceStateEntry | undefined,
+    isJoiningChannel: boolean,
+  ): Promise<void> {
+    if (channel.type !== ChannelTypes.GUILD_VOICE) {
+      throw new ApiError({
+        code: GatewayErrorCodes.VOICE_INVALID_CHANNEL_TYPE,
+        status: 400,
+        message: 'Channel is not a guild voice channel',
+      });
+    }
+    const guildId = channel.guild_id!;
+    if (ctx.guildId !== null && ctx.guildId !== guildId) {
+      throw new ApiError({
+        code: GatewayErrorCodes.VOICE_INVALID_GUILD_ID,
+        status: 400,
+        message: 'Guild ID does not match channel guild',
+      });
+    }
+
+    const memberRow = this.getGuildMember(guildId, ctx.userId);
+    if (!memberRow) {
+      throw new ApiError({
+        code: GatewayErrorCodes.VOICE_MEMBER_NOT_FOUND,
+        status: 403,
+        message: 'User is not a member of this guild',
+      });
+    }
+
+    const perms = computeChannelPermissions(this.db, guildId, channel.id, ctx.userId);
+    const isAdmin = hasPermission(perms, PermissionBits.ADMINISTRATOR);
+    if (!isAdmin && isMemberTimedOut(this.db, guildId, ctx.userId)) {
+      throw new ApiError({
+        code: GatewayErrorCodes.VOICE_MEMBER_TIMED_OUT,
+        status: 403,
+        message: 'User is timed out in this guild',
+      });
+    }
+
+    if (!hasPermission(perms, PermissionBits.VIEW_CHANNEL) || !hasPermission(perms, PermissionBits.CONNECT)) {
+      throw new ApiError({
+        code: GatewayErrorCodes.VOICE_PERMISSION_DENIED,
+        status: 403,
+        message: 'Missing CONNECT permission for voice channel',
+      });
+    }
+
+    if (isJoiningChannel && channel.user_limit && channel.user_limit > 0) {
+      const currentUsers = this.store.getChannelVoiceStates(channel.id).filter((s) => s.userId !== ctx.userId);
+      if (currentUsers.length >= channel.user_limit && !hasPermission(perms, PermissionBits.MOVE_MEMBERS)) {
+        throw new ApiError({
+          code: GatewayErrorCodes.VOICE_CHANNEL_FULL,
+          status: 403,
+          message: 'Voice channel is full',
+        });
+      }
+    }
+
+    if (isJoiningChannel && prevState && prevState.channelId !== channel.id) {
+      this.cleanupUserVoiceState(ctx.userId);
+    }
+
+    const canSpeak = hasPermission(perms, PermissionBits.SPEAK);
+    const canStream = hasPermission(perms, PermissionBits.STREAM);
+    const canVideo = hasPermission(perms, PermissionBits.STREAM);
+    const mute = Boolean(memberRow.mute);
+    const deaf = Boolean(memberRow.deaf);
+    const suppress = !canSpeak;
+
+    const connectionId = isJoiningChannel
+      ? (typeof ctx.data.connection_id === 'string' && ctx.data.connection_id ? ctx.data.connection_id : randomUUID())
+      : (this.connectionIdsByUser.get(ctx.userId) ?? randomUUID());
+    this.connectionIdsByUser.set(ctx.userId, connectionId);
+
+    const entry = this.store.setVoiceState({
+      userId: ctx.userId,
+      guildId,
+      channelId: channel.id,
+      sessionId: ctx.sessionId,
+      deaf,
+      mute,
+      selfDeaf: Boolean(ctx.data.self_deaf),
+      selfMute: Boolean(ctx.data.self_mute),
+      selfStream: canStream && Boolean(ctx.data.self_stream),
+      selfVideo: canVideo && Boolean(ctx.data.self_video),
+      suppress,
+    })!;
+
+    const memberPayload = this.serializeGuildMember(guildId, memberRow);
+    this.bus?.emit('VOICE_STATE_UPDATE', serializeVoiceState(entry, connectionId, memberPayload) as {
+      user_id: string;
+      guild_id: string | null;
+      channel_id: string | null;
+      session_id: string;
+    });
+
+    if (isJoiningChannel) {
+      const minted = await this.mintParticipantToken({
+        userId: ctx.userId,
+        guildId,
+        channelId: channel.id,
+        connectionId,
+        canSpeak,
+        canStream,
+        canVideo,
+        mute,
+        deaf,
+        name: memberRow.nick ?? memberRow.global_name ?? memberRow.username,
+      });
+
+      this.bus?.emit('VOICE_SERVER_UPDATE', {
+        token: minted.token,
+        guild_id: guildId,
+        channel_id: channel.id,
+        connection_id: minted.connectionId,
+        endpoint: minted.endpoint,
+        user_id: ctx.userId,
+      });
+    }
+  }
+
+  private async joinOrUpdateDmVoice(
+    ctx: GatewayVoiceStateUpdateContext,
+    channel: ChannelRow,
+    prevState: VoiceStateEntry | undefined,
+    isJoiningChannel: boolean,
+  ): Promise<void> {
+    if (channel.type !== ChannelTypes.DM && channel.type !== ChannelTypes.GROUP_DM) {
+      throw new ApiError({
+        code: GatewayErrorCodes.VOICE_INVALID_CHANNEL_TYPE,
+        status: 400,
+        message: 'Channel does not support voice calls',
+      });
+    }
+
+    const isRecipient = Boolean(
+      this.db.sqlite
+        .query('SELECT 1 FROM dm_recipients WHERE channel_id = ? AND user_id = ?')
+        .get(channel.id, ctx.userId),
+    );
+    if (!isRecipient) {
+      throw new ApiError({
+        code: GatewayErrorCodes.DM_NOT_RECIPIENT,
+        status: 403,
+        message: 'User is not a recipient of this DM channel',
+      });
+    }
+
+    if (isJoiningChannel && prevState && prevState.channelId !== channel.id) {
+      this.cleanupUserVoiceState(ctx.userId);
+    }
+
+    const connectionId = isJoiningChannel
+      ? (typeof ctx.data.connection_id === 'string' && ctx.data.connection_id ? ctx.data.connection_id : randomUUID())
+      : (this.connectionIdsByUser.get(ctx.userId) ?? randomUUID());
+    this.connectionIdsByUser.set(ctx.userId, connectionId);
+
+    const entry = this.store.setVoiceState({
+      userId: ctx.userId,
+      guildId: null,
+      channelId: channel.id,
+      sessionId: ctx.sessionId,
+      deaf: false,
+      mute: false,
+      selfDeaf: Boolean(ctx.data.self_deaf),
+      selfMute: Boolean(ctx.data.self_mute),
+      selfStream: Boolean(ctx.data.self_stream),
+      selfVideo: Boolean(ctx.data.self_video),
+      suppress: false,
+    })!;
+
+    this.bus?.emit('VOICE_STATE_UPDATE', serializeVoiceState(entry, connectionId) as {
+      user_id: string;
+      guild_id: string | null;
+      channel_id: string | null;
+      session_id: string;
+    });
+
+    let call = this.activeCalls.get(channel.id);
+    if (!call) {
+      call = this.createActiveDmCall(channel.id, ctx.userId, []);
+      this.emitCallEvent('CALL_CREATE', call);
+    } else {
+      call.ringing.delete(ctx.userId);
+      this.emitCallEvent('CALL_UPDATE', call);
+    }
+
+    if (isJoiningChannel) {
+      const caller = this.getCallerInfo(ctx.userId);
+      const minted = await this.mintParticipantToken({
+        userId: ctx.userId,
+        guildId: null,
+        channelId: channel.id,
+        connectionId,
+        canSpeak: true,
+        canStream: true,
+        canVideo: true,
+        mute: false,
+        deaf: false,
+        name: caller.name,
+      });
+
+      this.bus?.emit('VOICE_SERVER_UPDATE', {
+        token: minted.token,
+        guild_id: null,
+        channel_id: channel.id,
+        connection_id: minted.connectionId,
+        endpoint: minted.endpoint,
+        user_id: ctx.userId,
+      });
+    }
+  }
+
+  private createActiveDmCall(channelId: string, initiatorId: string, ringing: string[]): ActiveDmCall {
+    const messageId = this.snowflakes.generate().toString();
+    this.db.sqlite
+      .query(
+        `INSERT INTO messages (id, channel_id, guild_id, author_id, type, content)
+         VALUES (?, ?, NULL, ?, ?, '')`,
+      )
+      .run(messageId, channelId, initiatorId, MessageTypes.CALL);
+    this.db.sqlite
+      .query('UPDATE channels SET last_message_id = ? WHERE id = ?')
+      .run(messageId, channelId);
+
+    const call: ActiveDmCall = {
+      channelId,
+      messageId,
+      region: 'default',
+      ringing: new Set(ringing),
+      createdAt: this.now(),
+    };
+    this.activeCalls.set(channelId, call);
+    return call;
+  }
+
+  private syncDmCallAfterLeave(channelId: string): void {
+    const call = this.activeCalls.get(channelId);
+    if (!call) return;
+    const remaining = this.store.getChannelVoiceStates(channelId);
+    if (remaining.length === 0 && call.ringing.size === 0) {
+      this.activeCalls.delete(channelId);
+      this.bus?.emit('CALL_DELETE', { channel_id: channelId });
+      return;
+    }
+    this.emitCallEvent('CALL_UPDATE', call);
+  }
+
+  private emitCallEvent(type: 'CALL_CREATE' | 'CALL_UPDATE', call: ActiveDmCall): void {
+    const voiceStates = this.store
+      .getChannelVoiceStates(call.channelId)
+      .map((vs) => serializeVoiceState(vs, this.connectionIdsByUser.get(vs.userId)));
+
+    this.bus?.emit(type, {
+      channel_id: call.channelId,
+      message_id: call.messageId,
+      region: call.region,
+      ringing: Array.from(call.ringing),
+      voice_states: voiceStates,
+    });
+  }
+
+  private requireCallChannel(userId: string, channelId: string): { channel: ChannelRow; recipientIds: string[] } {
+    const channel = this.db.sqlite
+      .query('SELECT id, type, guild_id, user_limit, rtc_region FROM channels WHERE id = ?')
+      .get(channelId) as ChannelRow | null;
+    if (!channel) {
+      throw new NotFoundError({
+        code: APIErrorCodes.UNKNOWN_CHANNEL,
+        message: 'Unknown channel',
+      });
+    }
+    if (channel.type !== ChannelTypes.DM && channel.type !== ChannelTypes.GROUP_DM) {
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_CHANNEL_TYPE_FOR_CALL,
+        message: 'Calls are only supported in DM and Group DM channels',
+      });
+    }
+
+    const recipients = this.db.sqlite
+      .query('SELECT user_id FROM dm_recipients WHERE channel_id = ?')
+      .all(channelId) as Array<{ user_id: string }>;
+    const recipientIds = recipients.map((r) => r.user_id);
+
+    if (!recipientIds.includes(userId)) {
+      throw new MissingAccessError();
+    }
+
+    return { channel, recipientIds };
+  }
+
+  private getCallerInfo(userId: string): { name: string; avatar: string | null } {
+    const row = this.db.sqlite
+      .query('SELECT id, username, global_name, avatar_hash FROM users WHERE id = ?')
+      .get(userId) as UserCallerRow | null;
+    if (!row) {
+      return { name: 'User', avatar: null };
+    }
+    return {
+      name: row.global_name || row.username,
+      avatar: row.avatar_hash,
+    };
+  }
+
+  private getGuildMember(guildId: string, userId: string): GuildMemberRow | null {
+    return this.db.sqlite
+      .query(
+        `SELECT gm.user_id, gm.nick, gm.avatar_hash, gm.banner_hash, gm.joined_at,
+                gm.deaf, gm.mute, u.username, u.discriminator, u.global_name,
+                u.avatar_hash AS user_avatar_hash, u.flags AS user_flags, u.is_bot
+         FROM guild_members gm
+         JOIN users u ON u.id = gm.user_id
+         WHERE gm.guild_id = ? AND gm.user_id = ?`,
+      )
+      .get(guildId, userId) as GuildMemberRow | null;
+  }
+
+  private serializeGuildMember(guildId: string, row: GuildMemberRow): Record<string, unknown> {
+    const roleRows = this.db.sqlite
+      .query('SELECT role_id FROM member_roles WHERE guild_id = ? AND user_id = ?')
+      .all(guildId, row.user_id) as Array<{ role_id: string }>;
+    const user: UserPartialResponse = {
+      id: row.user_id,
+      username: row.username,
+      discriminator: row.discriminator,
+      global_name: row.global_name,
+      avatar: row.user_avatar_hash,
+      avatar_color: null,
+      ...(row.is_bot ? { bot: true } : {}),
+      flags: row.user_flags,
+    };
+    return {
+      user,
+      nick: row.nick,
+      avatar: row.avatar_hash,
+      banner: row.banner_hash,
+      accent_color: null,
+      roles: roleRows.map((r) => r.role_id),
+      joined_at: toIsoTimestamp(row.joined_at),
+      mute: Boolean(row.mute),
+      deaf: Boolean(row.deaf),
+    };
+  }
+}
+
+function extractBearerToken(header: string | undefined): string | null {
+  if (!header) return null;
+  const trimmed = header.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('Bearer ')) {
+    const token = trimmed.slice('Bearer '.length).trim();
+    return token.length > 0 ? token : null;
+  }
+  return trimmed;
+}
+
+function parseParticipantMetadata(
+  raw: string,
+): { userId: string; channelId: string; connectionId?: string } | null {
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (typeof parsed.user_id !== 'string' || typeof parsed.channel_id !== 'string') {
+      return null;
+    }
+    return {
+      userId: parsed.user_id,
+      channelId: parsed.channel_id,
+      connectionId: typeof parsed.connection_id === 'string' ? parsed.connection_id : undefined,
+    };
+  } catch {
+    return null;
+  }
+}

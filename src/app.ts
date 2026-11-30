@@ -29,6 +29,8 @@ import { SearchController } from './search/SearchController';
 import { SearchService } from './search/SearchService';
 import { LocalStorageDriver } from './storage/LocalStorageDriver';
 import type { StorageDriver } from './storage/StorageDriver';
+import { LiveKitService } from './voice/LiveKitService';
+import { VoiceController } from './voice/VoiceController';
 
 export interface HttpAppDeps {
   config: AppConfig;
@@ -44,6 +46,7 @@ export interface HttpAppDeps {
   attachmentService?: AttachmentService;
   messageService?: MessageService;
   searchService?: SearchService;
+  liveKitService?: LiveKitService;
   ssoProvider?: SsoProviderHook;
   pushConfigProvider?: PushConfigProviderHook;
   registerRoutes?: (
@@ -55,6 +58,7 @@ export interface HttpAppDeps {
       attachmentService: AttachmentService;
       messageService: MessageService;
       searchService: SearchService;
+      liveKitService: LiveKitService;
     },
   ) => void;
 }
@@ -112,6 +116,15 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
       db: deps.db,
       attachmentService,
     });
+  const liveKitService =
+    deps.liveKitService ??
+    new LiveKitService({
+      db: deps.db,
+      config: deps.config,
+      store: deps.store,
+      bus: deps.bus,
+      snowflakes: deps.snowflakes,
+    });
 
   const routes = new Hono<AppEnv>({ strict: true });
   routes.onError(errorHandler);
@@ -151,6 +164,7 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
   AttachmentController(routes, { attachmentService, config: deps.config });
   MessageController(routes, { messageService });
   SearchController(routes, { searchService });
+  VoiceController(routes, { liveKitService });
   deps.registerRoutes?.(routes, {
     authService,
     emailDriver,
@@ -158,6 +172,7 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
     attachmentService,
     messageService,
     searchService,
+    liveKitService,
   });
 
   const app = new Hono<AppEnv>({ strict: true });

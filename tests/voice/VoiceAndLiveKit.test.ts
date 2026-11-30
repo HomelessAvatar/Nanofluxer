@@ -1,0 +1,789 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+import { afterEach, describe, expect, test } from 'bun:test';
+import { createHash } from 'node:crypto';
+import { jwtVerify, SignJWT } from 'jose';
+import { AuthService } from '../../src/auth/AuthService';
+import { createHttpApp } from '../../src/app';
+import { loadConfig } from '../../src/config/Config';
+import {
+  APIErrorCodes,
+  ChannelOverwriteTypes,
+  ChannelTypes,
+  GatewayErrorCodes,
+  GatewayOpcodes,
+  PermissionBits,
+} from '../../src/core/Constants';
+import { SnowflakeGenerator } from '../../src/core/Snowflake';
+import { openDatabase, type AppDatabase } from '../../src/db/Database';
+import { createEmailDriver } from '../../src/email/EmailDriver';
+import { GatewayServer, type GatewaySocketData } from '../../src/gateway/GatewayServer';
+import { GuildService } from '../../src/guild/GuildService';
+import { MessageService } from '../../src/message/MessageService';
+import { EphemeralStore } from '../../src/runtime/EphemeralStore';
+import { EventBus, type DomainEvent } from '../../src/runtime/EventBus';
+import { SearchService } from '../../src/search/SearchService';
+import { generateLiveKitConfigYaml, LiveKitService } from '../../src/voice/LiveKitService';
+
+interface GatewayFrame {
+  op: number;
+  d?: any;
+  s?: number;
+  t?: string;
+}
+
+class TestWsClient {
+  readonly ws: WebSocket;
+  readonly frames: GatewayFrame[] = [];
+  private waiters: Array<{
+    predicate: (frame: GatewayFrame) => boolean;
+    resolve: (frame: GatewayFrame) => void;
+    reject: (err: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }> = [];
+  private closePromise: Promise<{ code: number; reason: string }>;
+  closed = false;
+
+  constructor(url: string) {
+    this.ws = new WebSocket(url);
+    this.closePromise = new Promise((resolve) => {
+      this.ws.addEventListener('close', (ev) => {
+        this.closed = true;
+        for (const w of this.waiters) {
+          clearTimeout(w.timer);
+          w.reject(new Error(`WebSocket closed (${ev.code}: ${ev.reason}) while waiting for frame`));
+        }
+        this.waiters = [];
+        resolve({ code: ev.code, reason: ev.reason });
+      });
+    });
+
+    this.ws.addEventListener('message', (ev) => {
+      const text = typeof ev.data === 'string' ? ev.data : new TextDecoder().decode(ev.data as ArrayBuffer);
+      const frame = JSON.parse(text) as GatewayFrame;
+      this.frames.push(frame);
+      for (let i = 0; i < this.waiters.length; i++) {
+        const w = this.waiters[i]!;
+        if (w.predicate(frame)) {
+          this.waiters.splice(i, 1);
+          clearTimeout(w.timer);
+          w.resolve(frame);
+          break;
+        }
+      }
+    });
+  }
+
+  waitFor(predicate: (frame: GatewayFrame) => boolean, timeoutMs = 2000): Promise<GatewayFrame> {
+    const existingIdx = this.frames.findIndex(predicate);
+    if (existingIdx !== -1) {
+      const [found] = this.frames.splice(existingIdx, 1);
+      return Promise.resolve(found!);
+    }
+    if (this.closed) {
+      return Promise.reject(new Error('WebSocket already closed'));
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = this.waiters.findIndex((w) => w.resolve === resolve);
+        if (idx !== -1) this.waiters.splice(idx, 1);
+        reject(new Error(`Timed out waiting for gateway frame after ${timeoutMs}ms`));
+      }, timeoutMs);
+      this.waiters.push({ predicate, resolve, reject, timer });
+    });
+  }
+
+  send(payload: GatewayFrame): void {
+    this.ws.send(JSON.stringify(payload));
+  }
+
+  waitForClose(timeoutMs = 2000): Promise<{ code: number; reason: string }> {
+    return Promise.race([
+      this.closePromise,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error(`Timed out waiting for WebSocket close after ${timeoutMs}ms`)), timeoutMs),
+      ),
+    ]);
+  }
+
+  close(): void {
+    if (!this.closed) {
+      this.ws.close(1000, 'client close');
+    }
+  }
+}
+
+const LIVEKIT_API_KEY = 'lk_test_key';
+const LIVEKIT_API_SECRET = 'lk_test_secret_super_long_hmac_key_32bytes';
+
+interface VoiceHarness {
+  config: ReturnType<typeof loadConfig>;
+  db: AppDatabase;
+  store: EphemeralStore;
+  bus: EventBus;
+  events: DomainEvent[];
+  liveKitService: LiveKitService;
+  gateway: GatewayServer;
+  app: ReturnType<typeof createHttpApp>;
+  server: ReturnType<typeof Bun.serve<GatewaySocketData>>;
+  baseUrl: string;
+  wsUrl: string;
+  clients: TestWsClient[];
+}
+
+const harnesses: VoiceHarness[] = [];
+
+function createVoiceHarness(): VoiceHarness {
+  const config = loadConfig({
+    server: { publicUrl: 'https://chat.example.com' },
+    email: { driver: 'none' },
+    voice: {
+      enabled: true,
+      livekitApiKey: LIVEKIT_API_KEY,
+      livekitApiSecret: LIVEKIT_API_SECRET,
+      tcpPort: 7881,
+      udpPort: 7882,
+      dynacast: true,
+    },
+  });
+  const db = openDatabase(':memory:');
+  const snowflakes = new SnowflakeGenerator({ workerId: 1 });
+  const store = new EphemeralStore({ cleanupIntervalMs: 0 });
+  const bus = new EventBus();
+  const events: DomainEvent[] = [];
+  bus.subscribe((ev) => {
+    events.push(ev);
+  });
+  const guildService = new GuildService({ db, snowflakes, bus });
+  const messageService = new MessageService({ db, snowflakes, store, bus });
+  const searchService = new SearchService({ db });
+  const liveKitService = new LiveKitService({ db, config, store, bus, snowflakes });
+
+  const gatewayRef: { current?: GatewayServer } = {};
+  const app = createHttpApp({
+    config,
+    db,
+    snowflakes,
+    store,
+    bus,
+    guildService,
+    messageService,
+    searchService,
+    liveKitService,
+  });
+
+  const server = Bun.serve<GatewaySocketData>({
+    port: 0,
+    hostname: '127.0.0.1',
+    fetch(req, srv) {
+      if (gatewayRef.current?.handleUpgrade(req, srv)) {
+        return undefined;
+      }
+      return app.fetch(req);
+    },
+    websocket: {
+      open(ws) {
+        gatewayRef.current?.websocket.open?.(ws);
+      },
+      message(ws, msg) {
+        gatewayRef.current?.websocket.message?.(ws, msg);
+      },
+      close(ws, code, reason) {
+        gatewayRef.current?.websocket.close?.(ws, code, reason);
+      },
+    },
+  });
+
+  const baseUrl = `http://127.0.0.1:${server.port}`;
+  const wsUrl = `ws://127.0.0.1:${server.port}/gateway?v=1&encoding=json`;
+
+  const authService = new AuthService({
+    db,
+    config,
+    snowflakes,
+    store,
+    email: createEmailDriver(config),
+  });
+
+  const gateway = new GatewayServer({
+    db,
+    authService,
+    store,
+    bus,
+    liveKitService,
+  });
+  gatewayRef.current = gateway;
+
+  const harness: VoiceHarness = {
+    config,
+    db,
+    store,
+    bus,
+    events,
+    liveKitService,
+    gateway,
+    app,
+    server,
+    baseUrl,
+    wsUrl,
+    clients: [],
+  };
+  harnesses.push(harness);
+  return harness;
+}
+
+async function registerUser(
+  baseUrl: string,
+  username: string,
+): Promise<{ token: string; userId: string }> {
+  const res = await fetch(`${baseUrl}/v1/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      email: `${username}@example.com`,
+      username,
+      password: 'Password123!',
+      consent: true,
+    }),
+  });
+  expect(res.status).toBe(200);
+  const body = (await res.json()) as { token: string; user_id: string };
+  return { token: body.token, userId: body.user_id };
+}
+
+async function connectAndIdentify(
+  harness: VoiceHarness,
+  token: string,
+): Promise<{ client: TestWsClient; sessionId: string }> {
+  const client = new TestWsClient(harness.wsUrl);
+  harness.clients.push(client);
+  await client.waitFor((f) => f.op === GatewayOpcodes.HELLO);
+  client.send({
+    op: GatewayOpcodes.IDENTIFY,
+    d: { token, properties: { os: 'windows', browser: 'test', device: 'test' } },
+  });
+  const ready = await client.waitFor((f) => f.op === GatewayOpcodes.DISPATCH && f.t === 'READY');
+  return { client, sessionId: ready.d.session_id as string };
+}
+
+async function setupGuildWithVoice(
+  baseUrl: string,
+  ownerToken: string,
+  memberToken: string,
+): Promise<{ guildId: string; textChannelId: string; voiceChannelId: string }> {
+  const guildRes = await fetch(`${baseUrl}/v1/guilds`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: ownerToken },
+    body: JSON.stringify({ name: 'Voice Guild' }),
+  });
+  expect(guildRes.status).toBe(200);
+  const guild = (await guildRes.json()) as { id: string; channels: Array<{ id: string; type: number }> };
+  const textChannelId = guild.channels.find((c) => c.type === ChannelTypes.GUILD_TEXT)!.id;
+
+  const voiceRes = await fetch(`${baseUrl}/v1/guilds/${guild.id}/channels`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: ownerToken },
+    body: JSON.stringify({ name: 'Lounge', type: ChannelTypes.GUILD_VOICE }),
+  });
+  expect(voiceRes.status).toBe(200);
+  const voiceChannel = (await voiceRes.json()) as { id: string };
+
+  const invRes = await fetch(`${baseUrl}/v1/channels/${textChannelId}/invites`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: ownerToken },
+    body: JSON.stringify({}),
+  });
+  const inv = (await invRes.json()) as { code: string };
+
+  const acceptRes = await fetch(`${baseUrl}/v1/invites/${inv.code}`, {
+    method: 'POST',
+    headers: { Authorization: memberToken },
+  });
+  expect(acceptRes.status).toBe(200);
+
+  return { guildId: guild.id, textChannelId, voiceChannelId: voiceChannel.id };
+}
+
+afterEach(() => {
+  while (harnesses.length > 0) {
+    const h = harnesses.pop()!;
+    for (const c of h.clients) {
+      c.close();
+    }
+    h.gateway.dispose();
+    h.server.stop(true);
+    h.store.dispose();
+    h.db.close();
+  }
+});
+
+describe('Voice, DM Calls & LiveKit Integration', () => {
+  test('guild voice join & DM call join emit VOICE_STATE_UPDATE + VOICE_SERVER_UPDATE with valid HS256 LiveKit JWT and wss://<host>/livekit', async () => {
+    const harness = createVoiceHarness();
+    const alice = await registerUser(harness.baseUrl, 'alice');
+    const bob = await registerUser(harness.baseUrl, 'bob');
+    const carol = await registerUser(harness.baseUrl, 'carol');
+
+    const { guildId, voiceChannelId } = await setupGuildWithVoice(harness.baseUrl, alice.token, bob.token);
+    const aliceConn = await connectAndIdentify(harness, alice.token);
+    const bobConn = await connectAndIdentify(harness, bob.token);
+    const carolConn = await connectAndIdentify(harness, carol.token);
+
+    // 1. Alice joins guild voice channel via Gateway op 4
+    aliceConn.client.send({
+      op: GatewayOpcodes.VOICE_STATE_UPDATE,
+      d: {
+        guild_id: guildId,
+        channel_id: voiceChannelId,
+        self_mute: false,
+        self_deaf: false,
+        self_video: true,
+        self_stream: true,
+      },
+    });
+
+    const aliceVoiceState = await aliceConn.client.waitFor(
+      (f) => f.t === 'VOICE_STATE_UPDATE' && f.d?.user_id === alice.userId && f.d?.channel_id === voiceChannelId,
+    );
+    expect(aliceVoiceState.d.guild_id).toBe(guildId);
+    expect(aliceVoiceState.d.self_video).toBe(true);
+    expect(aliceVoiceState.d.self_stream).toBe(true);
+
+    const bobSeesAliceState = await bobConn.client.waitFor(
+      (f) => f.t === 'VOICE_STATE_UPDATE' && f.d?.user_id === alice.userId && f.d?.channel_id === voiceChannelId,
+    );
+    expect(bobSeesAliceState.d.channel_id).toBe(voiceChannelId);
+
+    const aliceVoiceServer = await aliceConn.client.waitFor((f) => f.t === 'VOICE_SERVER_UPDATE');
+    expect(aliceVoiceServer.d.guild_id).toBe(guildId);
+    expect(aliceVoiceServer.d.channel_id).toBe(voiceChannelId);
+    expect(aliceVoiceServer.d.endpoint).toBe('wss://chat.example.com/livekit');
+    expect(typeof aliceVoiceServer.d.token).toBe('string');
+
+    // Verify HS256 JWT claims
+    const verifiedGuild = await jwtVerify(
+      aliceVoiceServer.d.token,
+      new TextEncoder().encode(LIVEKIT_API_SECRET),
+      { algorithms: ['HS256'], issuer: LIVEKIT_API_KEY },
+    );
+    const videoClaim = verifiedGuild.payload.video as Record<string, unknown>;
+    expect(videoClaim.roomJoin).toBe(true);
+    expect(videoClaim.room).toBe(`guild_${guildId}_channel_${voiceChannelId}`);
+    expect(videoClaim.canPublish).toBe(true);
+    expect(videoClaim.canSubscribe).toBe(true);
+    expect(videoClaim.canPublishData).toBe(true);
+    expect(videoClaim.canPublishSources).toEqual([
+      'microphone',
+      'camera',
+      'screen_share',
+      'screen_share_audio',
+    ]);
+
+    // Bob should NOT receive Alice's private VOICE_SERVER_UPDATE token
+    await new Promise((r) => setTimeout(r, 30));
+    expect(bobConn.client.frames.some((f) => f.t === 'VOICE_SERVER_UPDATE')).toBe(false);
+
+    // Carol (not a guild member) attempting to join receives GATEWAY_ERROR
+    carolConn.client.send({
+      op: GatewayOpcodes.VOICE_STATE_UPDATE,
+      d: { guild_id: guildId, channel_id: voiceChannelId },
+    });
+    const carolErr = await carolConn.client.waitFor((f) => f.op === GatewayOpcodes.GATEWAY_ERROR);
+    expect(carolErr.d.code).toBe(GatewayErrorCodes.VOICE_MEMBER_NOT_FOUND);
+
+    // Permission check: deny STREAM for Bob on voice channel -> Bob gets microphone only
+    const denyStreamRes = await fetch(
+      `${harness.baseUrl}/v1/channels/${voiceChannelId}/permissions/${bob.userId}`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+        body: JSON.stringify({
+          type: ChannelOverwriteTypes.MEMBER,
+          allow: '0',
+          deny: PermissionBits.STREAM.toString(),
+        }),
+      },
+    );
+    expect(denyStreamRes.status).toBe(204);
+
+    bobConn.client.send({
+      op: GatewayOpcodes.VOICE_STATE_UPDATE,
+      d: { guild_id: guildId, channel_id: voiceChannelId, self_mute: false, self_deaf: false },
+    });
+    const bobServer = await bobConn.client.waitFor((f) => f.t === 'VOICE_SERVER_UPDATE');
+    const verifiedBob = await jwtVerify(
+      bobServer.d.token,
+      new TextEncoder().encode(LIVEKIT_API_SECRET),
+      { algorithms: ['HS256'], issuer: LIVEKIT_API_KEY },
+    );
+    expect((verifiedBob.payload.video as Record<string, unknown>).canPublishSources).toEqual(['microphone']);
+
+    // 2. DM Call join via Gateway VOICE_STATE_UPDATE
+    const dmRes = await fetch(`${harness.baseUrl}/v1/users/@me/channels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ recipient_id: bob.userId }),
+    });
+    expect(dmRes.status).toBe(200);
+    const dm = (await dmRes.json()) as { id: string };
+
+    aliceConn.client.send({
+      op: GatewayOpcodes.VOICE_STATE_UPDATE,
+      d: { guild_id: null, channel_id: dm.id, self_mute: false, self_deaf: false },
+    });
+
+    const dmVoiceState = await bobConn.client.waitFor(
+      (f) => f.t === 'VOICE_STATE_UPDATE' && f.d?.user_id === alice.userId && f.d?.channel_id === dm.id,
+    );
+    expect(dmVoiceState.d.guild_id).toBeNull();
+
+    const dmServer = await aliceConn.client.waitFor(
+      (f) => f.t === 'VOICE_SERVER_UPDATE' && f.d?.channel_id === dm.id,
+    );
+    expect(dmServer.d.guild_id).toBeNull();
+    expect(dmServer.d.endpoint).toBe('wss://chat.example.com/livekit');
+    const verifiedDm = await jwtVerify(
+      dmServer.d.token,
+      new TextEncoder().encode(LIVEKIT_API_SECRET),
+      { algorithms: ['HS256'], issuer: LIVEKIT_API_KEY },
+    );
+    expect((verifiedDm.payload.video as Record<string, unknown>).room).toBe(`dm_channel_${dm.id}`);
+    expect((verifiedDm.payload.video as Record<string, unknown>).roomJoin).toBe(true);
+  });
+
+  test('DM call routes enforce recipient membership, emit CALL_UPDATE + CALL_RING (ttl: 0), and support PATCH/stop-ringing', async () => {
+    const harness = createVoiceHarness();
+    const alice = await registerUser(harness.baseUrl, 'alice');
+    const bob = await registerUser(harness.baseUrl, 'bob');
+    const eve = await registerUser(harness.baseUrl, 'eve');
+
+    const aliceConn = await connectAndIdentify(harness, alice.token);
+    const bobConn = await connectAndIdentify(harness, bob.token);
+
+    const dmRes = await fetch(`${harness.baseUrl}/v1/users/@me/channels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ recipient_id: bob.userId }),
+    });
+    expect(dmRes.status).toBe(200);
+    const dm = (await dmRes.json()) as { id: string };
+
+    // Eve (non-recipient) is rejected with 403
+    const eveGet = await fetch(`${harness.baseUrl}/v1/channels/${dm.id}/call`, {
+      headers: { Authorization: eve.token },
+    });
+    expect(eveGet.status).toBe(403);
+
+    const eveRing = await fetch(`${harness.baseUrl}/v1/channels/${dm.id}/call/ring`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: eve.token },
+      body: JSON.stringify({}),
+    });
+    expect(eveRing.status).toBe(403);
+
+    // Alice checks call eligibility
+    const aliceGet = await fetch(`${harness.baseUrl}/v1/channels/${dm.id}/call`, {
+      headers: { Authorization: alice.token },
+    });
+    expect(aliceGet.status).toBe(200);
+    expect(await aliceGet.json()).toEqual({ ringable: true, silent: false });
+
+    // Alice cannot ring Eve (not in DM)
+    const badRecipientRing = await fetch(`${harness.baseUrl}/v1/channels/${dm.id}/call/ring`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ recipients: [eve.userId] }),
+    });
+    expect(badRecipientRing.status).toBe(400);
+
+    // Alice rings Bob
+    const ringRes = await fetch(`${harness.baseUrl}/v1/channels/${dm.id}/call/ring`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ recipients: [bob.userId] }),
+    });
+    expect(ringRes.status).toBe(204);
+
+    // Bob receives CALL_UPDATE with ringing: [bob.userId]
+    const bobCallUpdate = await bobConn.client.waitFor(
+      (f) => f.t === 'CALL_UPDATE' && f.d?.channel_id === dm.id,
+    );
+    expect(bobCallUpdate.d.ringing).toEqual([bob.userId]);
+
+    // EventBus emitted CALL_RING with ttl: 0
+    const ringEvent = harness.events.find((e) => e.type === 'CALL_RING');
+    expect(ringEvent).toBeDefined();
+    expect(ringEvent!.payload.channel_id).toBe(dm.id);
+    expect(ringEvent!.payload.caller_id).toBe(alice.userId);
+    expect(ringEvent!.payload.recipients).toEqual([bob.userId]);
+    expect(ringEvent!.payload.ttl).toBe(0);
+
+    // PATCH /channels/:id/call updates region and emits CALL_UPDATE
+    const patchRes = await fetch(`${harness.baseUrl}/v1/channels/${dm.id}/call`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ region: 'eu-central' }),
+    });
+    expect(patchRes.status).toBe(204);
+    const regionUpdate = await aliceConn.client.waitFor(
+      (f) => f.t === 'CALL_UPDATE' && f.d?.channel_id === dm.id && f.d?.region === 'eu-central',
+    );
+    expect(regionUpdate.d.region).toBe('eu-central');
+
+    // Stop ringing Bob
+    const stopRes = await fetch(`${harness.baseUrl}/v1/channels/${dm.id}/call/stop-ringing`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ recipients: [bob.userId] }),
+    });
+    expect(stopRes.status).toBe(204);
+
+    // Guild channel is invalid for /call
+    const guildRes = await fetch(`${harness.baseUrl}/v1/guilds`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ name: 'NonCall Guild' }),
+    });
+    const guild = (await guildRes.json()) as { channels: Array<{ id: string }> };
+    const guildCallRes = await fetch(`${harness.baseUrl}/v1/channels/${guild.channels[0]!.id}/call`, {
+      headers: { Authorization: alice.token },
+    });
+    expect(guildCallRes.status).toBe(400);
+    expect(((await guildCallRes.json()) as { code: string }).code).toBe(APIErrorCodes.INVALID_CHANNEL_TYPE_FOR_CALL);
+  });
+
+  test('Review Focus #4: closing user Gateway WS mid-call immediately clears EphemeralStore voice state and broadcasts VOICE_STATE_UPDATE with channel_id: null', async () => {
+    const harness = createVoiceHarness();
+    const alice = await registerUser(harness.baseUrl, 'alice');
+    const bob = await registerUser(harness.baseUrl, 'bob');
+    const { guildId, voiceChannelId } = await setupGuildWithVoice(harness.baseUrl, alice.token, bob.token);
+
+    const alicePrimary = await connectAndIdentify(harness, alice.token);
+    const aliceSecondary = await connectAndIdentify(harness, alice.token);
+    const bobConn = await connectAndIdentify(harness, bob.token);
+
+    // Alice joins voice on her primary WS session
+    alicePrimary.client.send({
+      op: GatewayOpcodes.VOICE_STATE_UPDATE,
+      d: { guild_id: guildId, channel_id: voiceChannelId, self_mute: false, self_deaf: false },
+    });
+
+    await bobConn.client.waitFor(
+      (f) => f.t === 'VOICE_STATE_UPDATE' && f.d?.user_id === alice.userId && f.d?.channel_id === voiceChannelId,
+    );
+    expect(harness.store.getUserVoiceState(alice.userId)?.channelId).toBe(voiceChannelId);
+    expect(harness.store.getUserVoiceState(alice.userId)?.sessionId).toBe(alicePrimary.sessionId);
+
+    // Closing Alice's secondary (non-voice) session MUST NOT clear Alice's voice state
+    aliceSecondary.client.close();
+    await aliceSecondary.client.waitForClose();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(harness.store.getUserVoiceState(alice.userId)?.channelId).toBe(voiceChannelId);
+
+    // Abruptly closing Alice's primary WS mid-call MUST clear EphemeralStore and broadcast channel_id: null
+    alicePrimary.client.close();
+    await alicePrimary.client.waitForClose();
+
+    const bobLeaveEvt = await bobConn.client.waitFor(
+      (f) => f.t === 'VOICE_STATE_UPDATE' && f.d?.user_id === alice.userId && f.d?.channel_id === null,
+    );
+    expect(bobLeaveEvt.d.guild_id).toBe(guildId);
+    expect(bobLeaveEvt.d.channel_id).toBeNull();
+    expect(harness.store.getUserVoiceState(alice.userId)).toBeUndefined();
+    expect(harness.store.getChannelVoiceStates(voiceChannelId)).toEqual([]);
+  });
+
+  test('generates livekit.yaml with dynacast: true, 7881/tcp, 7882/udp and verifies LiveKit webhook JWT + sha256', async () => {
+    const harness = createVoiceHarness();
+    const yaml = generateLiveKitConfigYaml(harness.config);
+    expect(yaml).toContain('dynacast: true');
+    expect(yaml).toContain('tcp_port: 7881');
+    expect(yaml).toContain('udp_port: 7882');
+    expect(yaml).toContain(LIVEKIT_API_KEY);
+
+    const alice = await registerUser(harness.baseUrl, 'alice');
+    const bob = await registerUser(harness.baseUrl, 'bob');
+    const { guildId, voiceChannelId } = await setupGuildWithVoice(harness.baseUrl, alice.token, bob.token);
+    const aliceConn = await connectAndIdentify(harness, alice.token);
+    const bobConn = await connectAndIdentify(harness, bob.token);
+
+    aliceConn.client.send({
+      op: GatewayOpcodes.VOICE_STATE_UPDATE,
+      d: { guild_id: guildId, channel_id: voiceChannelId },
+    });
+    const aliceServer = await aliceConn.client.waitFor((f) => f.t === 'VOICE_SERVER_UPDATE');
+    expect(harness.store.getUserVoiceState(alice.userId)?.channelId).toBe(voiceChannelId);
+
+    const webhookBody = JSON.stringify({
+      event: 'participant_left',
+      room: { name: `guild_${guildId}_channel_${voiceChannelId}` },
+      participant: {
+        identity: `user_${alice.userId}_${aliceServer.d.connection_id}`,
+        metadata: JSON.stringify({
+          user_id: alice.userId,
+          guild_id: guildId,
+          channel_id: voiceChannelId,
+          connection_id: aliceServer.d.connection_id,
+        }),
+      },
+    });
+
+    // Reject unsigned / invalid webhook
+    const badWebhook = await fetch(`${harness.baseUrl}/internal/livekit/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/webhook+json', Authorization: 'Bearer invalid.jwt.token' },
+      body: webhookBody,
+    });
+    expect(badWebhook.status).toBe(401);
+
+    // Sign valid LiveKit webhook JWT with sha256 claim
+    const sha256 = createHash('sha256').update(webhookBody, 'utf8').digest('base64');
+    const webhookJwt = await new SignJWT({ sha256 })
+      .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
+      .setIssuer(LIVEKIT_API_KEY)
+      .setIssuedAt()
+      .setExpirationTime('2m')
+      .sign(new TextEncoder().encode(LIVEKIT_API_SECRET));
+
+    // Tampered webhook body with valid JWT for original body MUST fail sha256 check
+    const tamperedWebhook = await fetch(`${harness.baseUrl}/internal/livekit/webhook`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/webhook+json',
+        Authorization: `Bearer ${webhookJwt}`,
+      },
+      body: webhookBody.replace('participant_left', 'room_finished'),
+    });
+    expect(tamperedWebhook.status).toBe(401);
+
+    const okWebhook = await fetch(`${harness.baseUrl}/internal/livekit/webhook`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/webhook+json',
+        Authorization: `Bearer ${webhookJwt}`,
+      },
+      body: webhookBody,
+    });
+    expect(okWebhook.status).toBe(200);
+
+    const bobLeave = await bobConn.client.waitFor(
+      (f) => f.t === 'VOICE_STATE_UPDATE' && f.d?.user_id === alice.userId && f.d?.channel_id === null,
+    );
+    expect(bobLeave.d.channel_id).toBeNull();
+    expect(harness.store.getUserVoiceState(alice.userId)).toBeUndefined();
+  });
+
+  test('enforces listen-only permissions, user_limit, RTC regions, and abrupt DM call disconnect cleanup', async () => {
+    const harness = createVoiceHarness();
+    const alice = await registerUser(harness.baseUrl, 'alice');
+    const bob = await registerUser(harness.baseUrl, 'bob');
+    const carol = await registerUser(harness.baseUrl, 'carol');
+
+    const { guildId, textChannelId, voiceChannelId } = await setupGuildWithVoice(
+      harness.baseUrl,
+      alice.token,
+      bob.token,
+    );
+    // Invite carol too
+    const invRes = await fetch(`${harness.baseUrl}/v1/channels/${textChannelId}/invites`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({}),
+    });
+    const inv = (await invRes.json()) as { code: string };
+    await fetch(`${harness.baseUrl}/v1/invites/${inv.code}`, {
+      method: 'POST',
+      headers: { Authorization: carol.token },
+    });
+
+    // Set user_limit = 1 and deny SPEAK + STREAM for Bob
+    await fetch(`${harness.baseUrl}/v1/channels/${voiceChannelId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ user_limit: 1 }),
+    });
+    await fetch(`${harness.baseUrl}/v1/channels/${voiceChannelId}/permissions/${bob.userId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({
+        type: ChannelOverwriteTypes.MEMBER,
+        allow: '0',
+        deny: (PermissionBits.SPEAK | PermissionBits.STREAM).toString(),
+      }),
+    });
+
+    const aliceConn = await connectAndIdentify(harness, alice.token);
+    const bobConn = await connectAndIdentify(harness, bob.token);
+    const carolConn = await connectAndIdentify(harness, carol.token);
+
+    // Bob joins listen-only -> canPublish: false, canSubscribe: true
+    bobConn.client.send({
+      op: GatewayOpcodes.VOICE_STATE_UPDATE,
+      d: { guild_id: guildId, channel_id: voiceChannelId },
+    });
+    const bobServer = await bobConn.client.waitFor((f) => f.t === 'VOICE_SERVER_UPDATE');
+    const verifiedBob = await jwtVerify(
+      bobServer.d.token,
+      new TextEncoder().encode(LIVEKIT_API_SECRET),
+      { algorithms: ['HS256'], issuer: LIVEKIT_API_KEY },
+    );
+    const bobVideo = verifiedBob.payload.video as Record<string, unknown>;
+    expect(bobVideo.canPublish).toBe(false);
+    expect(bobVideo.canSubscribe).toBe(true);
+    expect(bobVideo.canPublishSources).toEqual([]);
+
+    // Carol blocked by user_limit = 1
+    carolConn.client.send({
+      op: GatewayOpcodes.VOICE_STATE_UPDATE,
+      d: { guild_id: guildId, channel_id: voiceChannelId },
+    });
+    const fullErr = await carolConn.client.waitFor((f) => f.op === GatewayOpcodes.GATEWAY_ERROR);
+    expect(fullErr.d.code).toBe(GatewayErrorCodes.VOICE_CHANNEL_FULL);
+
+    // Explicit WS leave (channel_id: null) clears Bob
+    bobConn.client.send({
+      op: GatewayOpcodes.VOICE_STATE_UPDATE,
+      d: { guild_id: guildId, channel_id: null },
+    });
+    await aliceConn.client.waitFor(
+      (f) => f.t === 'VOICE_STATE_UPDATE' && f.d?.user_id === bob.userId && f.d?.channel_id === null,
+    );
+    expect(harness.store.getUserVoiceState(bob.userId)).toBeUndefined();
+
+    // RTC regions route
+    const rtcRes = await fetch(`${harness.baseUrl}/v1/channels/${voiceChannelId}/rtc-regions`, {
+      headers: { Authorization: alice.token },
+    });
+    expect(rtcRes.status).toBe(200);
+    expect(await rtcRes.json()).toEqual([{ id: 'default', name: 'Default', emoji: '🌐' }]);
+
+    // DM abrupt disconnect clears voice state, notifies Bob with channel_id: null, and emits CALL_DELETE
+    const dmRes = await fetch(`${harness.baseUrl}/v1/users/@me/channels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ recipient_id: bob.userId }),
+    });
+    const dm = (await dmRes.json()) as { id: string };
+
+    aliceConn.client.send({
+      op: GatewayOpcodes.VOICE_STATE_UPDATE,
+      d: { guild_id: null, channel_id: dm.id },
+    });
+    await bobConn.client.waitFor(
+      (f) => f.t === 'VOICE_STATE_UPDATE' && f.d?.user_id === alice.userId && f.d?.channel_id === dm.id,
+    );
+
+    aliceConn.client.close();
+    await aliceConn.client.waitForClose();
+
+    const dmLeave = await bobConn.client.waitFor(
+      (f) => f.t === 'VOICE_STATE_UPDATE' && f.d?.user_id === alice.userId && f.d?.channel_id === null,
+    );
+    expect(dmLeave.d.guild_id).toBeNull();
+    const callDelete = await bobConn.client.waitFor(
+      (f) => f.t === 'CALL_DELETE' && f.d?.channel_id === dm.id,
+    );
+    expect(callDelete.d.channel_id).toBe(dm.id);
+    expect(harness.store.getUserVoiceState(alice.userId)).toBeUndefined();
+  });
+});
