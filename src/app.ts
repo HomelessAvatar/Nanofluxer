@@ -11,6 +11,8 @@ import { errorHandler, notFoundHandler } from './core/Errors';
 import type { SnowflakeGenerator } from './core/Snowflake';
 import type { AppDatabase } from './db/Database';
 import { createEmailDriver, type EmailDriver } from './email/EmailDriver';
+import { GuildController } from './guild/GuildController';
+import { GuildService } from './guild/GuildService';
 import {
   InstanceController,
   type PushConfigProviderHook,
@@ -28,9 +30,13 @@ export interface HttpAppDeps {
   emailDriver?: EmailDriver;
   authService?: AuthService;
   oidcService?: OidcService;
+  guildService?: GuildService;
   ssoProvider?: SsoProviderHook;
   pushConfigProvider?: PushConfigProviderHook;
-  registerRoutes?: (routes: Hono<AppEnv>, context: { authService: AuthService; emailDriver: EmailDriver }) => void;
+  registerRoutes?: (
+    routes: Hono<AppEnv>,
+    context: { authService: AuthService; emailDriver: EmailDriver; guildService: GuildService },
+  ) => void;
 }
 
 /** Builds the Hono HTTP application and mounts all API routes at both `/v1` and `/`. */
@@ -53,6 +59,14 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
       snowflakes: deps.snowflakes,
       store: deps.store,
       authService,
+    });
+
+  const guildService =
+    deps.guildService ??
+    new GuildService({
+      db: deps.db,
+      snowflakes: deps.snowflakes,
+      bus: deps.bus,
     });
 
   const routes = new Hono<AppEnv>({ strict: true });
@@ -88,7 +102,8 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
     pushConfigProvider: deps.pushConfigProvider,
   });
   AuthController(routes, { authService, oidcService, config: deps.config });
-  deps.registerRoutes?.(routes, { authService, emailDriver });
+  GuildController(routes, { guildService });
+  deps.registerRoutes?.(routes, { authService, emailDriver, guildService });
 
   const app = new Hono<AppEnv>({ strict: true });
   app.onError(errorHandler);

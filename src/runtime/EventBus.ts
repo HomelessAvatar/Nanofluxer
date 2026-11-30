@@ -104,6 +104,14 @@ export interface DomainEventMap {
     flags: number;
     [key: string]: unknown;
   };
+  THREAD_MEMBERS_UPDATE: {
+    id: string;
+    guild_id: string;
+    member_count: number;
+    added_members?: unknown[];
+    removed_member_ids?: string[];
+    [key: string]: unknown;
+  };
   GUILD_CREATE: {
     id: string;
     [key: string]: unknown;
