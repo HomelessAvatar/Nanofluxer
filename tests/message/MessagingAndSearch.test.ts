@@ -738,4 +738,107 @@ describe('Messaging, Unicode Reactions, Read States & FTS5 Search', () => {
     });
     expect(bulkAckRes.status).toBe(204);
   });
+
+  test('Round 1 fixes: deduplicates parent channel across sibling thread hits and enforces channel_ids with context_channel_id', async () => {
+    const { app, searchService } = createHarness();
+    const alice = await registerUser(app, 'alice');
+
+    const guildRes = await app.request('/v1/guilds', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ name: 'Round 1 Guild' }),
+    });
+    expect(guildRes.status).toBe(200);
+    const guild = (await guildRes.json()) as {
+      id: string;
+      channels: Array<{ id: string; type: number }>;
+    };
+    const parentChannelId = guild.channels.find((c) => c.type === ChannelTypes.GUILD_TEXT)!.id;
+
+    // Create a second text channel
+    const otherChanRes = await app.request(`/v1/guilds/${guild.id}/channels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ name: 'other-channel', type: ChannelTypes.GUILD_TEXT }),
+    });
+    expect(otherChanRes.status).toBe(200);
+    const otherChannel = (await otherChanRes.json()) as { id: string };
+
+    // Create two sibling threads under parentChannelId
+    const t1Res = await app.request(`/v1/channels/${parentChannelId}/threads`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ name: 'thread-one', type: ChannelTypes.PUBLIC_THREAD }),
+    });
+    const t2Res = await app.request(`/v1/channels/${parentChannelId}/threads`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ name: 'thread-two', type: ChannelTypes.PUBLIC_THREAD }),
+    });
+    expect(t1Res.status).toBe(201);
+    expect(t2Res.status).toBe(201);
+    const t1 = (await t1Res.json()) as { id: string };
+    const t2 = (await t2Res.json()) as { id: string };
+
+    // Post matching messages in both sibling threads (none in parentChannelId)
+    await app.request(`/v1/channels/${t1.id}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ content: 'sapphire artifact one' }),
+    });
+    await app.request(`/v1/channels/${t2.id}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ content: 'sapphire artifact two' }),
+    });
+
+    // Search guild -> both threads returned, parent channel included ONLY ONCE in channels
+    const siblingSearch = searchService.searchMessages({
+      userId: alice.userId,
+      context_guild_id: guild.id,
+      content: 'sapphire',
+    });
+    expect(siblingSearch.total).toBe(2);
+    expect(siblingSearch.threads?.map((t) => t.id).sort()).toEqual([t1.id, t2.id].sort());
+    expect(siblingSearch.channels.map((c) => c.id)).toEqual([parentChannelId]);
+
+    // Post a message in parentChannelId and test context_channel_id + channel_ids filtering under scope: 'current'
+    const parentMsgRes = await app.request(`/v1/channels/${parentChannelId}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ content: 'quartz beacon' }),
+    });
+    expect(parentMsgRes.status).toBe(200);
+    const parentMsg = (await parentMsgRes.json()) as { id: string };
+
+    const mismatchRes = await app.request('/v1/search/messages', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({
+        scope: 'current',
+        context_channel_id: parentChannelId,
+        channel_ids: [otherChannel.id],
+        content: 'quartz',
+      }),
+    });
+    expect(mismatchRes.status).toBe(200);
+    const mismatchBody = (await mismatchRes.json()) as { total: number; messages: unknown[] };
+    expect(mismatchBody.total).toBe(0);
+    expect(mismatchBody.messages).toEqual([]);
+
+    const matchRes = await app.request('/v1/search/messages', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({
+        scope: 'current',
+        context_channel_id: parentChannelId,
+        channel_ids: [parentChannelId],
+        content: 'quartz',
+      }),
+    });
+    expect(matchRes.status).toBe(200);
+    const matchBody = (await matchRes.json()) as { total: number; messages: Array<{ id: string }> };
+    expect(matchBody.total).toBe(1);
+    expect(matchBody.messages.map((m) => m.id)).toEqual([parentMsg.id]);
+  });
 });

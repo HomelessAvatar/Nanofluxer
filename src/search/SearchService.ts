@@ -287,12 +287,7 @@ export class SearchService {
       deduped.set(ch.id, ch);
     }
 
-    if (requestedIds && requestedIds.length > 0 && scope !== 'current') {
-      const allowSet = new Set(requestedIds);
-      for (const id of deduped.keys()) {
-        if (!allowSet.has(id)) deduped.delete(id);
-      }
-    } else if (requestedIds && requestedIds.length > 0 && query.context_guild_id) {
+    if (requestedIds && requestedIds.length > 0) {
       const allowSet = new Set(requestedIds);
       for (const id of deduped.keys()) {
         if (!allowSet.has(id)) deduped.delete(id);
@@ -436,6 +431,7 @@ export class SearchService {
     }).map(({ referenced_message: _ref, ...rest }) => rest);
 
     const referencedChannelIds = new Set(rows.map((r) => r.channel_id));
+    const addedChannelIds = new Set<string>();
     const channels: Array<Record<string, unknown>> = [];
     const threads: Array<Record<string, unknown>> = [];
 
@@ -444,15 +440,17 @@ export class SearchService {
       if (!ch) continue;
       if (THREAD_CHANNEL_TYPES.has(ch.type)) {
         threads.push(serializeSearchChannel(this.db, ch, query.userId));
-        if (ch.parent_id) {
+        if (ch.parent_id && !referencedChannelIds.has(ch.parent_id) && !addedChannelIds.has(ch.parent_id)) {
           const parent = this.db.sqlite
             .query('SELECT * FROM channels WHERE id = ?')
             .get(ch.parent_id) as ChannelRow | null;
-          if (parent && !referencedChannelIds.has(parent.id)) {
+          if (parent) {
+            addedChannelIds.add(parent.id);
             channels.push(serializeSearchChannel(this.db, parent, query.userId));
           }
         }
-      } else {
+      } else if (!addedChannelIds.has(ch.id)) {
+        addedChannelIds.add(ch.id);
         channels.push(serializeSearchChannel(this.db, ch, query.userId));
       }
     }
