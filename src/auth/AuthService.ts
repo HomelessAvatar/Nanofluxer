@@ -1,0 +1,762 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+import { createHash, randomBytes } from 'node:crypto';
+import type { AppConfig } from '../config/Config';
+import { APIErrorCodes } from '../core/Constants';
+import {
+  BadRequestError,
+  ForbiddenError,
+  ValidationError,
+} from '../core/Errors';
+import type { SnowflakeGenerator } from '../core/Snowflake';
+import type { AppDatabase } from '../db/Database';
+import type { EmailDriver } from '../email/EmailDriver';
+import type { EphemeralStore } from '../runtime/EphemeralStore';
+
+export interface UserRecord {
+  id: string;
+  username: string;
+  discriminator: string;
+  global_name: string | null;
+  email: string | null;
+  email_verified: number;
+  password_hash: string | null;
+  avatar_hash: string | null;
+  banner_hash: string | null;
+  bio: string | null;
+  pronouns: string | null;
+  accent_color: number | null;
+  flags: number;
+  is_bot: number;
+  is_instance_admin: number;
+  disabled: number;
+  date_of_birth: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SessionRecord {
+  id: string;
+  user_id: string;
+  token_hash: string;
+  user_agent: string | null;
+  ip_address: string | null;
+  intents: number;
+  expires_at: string | null;
+  revoked_at: string | null;
+  created_at: string;
+  last_used_at: string | null;
+}
+
+export interface UserPartialResponse {
+  id: string;
+  username: string;
+  discriminator: string;
+  global_name: string | null;
+  avatar: string | null;
+  avatar_color: number | null;
+  bot?: boolean;
+  system?: boolean;
+  flags: number;
+}
+
+export interface UserPrivateResponse extends UserPartialResponse {
+  is_staff: boolean;
+  acls: string[];
+  traits: string[];
+  email: string | null;
+  email_bounced: boolean;
+  has_verified_phone: boolean;
+  bio: string | null;
+  pronouns: string | null;
+  accent_color: number | null;
+  banner: string | null;
+  banner_color: number | null;
+  mfa_enabled: boolean;
+  authenticator_types: string[];
+  verified: boolean;
+  premium_type: number;
+  premium_since: string | null;
+  premium_until: string | null;
+  premium_will_cancel: boolean;
+  premium_billing_cycle: string | null;
+  premium_lifetime_sequence: number | null;
+  premium_grace_ends_at: string | null;
+  premium_discriminator: boolean;
+  hidden_profile_badges: string[];
+  premium_badge_hidden: boolean;
+  premium_badge_masked: boolean;
+  premium_badge_timestamp_hidden: boolean;
+  premium_badge_sequence_hidden: boolean;
+  premium_purchase_disabled: boolean;
+  premium_enabled_override: boolean;
+  premium_perks_disabled: boolean;
+  password_last_changed_at: string | null;
+  last_voice_activity_sharing_change_at: string | null;
+  required_actions: string[];
+  nsfw_allowed: boolean;
+  has_dismissed_premium_onboarding: boolean;
+  has_ever_purchased: boolean;
+  has_unread_gift_inventory: boolean;
+  unread_gift_inventory_count: number;
+  pending_bulk_message_deletion: null;
+  terms_agreed_at: string | null;
+  privacy_agreed_at: string | null;
+  claimed: boolean;
+  has_password: boolean;
+  date_of_birth_required: boolean;
+  is_instance_admin: boolean;
+}
+
+export interface AuthTokenResult {
+  token: string;
+  user_id: string;
+  user: UserPartialResponse;
+}
+
+export interface RegisterInput {
+  email?: string;
+  username?: string;
+  global_name?: string;
+  password?: string;
+  date_of_birth?: string;
+  consent?: boolean;
+  invite_code?: string | null;
+  registration_url_code?: string | null;
+}
+
+export interface LoginInput {
+  email?: string;
+  login?: string;
+  password: string;
+}
+
+export interface SessionOrigin {
+  ipAddress?: string | null;
+  userAgent?: string | null;
+}
+
+export interface AuthServiceDeps {
+  db: AppDatabase;
+  config: AppConfig;
+  snowflakes: SnowflakeGenerator;
+  store: EphemeralStore;
+  email: EmailDriver;
+}
+
+const BASE62_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+const EMAIL_VERIFY_TTL_MS = 24 * 60 * 60 * 1000;
+const PASSWORD_RESET_TTL_MS = 60 * 60 * 1000;
+const LOGIN_FAILURE_LIMIT = 30;
+const LOGIN_FAILURE_WINDOW_MS = 15 * 60 * 1000;
+
+function sha256Hex(value: string): string {
+  return createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+function generateSessionToken(): string {
+  const bytes = randomBytes(36);
+  let out = 'flx_';
+  for (let i = 0; i < 36; i++) {
+    out += BASE62_ALPHABET[bytes[i]! % BASE62_ALPHABET.length];
+  }
+  return out;
+}
+
+function generateEmailToken(): string {
+  return randomBytes(32).toString('hex');
+}
+
+function isExpired(expiresAt: string | null): boolean {
+  if (!expiresAt) return false;
+  const parsed = Date.parse(expiresAt);
+  return Number.isNaN(parsed) || parsed <= Date.now();
+}
+
+function normalizeEmail(email: string): string {
+  return email.trim().toLowerCase();
+}
+
+function sanitizeUsernameSeed(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .replace(/[^a-zA-Z0-9_]/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 24);
+  if (!cleaned || cleaned.toLowerCase() === 'everyone' || cleaned.toLowerCase() === 'here') {
+    return 'user';
+  }
+  return cleaned;
+}
+
+function calculateAgeYears(dateOfBirth: string): number | null {
+  const match = dateOfBirth.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const now = new Date();
+  let age = now.getUTCFullYear() - year;
+  const currentMonth = now.getUTCMonth() + 1;
+  const currentDay = now.getUTCDate();
+  if (currentMonth < month || (currentMonth === month && currentDay < day)) {
+    age -= 1;
+  }
+  return age;
+}
+
+/** Handles local argon2id authentication, sessions, registration modes, and verification/reset email tokens. */
+export class AuthService {
+  private readonly db: AppDatabase;
+  private readonly config: AppConfig;
+  private readonly snowflakes: SnowflakeGenerator;
+  private readonly store: EphemeralStore;
+  private readonly email: EmailDriver;
+  private dummyHashPromise: Promise<string> | null = null;
+
+  constructor(deps: AuthServiceDeps) {
+    this.db = deps.db;
+    this.config = deps.config;
+    this.snowflakes = deps.snowflakes;
+    this.store = deps.store;
+    this.email = deps.email;
+  }
+
+  private getDummyHash(): Promise<string> {
+    this.dummyHashPromise ??= Bun.password.hash('nanofluxer-dummy-password', { algorithm: 'argon2id' });
+    return this.dummyHashPromise;
+  }
+
+  toPartialUser(user: UserRecord): UserPartialResponse {
+    return {
+      id: user.id,
+      username: user.username,
+      discriminator: user.discriminator,
+      global_name: user.global_name,
+      avatar: user.avatar_hash,
+      avatar_color: null,
+      ...(user.is_bot ? { bot: true } : {}),
+      flags: user.flags,
+    };
+  }
+
+  toPrivateUser(user: UserRecord): UserPrivateResponse {
+    return {
+      ...this.toPartialUser(user),
+      is_staff: Boolean(user.is_instance_admin),
+      acls: user.is_instance_admin ? ['*'] : [],
+      traits: [],
+      email: user.email,
+      email_bounced: false,
+      has_verified_phone: false,
+      bio: user.bio,
+      pronouns: user.pronouns,
+      accent_color: user.accent_color,
+      banner: user.banner_hash,
+      banner_color: null,
+      mfa_enabled: false,
+      authenticator_types: [],
+      verified: Boolean(user.email_verified),
+      premium_type: 0,
+      premium_since: null,
+      premium_until: null,
+      premium_will_cancel: false,
+      premium_billing_cycle: null,
+      premium_lifetime_sequence: null,
+      premium_grace_ends_at: null,
+      premium_discriminator: false,
+      hidden_profile_badges: [],
+      premium_badge_hidden: false,
+      premium_badge_masked: false,
+      premium_badge_timestamp_hidden: false,
+      premium_badge_sequence_hidden: false,
+      premium_purchase_disabled: false,
+      premium_enabled_override: false,
+      premium_perks_disabled: false,
+      password_last_changed_at: null,
+      last_voice_activity_sharing_change_at: null,
+      required_actions: [],
+      nsfw_allowed: true,
+      has_dismissed_premium_onboarding: false,
+      has_ever_purchased: false,
+      has_unread_gift_inventory: false,
+      unread_gift_inventory_count: 0,
+      pending_bulk_message_deletion: null,
+      terms_agreed_at: user.created_at,
+      privacy_agreed_at: user.created_at,
+      claimed: Boolean(user.email || user.password_hash),
+      has_password: Boolean(user.password_hash),
+      date_of_birth_required: false,
+      is_instance_admin: Boolean(user.is_instance_admin),
+    };
+  }
+
+  getUserById(userId: string): UserRecord | null {
+    return (
+      (this.db.sqlite.query('SELECT * FROM users WHERE id = ?').get(userId) as UserRecord | null) ?? null
+    );
+  }
+
+  getUserByEmail(email: string): UserRecord | null {
+    return (
+      (this.db.sqlite
+        .query('SELECT * FROM users WHERE LOWER(email) = ?')
+        .get(normalizeEmail(email)) as UserRecord | null) ?? null
+    );
+  }
+
+  private resolveAvailableUsername(requested: string | undefined, globalName: string | undefined, email: string): string {
+    if (requested !== undefined) {
+      const existing = this.db.sqlite
+        .query("SELECT id FROM users WHERE LOWER(username) = LOWER(?) AND discriminator = '0000'")
+        .get(requested);
+      if (existing) {
+        throw ValidationError.fromPath('username', APIErrorCodes.USERNAME_NOT_AVAILABLE, 'Username is not available');
+      }
+      return requested;
+    }
+
+    const base = sanitizeUsernameSeed(globalName ?? email.split('@')[0] ?? 'user');
+    let candidate = base;
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const existing = this.db.sqlite
+        .query("SELECT id FROM users WHERE LOWER(username) = LOWER(?) AND discriminator = '0000'")
+        .get(candidate);
+      if (!existing) {
+        return candidate;
+      }
+      const suffix = randomBytes(2).readUInt16BE(0) % 10000;
+      candidate = `${base.slice(0, 26)}_${suffix}`;
+    }
+    throw ValidationError.fromPath('username', APIErrorCodes.USERNAME_NOT_AVAILABLE, 'Username is not available');
+  }
+
+  async register(input: RegisterInput, origin: SessionOrigin = {}): Promise<AuthTokenResult> {
+    if (this.config.registration.mode === 'sso_only') {
+      throw new ForbiddenError({
+        code: APIErrorCodes.SSO_REQUIRED,
+        message: 'Local registration is disabled; please sign in with SSO',
+      });
+    }
+
+    if (this.config.registration.mode === 'invite_only' && !input.invite_code?.trim()) {
+      throw new ForbiddenError({
+        code: APIErrorCodes.REGISTRATION_CLOSED,
+        message: 'Registration requires an invite code',
+      });
+    }
+
+    if (!input.email) {
+      throw ValidationError.fromPath('email', 'EMAIL_IS_REQUIRED', 'Email is required');
+    }
+    if (!input.password) {
+      throw ValidationError.fromPath('password', APIErrorCodes.REGISTRATION_CREDENTIAL_REQUIRED, 'Password is required');
+    }
+
+    if (input.date_of_birth !== undefined) {
+      const age = calculateAgeYears(input.date_of_birth);
+      if (age === null) {
+        throw ValidationError.fromPath('date_of_birth', 'INVALID_FORMAT', 'Invalid date of birth');
+      }
+      if (age < this.config.registration.minAge) {
+        throw new ForbiddenError({
+          code: APIErrorCodes.ACCOUNT_BELOW_MINIMUM_AGE,
+          message: 'Account does not meet minimum age requirement',
+        });
+      }
+    }
+
+    const email = normalizeEmail(input.email);
+    const passwordHash = await Bun.password.hash(input.password, { algorithm: 'argon2id' });
+    const emailDeliveryEnabled = this.config.email.driver !== 'none';
+    const userId = this.snowflakes.generateString();
+    const nowIso = new Date().toISOString();
+
+    let verificationToken: string | null = null;
+
+    const user = this.db.writeTransaction(() => {
+      const existingEmail = this.db.sqlite
+        .query('SELECT id FROM users WHERE LOWER(email) = ?')
+        .get(email);
+      if (existingEmail) {
+        throw ValidationError.fromPath('email', 'EMAIL_ALREADY_IN_USE', 'Email is already in use');
+      }
+
+      let inviteGuildId: string | null = null;
+      const inviteCode = input.invite_code?.trim();
+      if (this.config.registration.mode === 'invite_only' || inviteCode) {
+        const invite = this.db.sqlite
+          .query('SELECT code, guild_id, max_uses, uses, expires_at FROM invites WHERE code = ?')
+          .get(inviteCode ?? '') as {
+          code: string;
+          guild_id: string | null;
+          max_uses: number;
+          uses: number;
+          expires_at: string | null;
+        } | null;
+
+        if (!invite || isExpired(invite.expires_at) || (invite.max_uses > 0 && invite.uses >= invite.max_uses)) {
+          throw new BadRequestError({
+            code: APIErrorCodes.UNKNOWN_INVITE,
+            message: 'Invalid or expired invite code',
+          });
+        }
+        this.db.sqlite.query('UPDATE invites SET uses = uses + 1 WHERE code = ?').run(invite.code);
+        inviteGuildId = invite.guild_id;
+      }
+
+      const username = this.resolveAvailableUsername(input.username?.trim(), input.global_name, email);
+
+      this.db.sqlite
+        .query(
+          `INSERT INTO users (
+            id, username, discriminator, global_name, email, email_verified,
+            password_hash, date_of_birth, created_at, updated_at
+          ) VALUES (?, ?, '0000', ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          userId,
+          username,
+          input.global_name ?? null,
+          email,
+          emailDeliveryEnabled ? 0 : 1,
+          passwordHash,
+          input.date_of_birth ?? null,
+          nowIso,
+          nowIso,
+        );
+
+      if (inviteGuildId) {
+        this.db.sqlite
+          .query('INSERT OR IGNORE INTO guild_members (guild_id, user_id) VALUES (?, ?)')
+          .run(inviteGuildId, userId);
+      }
+
+      if (emailDeliveryEnabled) {
+        verificationToken = generateEmailToken();
+        const expiresAt = new Date(Date.now() + EMAIL_VERIFY_TTL_MS).toISOString();
+        this.db.sqlite
+          .query(
+            `INSERT INTO email_tokens (id, user_id, token_hash, type, expires_at, created_at)
+             VALUES (?, ?, ?, 'verify_email', ?, ?)`,
+          )
+          .run(this.snowflakes.generateString(), userId, sha256Hex(verificationToken), expiresAt, nowIso);
+      }
+
+      return this.getUserById(userId)!;
+    });
+
+    if (verificationToken) {
+      await this.sendVerificationMessage(email, verificationToken);
+    }
+
+    return this.createSessionForUser(user, origin);
+  }
+
+  async login(input: LoginInput, origin: SessionOrigin = {}): Promise<AuthTokenResult> {
+    if (this.config.registration.mode === 'sso_only') {
+      throw new ForbiddenError({
+        code: APIErrorCodes.SSO_REQUIRED,
+        message: 'Local sign-in is disabled; please sign in with SSO',
+      });
+    }
+
+    const rawIdentifier = (input.email ?? input.login ?? '').trim();
+    const normalized = rawIdentifier.toLowerCase();
+    const field: 'email' | 'login' = input.email !== undefined ? 'email' : 'login';
+    const ipKey = `login:ip:${origin.ipAddress ?? 'unknown'}`;
+
+    const ipBucket = this.store.consumeRateLimit(ipKey, LOGIN_FAILURE_LIMIT, LOGIN_FAILURE_WINDOW_MS, 0);
+    if (!ipBucket.allowed) {
+      throw new BadRequestError({
+        code: APIErrorCodes.RATE_LIMITED,
+        message: 'Too many failed login attempts',
+      });
+    }
+
+    const user = normalized.includes('@')
+      ? this.getUserByEmail(normalized)
+      : ((this.db.sqlite
+          .query('SELECT * FROM users WHERE LOWER(email) = ? OR LOWER(username) = ? LIMIT 1')
+          .get(normalized, normalized) as UserRecord | null) ?? null);
+
+    if (!user || !user.password_hash) {
+      await Bun.password.verify(input.password, await this.getDummyHash());
+      this.store.consumeRateLimit(ipKey, LOGIN_FAILURE_LIMIT, LOGIN_FAILURE_WINDOW_MS, 1);
+      throw this.invalidCredentialsError(field);
+    }
+
+    if (user.disabled) {
+      throw new ForbiddenError({
+        code: APIErrorCodes.ACCESS_DENIED,
+        message: 'Account is disabled',
+      });
+    }
+
+    if (user.is_bot) {
+      throw new ForbiddenError({
+        code: APIErrorCodes.ACCESS_DENIED,
+        message: 'Bot accounts cannot sign in with passwords',
+      });
+    }
+
+    const passwordMatches = await Bun.password.verify(input.password, user.password_hash);
+    if (!passwordMatches) {
+      this.store.consumeRateLimit(ipKey, LOGIN_FAILURE_LIMIT, LOGIN_FAILURE_WINDOW_MS, 1);
+      throw this.invalidCredentialsError(field);
+    }
+
+    if (
+      this.config.registration.requireEmailVerification &&
+      this.config.email.driver !== 'none' &&
+      !user.email_verified
+    ) {
+      throw new ForbiddenError({
+        code: APIErrorCodes.EMAIL_VERIFICATION_REQUIRED,
+        message: 'Email verification required before signing in',
+      });
+    }
+
+    return this.createSessionForUser(user, origin);
+  }
+
+  private invalidCredentialsError(field: 'email' | 'login'): ValidationError {
+    return new ValidationError({
+      errors: [
+        { path: field, code: 'INVALID_LOGIN_OR_PASSWORD', message: 'Invalid login or password' },
+        { path: 'password', code: 'INVALID_LOGIN_OR_PASSWORD', message: 'Invalid login or password' },
+      ],
+    });
+  }
+
+  createSessionForUser(user: UserRecord, origin: SessionOrigin = {}): AuthTokenResult {
+    const token = generateSessionToken();
+    const sessionId = this.snowflakes.generateString();
+    const nowIso = new Date().toISOString();
+
+    this.db.writeTransaction(() => {
+      this.db.sqlite
+        .query(
+          `INSERT INTO sessions (id, user_id, token_hash, user_agent, ip_address, intents, created_at, last_used_at)
+           VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
+        )
+        .run(
+          sessionId,
+          user.id,
+          sha256Hex(token),
+          origin.userAgent ?? null,
+          origin.ipAddress ?? null,
+          nowIso,
+          nowIso,
+        );
+    });
+
+    return {
+      token,
+      user_id: user.id,
+      user: this.toPartialUser(user),
+    };
+  }
+
+  resolveSession(token: string): { session: SessionRecord; user: UserRecord } | null {
+    if (!token) return null;
+    const tokenHash = sha256Hex(token);
+    const session = this.db.sqlite
+      .query('SELECT * FROM sessions WHERE token_hash = ? AND revoked_at IS NULL')
+      .get(tokenHash) as SessionRecord | null;
+    if (!session || isExpired(session.expires_at)) {
+      return null;
+    }
+
+    const user = this.getUserById(session.user_id);
+    if (!user || user.disabled) {
+      return null;
+    }
+
+    this.db.sqlite
+      .query('UPDATE sessions SET last_used_at = ? WHERE id = ?')
+      .run(new Date().toISOString(), session.id);
+
+    return { session, user };
+  }
+
+  logout(token: string): void {
+    if (!token) return;
+    const tokenHash = sha256Hex(token);
+    this.db.writeTransaction(() => {
+      this.db.sqlite
+        .query('UPDATE sessions SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL')
+        .run(new Date().toISOString(), tokenHash);
+    });
+  }
+
+  async verifyEmail(token: string): Promise<void> {
+    this.assertEmailDriverEnabled();
+    const tokenHash = sha256Hex(token);
+    const nowIso = new Date().toISOString();
+
+    this.db.writeTransaction(() => {
+      const row = this.db.sqlite
+        .query(
+          `SELECT id, user_id, expires_at, used_at FROM email_tokens
+           WHERE token_hash = ? AND type = 'verify_email'`,
+        )
+        .get(tokenHash) as {
+        id: string;
+        user_id: string;
+        expires_at: string;
+        used_at: string | null;
+      } | null;
+
+      if (!row || row.used_at !== null || isExpired(row.expires_at)) {
+        throw ValidationError.fromPath('token', APIErrorCodes.INVALID_TOKEN, 'Invalid or expired verification token');
+      }
+
+      this.db.sqlite.query('UPDATE email_tokens SET used_at = ? WHERE id = ?').run(nowIso, row.id);
+      this.db.sqlite
+        .query('UPDATE users SET email_verified = 1, updated_at = ? WHERE id = ?')
+        .run(nowIso, row.user_id);
+    });
+  }
+
+  async resendVerificationEmail(userId: string): Promise<void> {
+    this.assertEmailDriverEnabled();
+    const user = this.getUserById(userId);
+    if (!user || !user.email || user.email_verified) {
+      return;
+    }
+
+    const token = generateEmailToken();
+    const nowIso = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + EMAIL_VERIFY_TTL_MS).toISOString();
+
+    this.db.writeTransaction(() => {
+      this.db.sqlite
+        .query(
+          `UPDATE email_tokens SET used_at = ?
+           WHERE user_id = ? AND type = 'verify_email' AND used_at IS NULL`,
+        )
+        .run(nowIso, user.id);
+
+      this.db.sqlite
+        .query(
+          `INSERT INTO email_tokens (id, user_id, token_hash, type, expires_at, created_at)
+           VALUES (?, ?, ?, 'verify_email', ?, ?)`,
+        )
+        .run(this.snowflakes.generateString(), user.id, sha256Hex(token), expiresAt, nowIso);
+    });
+
+    await this.sendVerificationMessage(user.email, token);
+  }
+
+  async forgotPassword(rawEmail: string): Promise<void> {
+    this.assertEmailDriverEnabled();
+    const user = this.getUserByEmail(rawEmail);
+    if (!user || !user.email || user.disabled || user.is_bot) {
+      return;
+    }
+
+    const token = generateEmailToken();
+    const nowIso = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + PASSWORD_RESET_TTL_MS).toISOString();
+
+    this.db.writeTransaction(() => {
+      this.db.sqlite
+        .query(
+          `INSERT INTO email_tokens (id, user_id, token_hash, type, expires_at, created_at)
+           VALUES (?, ?, ?, 'password_reset', ?, ?)`,
+        )
+        .run(this.snowflakes.generateString(), user.id, sha256Hex(token), expiresAt, nowIso);
+    });
+
+    const baseUrl = this.config.server.publicUrl.replace(/\/+$/, '');
+    await this.email.send({
+      to: user.email,
+      subject: 'Reset your Nanofluxer password',
+      text: `Use this token to reset your password: ${token}\n\nReset link: ${baseUrl}/reset-password?token=${token}`,
+    });
+  }
+
+  validateResetPasswordToken(token: string): { valid: boolean } {
+    if (!token) return { valid: false };
+    const row = this.db.sqlite
+      .query(
+        `SELECT expires_at, used_at FROM email_tokens
+         WHERE token_hash = ? AND type = 'password_reset'`,
+      )
+      .get(sha256Hex(token)) as { expires_at: string; used_at: string | null } | null;
+
+    if (!row || row.used_at !== null || isExpired(row.expires_at)) {
+      return { valid: false };
+    }
+    return { valid: true };
+  }
+
+  async resetPassword(token: string, newPassword: string, origin: SessionOrigin = {}): Promise<AuthTokenResult> {
+    this.assertEmailDriverEnabled();
+    const tokenHash = sha256Hex(token);
+    const passwordHash = await Bun.password.hash(newPassword, { algorithm: 'argon2id' });
+    const nowIso = new Date().toISOString();
+
+    const user = this.db.writeTransaction(() => {
+      const row = this.db.sqlite
+        .query(
+          `SELECT id, user_id, expires_at, used_at FROM email_tokens
+           WHERE token_hash = ? AND type = 'password_reset'`,
+        )
+        .get(tokenHash) as {
+        id: string;
+        user_id: string;
+        expires_at: string;
+        used_at: string | null;
+      } | null;
+
+      if (!row || row.used_at !== null || isExpired(row.expires_at)) {
+        throw ValidationError.fromPath('token', APIErrorCodes.INVALID_TOKEN, 'Invalid or expired reset token');
+      }
+
+      const targetUser = this.getUserById(row.user_id);
+      if (!targetUser || targetUser.disabled || targetUser.is_bot) {
+        throw ValidationError.fromPath('token', APIErrorCodes.INVALID_TOKEN, 'Invalid or expired reset token');
+      }
+
+      this.db.sqlite
+        .query(
+          `UPDATE email_tokens SET used_at = ?
+           WHERE user_id = ? AND type = 'password_reset' AND used_at IS NULL`,
+        )
+        .run(nowIso, row.user_id);
+
+      this.db.sqlite
+        .query('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?')
+        .run(passwordHash, nowIso, row.user_id);
+
+      this.db.sqlite
+        .query('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL')
+        .run(nowIso, row.user_id);
+
+      return this.getUserById(row.user_id)!;
+    });
+
+    return this.createSessionForUser(user, origin);
+  }
+
+  private assertEmailDriverEnabled(): void {
+    if (this.config.email.driver === 'none') {
+      throw new BadRequestError({
+        code: APIErrorCodes.EMAIL_DELIVERY_OFF,
+        message: 'Email delivery is disabled on this instance',
+      });
+    }
+  }
+
+  private async sendVerificationMessage(to: string, token: string): Promise<void> {
+    const baseUrl = this.config.server.publicUrl.replace(/\/+$/, '');
+    await this.email.send({
+      to,
+      subject: 'Verify your Nanofluxer email address',
+      text: `Verify your email address with token: ${token}\n\nVerification link: ${baseUrl}/verify?token=${token}`,
+    });
+  }
+}

@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+import type { Context, Hono } from 'hono';
+import { z } from 'zod';
+import { APIErrorCodes } from '../core/Constants';
+import { BadRequestError, ValidationError } from '../core/Errors';
+import { type AppEnv, requireAuth } from './AuthMiddleware';
+import type { AuthService, SessionOrigin } from './AuthService';
+
+const USERNAME_REGEX = /^[a-zA-Z0-9_]+$/;
+
+const RegisterBodySchema = z.object({
+  email: z.string().trim().email().max(254).optional(),
+  username: z
+    .string()
+    .trim()
+    .min(1)
+    .max(32)
+    .regex(USERNAME_REGEX, 'Username may only contain letters, numbers, and underscores')
+    .refine((v) => {
+      const lower = v.toLowerCase();
+      return lower !== 'everyone' && lower !== 'here' && !lower.includes('fluxer') && !lower.includes('system message');
+    }, 'Username is reserved')
+    .optional(),
+  global_name: z.string().trim().min(1).max(32).optional(),
+  password: z.string().min(8).max(256).optional(),
+  date_of_birth: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, 'Invalid date format')
+    .optional(),
+  consent: z.boolean().optional(),
+  invite_code: z.string().max(256).nullish(),
+  registration_url_code: z.string().max(128).nullish(),
+});
+
+const LoginBodySchema = z
+  .object({
+    email: z.string().trim().min(1).max(320).optional(),
+    login: z.string().trim().min(1).max(320).optional(),
+    password: z.string().min(1).max(256),
+  })
+  .refine((v) => Boolean(v.email || v.login), {
+    message: 'Email or login is required',
+    path: ['email'],
+  });
+
+const VerifyEmailBodySchema = z.object({
+  token: z.string().trim().min(1).max(256),
+});
+
+const ForgotPasswordBodySchema = z.object({
+  email: z.string().trim().email().max(254),
+});
+
+const ResetPasswordBodySchema = z.object({
+  token: z.string().trim().min(1).max(256),
+  password: z.string().min(8).max(256),
+});
+
+async function parseJsonBody<T extends z.ZodTypeAny>(ctx: Context<AppEnv>, schema: T): Promise<z.infer<T>> {
+  let raw: unknown;
+  try {
+    raw = await ctx.req.json();
+  } catch {
+    throw new BadRequestError({
+      code: APIErrorCodes.INVALID_FORM_BODY,
+      message: 'Invalid JSON request body',
+    });
+  }
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) {
+    throw ValidationError.fromZodError(parsed.error);
+  }
+  return parsed.data;
+}
+
+function resolveOrigin(ctx: Context<AppEnv>): SessionOrigin {
+  const forwardedFor = ctx.req.header('x-forwarded-for');
+  const ipAddress = forwardedFor?.split(',')[0]?.trim() || ctx.req.header('x-real-ip') || null;
+  const userAgent = ctx.req.header('user-agent')?.trim() || null;
+  return { ipAddress, userAgent };
+}
+
+export interface AuthControllerDeps {
+  authService: AuthService;
+}
+
+/** Registers local authentication and current-user (`/users/@me`) endpoints on the Hono router. */
+export function AuthController(app: Hono<AppEnv>, deps: AuthControllerDeps): void {
+  const { authService } = deps;
+
+  app.post('/auth/register', async (ctx) => {
+    const body = await parseJsonBody(ctx, RegisterBodySchema);
+    const result = await authService.register(body, resolveOrigin(ctx));
+    return ctx.json(result);
+  });
+
+  app.post('/auth/login', async (ctx) => {
+    const body = await parseJsonBody(ctx, LoginBodySchema);
+    const result = await authService.login(body, resolveOrigin(ctx));
+    return ctx.json(result);
+  });
+
+  app.post('/auth/logout', requireAuth, (ctx) => {
+    const token = ctx.get('authToken');
+    if (token) {
+      authService.logout(token);
+    }
+    return ctx.body(null, 204);
+  });
+
+  app.post('/auth/verify', async (ctx) => {
+    const body = await parseJsonBody(ctx, VerifyEmailBodySchema);
+    await authService.verifyEmail(body.token);
+    return ctx.body(null, 204);
+  });
+
+  app.post('/auth/verify/resend', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    await authService.resendVerificationEmail(user.id);
+    return ctx.body(null, 204);
+  });
+
+  app.post('/auth/forgot', async (ctx) => {
+    const body = await parseJsonBody(ctx, ForgotPasswordBodySchema);
+    await authService.forgotPassword(body.email);
+    return ctx.body(null, 204);
+  });
+
+  app.get('/auth/reset/:token', (ctx) => {
+    const token = ctx.req.param('token');
+    return ctx.json(authService.validateResetPasswordToken(token));
+  });
+
+  app.post('/auth/reset', async (ctx) => {
+    const body = await parseJsonBody(ctx, ResetPasswordBodySchema);
+    const result = await authService.resetPassword(body.token, body.password, resolveOrigin(ctx));
+    return ctx.json(result);
+  });
+
+  app.get('/users/@me', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    return ctx.json(authService.toPrivateUser(user));
+  });
+}

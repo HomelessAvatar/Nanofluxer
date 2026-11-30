@@ -1,0 +1,497 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+import { afterEach, describe, expect, test } from 'bun:test';
+import { createHttpApp } from '../../src/app';
+import { loadConfig, type ConfigOverrides } from '../../src/config/Config';
+import { SnowflakeGenerator } from '../../src/core/Snowflake';
+import { openDatabase, type AppDatabase } from '../../src/db/Database';
+import type { EmailDriver, EmailMessage } from '../../src/email/EmailDriver';
+import { EphemeralStore } from '../../src/runtime/EphemeralStore';
+
+class MemoryEmailDriver implements EmailDriver {
+  readonly kind = 'resend' as const;
+  readonly sent: EmailMessage[] = [];
+
+  async send(msg: EmailMessage): Promise<void> {
+    this.sent.push(msg);
+  }
+}
+
+interface TestHarness {
+  db: AppDatabase;
+  store: EphemeralStore;
+  email: MemoryEmailDriver;
+  app: ReturnType<typeof createHttpApp>;
+}
+
+const harnesses: TestHarness[] = [];
+
+function createHarness(
+  overrides: ConfigOverrides = {},
+  emailDriver?: EmailDriver,
+  extra?: {
+    ssoProvider?: Parameters<typeof createHttpApp>[0]['ssoProvider'];
+    pushConfigProvider?: Parameters<typeof createHttpApp>[0]['pushConfigProvider'];
+  },
+): TestHarness {
+  const config = loadConfig({
+    server: { publicUrl: 'https://chat.example.com' },
+    ...overrides,
+  });
+  const db = openDatabase(':memory:');
+  const snowflakes = new SnowflakeGenerator({ workerId: 1 });
+  const store = new EphemeralStore({ cleanupIntervalMs: 0 });
+  const email = new MemoryEmailDriver();
+  const app = createHttpApp({
+    config,
+    db,
+    snowflakes,
+    store,
+    emailDriver: emailDriver ?? (config.email.driver === 'none' ? undefined : email),
+    ssoProvider: extra?.ssoProvider,
+    pushConfigProvider: extra?.pushConfigProvider,
+  });
+  const harness = { db, store, email, app };
+  harnesses.push(harness);
+  return harness;
+}
+
+afterEach(() => {
+  while (harnesses.length > 0) {
+    const h = harnesses.pop()!;
+    h.store.dispose();
+    h.db.close();
+  }
+});
+
+describe('Instance Discovery (/.well-known/fluxer)', () => {
+  test('returns Fluxer-compatible discovery payload at /.well-known/fluxer and /v1/.well-known/fluxer', async () => {
+    const { app } = createHarness();
+
+    const res = await app.request('/.well-known/fluxer');
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*');
+
+    const body = (await res.json()) as Record<string, any>;
+    expect(body.api_code_version).toBe(1);
+    expect(body.endpoints).toMatchObject({
+      api: 'https://chat.example.com/v1',
+      api_client: 'https://chat.example.com/v1',
+      api_public: 'https://chat.example.com/v1',
+      gateway: 'wss://chat.example.com/gateway',
+      media: 'https://chat.example.com/media',
+    });
+    expect(body.features).toMatchObject({
+      proxy_attachments_through_api: true,
+      voice_enabled: true,
+      self_hosted: true,
+      emails_enabled: false,
+    });
+    expect(body.sso).toMatchObject({
+      enabled: false,
+      enforced: false,
+    });
+    expect(body.registration).toMatchObject({
+      mode: 'open',
+      admin_registration_urls_enabled: false,
+    });
+    expect(body.push).toEqual({ public_vapid_key: null });
+
+    const v1Res = await app.request('/v1/.well-known/fluxer');
+    expect(v1Res.status).toBe(200);
+    expect(((await v1Res.json()) as Record<string, any>).api_code_version).toBe(1);
+  });
+
+  test('supports optional ssoProvider and pushConfigProvider hooks', async () => {
+    const { app } = createHarness(
+      { email: { driver: 'resend', resendApiKey: 're_123' }, registration: { mode: 'sso_only' } },
+      undefined,
+      {
+        ssoProvider: () => ({
+          enabled: true,
+          enforced: true,
+          username_from_provider: true,
+          display_name: 'Authelia',
+          button_label: 'Continue with Authelia',
+          redirect_uri: 'https://chat.example.com/auth/callback',
+        }),
+        pushConfigProvider: () => ({
+          public_vapid_key: 'BTestVapidPublicKey',
+          delivery_mode: 'direct',
+        }),
+      },
+    );
+
+    const res = await app.request('/.well-known/fluxer');
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Record<string, any>;
+    expect(body.features.emails_enabled).toBe(true);
+    expect(body.sso).toEqual({
+      enabled: true,
+      enforced: true,
+      username_from_provider: true,
+      display_name: 'Authelia',
+      button_label: 'Continue with Authelia',
+      redirect_uri: 'https://chat.example.com/auth/callback',
+    });
+    expect(body.push).toEqual({
+      public_vapid_key: 'BTestVapidPublicKey',
+      delivery_mode: 'direct',
+    });
+    expect(body.registration.mode).toBe('closed');
+  });
+});
+
+describe('Local Auth & /users/@me', () => {
+  test('open registration hashes password with argon2id, returns session, serves /v1/users/@me and /users/@me, and supports login/logout', async () => {
+    const { app, db } = createHarness();
+
+    // Unauthenticated /users/@me returns 401
+    const unauthRes = await app.request('/v1/users/@me');
+    expect(unauthRes.status).toBe(401);
+
+    const regRes = await app.request('/v1/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'Alice@Example.com',
+        username: 'alice',
+        global_name: 'Alice',
+        password: 'correct-horse-battery-staple',
+        consent: true,
+      }),
+    });
+    expect(regRes.status).toBe(200);
+    const regBody = (await regRes.json()) as {
+      token: string;
+      user_id: string;
+      user: { id: string; username: string; discriminator: string; global_name: string | null };
+    };
+    expect(regBody.token.startsWith('flx_')).toBe(true);
+    expect(regBody.user_id).toBe(regBody.user.id);
+    expect(regBody.user.username).toBe('alice');
+
+    // Stored password hash must be argon2id and never plaintext; email auto-verified when email.driver === 'none'
+    const storedUser = db.sqlite
+      .query('SELECT email, email_verified, password_hash FROM users WHERE id = ?')
+      .get(regBody.user_id) as { email: string; email_verified: number; password_hash: string };
+    expect(storedUser.email).toBe('alice@example.com');
+    expect(storedUser.email_verified).toBe(1);
+    expect(storedUser.password_hash.startsWith('$argon2id$')).toBe(true);
+
+    // /v1/users/@me works with raw session token or Bearer prefix
+    const meRes = await app.request('/v1/users/@me', {
+      headers: { Authorization: regBody.token },
+    });
+    expect(meRes.status).toBe(200);
+    const meBody = (await meRes.json()) as Record<string, any>;
+    expect(meBody.id).toBe(regBody.user_id);
+    expect(meBody.email).toBe('alice@example.com');
+    expect(meBody.verified).toBe(true);
+    expect(meBody.mfa_enabled).toBe(false);
+
+    // Mounted on / as well as /v1
+    const rootMeRes = await app.request('/users/@me', {
+      headers: { Authorization: `Bearer ${regBody.token}` },
+    });
+    expect(rootMeRes.status).toBe(200);
+
+    // Wrong password fails with 400 VALIDATION_ERROR
+    const badLoginRes = await app.request('/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'alice@example.com', password: 'wrong-password' }),
+    });
+    expect(badLoginRes.status).toBe(400);
+
+    // Valid login issues new token
+    const loginRes = await app.request('/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ login: 'alice@example.com', password: 'correct-horse-battery-staple' }),
+    });
+    expect(loginRes.status).toBe(200);
+    const loginBody = (await loginRes.json()) as { token: string; user_id: string };
+    expect(loginBody.token).not.toBe(regBody.token);
+    expect(loginBody.user_id).toBe(regBody.user_id);
+
+    // Logout revokes the token
+    const logoutRes = await app.request('/v1/auth/logout', {
+      method: 'POST',
+      headers: { Authorization: loginBody.token },
+    });
+    expect(logoutRes.status).toBe(204);
+
+    const afterLogoutRes = await app.request('/v1/users/@me', {
+      headers: { Authorization: loginBody.token },
+    });
+    expect(afterLogoutRes.status).toBe(401);
+  });
+
+  test('invite_only mode requires valid invite code and increments invite uses', async () => {
+    const { app, db } = createHarness({ registration: { mode: 'invite_only' } });
+
+    const missingInviteRes = await app.request('/v1/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'bob@example.com',
+        username: 'bob',
+        password: 'password1234',
+      }),
+    });
+    expect(missingInviteRes.status).toBe(403);
+    expect(((await missingInviteRes.json()) as { code: string }).code).toBe('REGISTRATION_CLOSED');
+
+    const badInviteRes = await app.request('/v1/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'bob@example.com',
+        username: 'bob',
+        password: 'password1234',
+        invite_code: 'NOPE',
+      }),
+    });
+    expect(badInviteRes.status).toBe(400);
+    expect(((await badInviteRes.json()) as { code: string }).code).toBe('UNKNOWN_INVITE');
+
+    db.sqlite
+      .query('INSERT INTO invites (code, type, max_uses, uses) VALUES (?, 0, 1, 0)')
+      .run('INVITE1');
+
+    const okRes = await app.request('/v1/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'bob@example.com',
+        username: 'bob',
+        password: 'password1234',
+        invite_code: 'INVITE1',
+      }),
+    });
+    expect(okRes.status).toBe(200);
+
+    // Invite is now exhausted (max_uses = 1)
+    const secondRes = await app.request('/v1/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'carol@example.com',
+        username: 'carol',
+        password: 'password1234',
+        invite_code: 'INVITE1',
+      }),
+    });
+    expect(secondRes.status).toBe(400);
+    expect(((await secondRes.json()) as { code: string }).code).toBe('UNKNOWN_INVITE');
+  });
+
+  test('sso_only mode rejects local registration and local password login with SSO_REQUIRED', async () => {
+    const { app } = createHarness({ registration: { mode: 'sso_only' } });
+
+    const regRes = await app.request('/v1/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'dave@example.com',
+        username: 'dave',
+        password: 'password1234',
+      }),
+    });
+    expect(regRes.status).toBe(403);
+    expect(((await regRes.json()) as { code: string }).code).toBe('SSO_REQUIRED');
+
+    const loginRes = await app.request('/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'dave@example.com',
+        password: 'password1234',
+      }),
+    });
+    expect(loginRes.status).toBe(403);
+    expect(((await loginRes.json()) as { code: string }).code).toBe('SSO_REQUIRED');
+  });
+
+  test('email verification & password reset flow works when email.driver !== none', async () => {
+    const { app, email } = createHarness({
+      email: { driver: 'resend', resendApiKey: 're_test' },
+      registration: { mode: 'open', requireEmailVerification: true },
+    });
+
+    const regRes = await app.request('/v1/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'eve@example.com',
+        username: 'eve',
+        password: 'initial-password-123',
+      }),
+    });
+    expect(regRes.status).toBe(200);
+    const regBody = (await regRes.json()) as { token: string; user_id: string };
+    expect(email.sent.length).toBe(1);
+    expect(email.sent[0]?.to).toBe('eve@example.com');
+
+    // Extract 64-hex verification token from email text
+    const verifyTokenMatch = email.sent[0]?.text.match(/[a-f0-9]{64}/);
+    expect(verifyTokenMatch).not.toBeNull();
+    const verifyToken = verifyTokenMatch![0];
+
+    // Before verification, /users/@me shows verified: false and login is blocked by requireEmailVerification
+    const meBefore = (await (
+      await app.request('/v1/users/@me', { headers: { Authorization: regBody.token } })
+    ).json()) as { verified: boolean };
+    expect(meBefore.verified).toBe(false);
+
+    const unverifiedLoginRes = await app.request('/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'eve@example.com', password: 'initial-password-123' }),
+    });
+    expect(unverifiedLoginRes.status).toBe(403);
+    expect(((await unverifiedLoginRes.json()) as { code: string }).code).toBe('EMAIL_VERIFICATION_REQUIRED');
+
+    // Resend verification email issues a fresh token and supersedes the old one
+    const resendRes = await app.request('/v1/auth/verify/resend', {
+      method: 'POST',
+      headers: { Authorization: regBody.token },
+    });
+    expect(resendRes.status).toBe(204);
+    expect(email.sent.length).toBe(2);
+
+    const resentTokenMatch = email.sent[1]?.text.match(/[a-f0-9]{64}/);
+    expect(resentTokenMatch).not.toBeNull();
+    const resentVerifyToken = resentTokenMatch![0];
+
+    const staleVerifyRes = await app.request('/v1/auth/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: verifyToken }),
+    });
+    expect(staleVerifyRes.status).toBe(400);
+
+    // Verify with resent token succeeds and is single-use
+    const verifyRes = await app.request('/v1/auth/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: resentVerifyToken }),
+    });
+    expect(verifyRes.status).toBe(204);
+
+    const reuseVerifyRes = await app.request('/v1/auth/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: resentVerifyToken }),
+    });
+    expect(reuseVerifyRes.status).toBe(400);
+
+    const meAfter = (await (
+      await app.request('/v1/users/@me', { headers: { Authorization: regBody.token } })
+    ).json()) as { verified: boolean };
+    expect(meAfter.verified).toBe(true);
+
+    // Forgot password sends reset token
+    const forgotRes = await app.request('/v1/auth/forgot', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'eve@example.com' }),
+    });
+    expect(forgotRes.status).toBe(204);
+    expect(email.sent.length).toBe(3);
+
+    const resetTokenMatch = email.sent[2]?.text.match(/[a-f0-9]{64}/);
+    expect(resetTokenMatch).not.toBeNull();
+    const resetToken = resetTokenMatch![0];
+
+    const checkValidRes = await app.request(`/v1/auth/reset/${resetToken}`);
+    expect(checkValidRes.status).toBe(200);
+    expect(await checkValidRes.json()).toEqual({ valid: true });
+
+    const resetRes = await app.request('/v1/auth/reset', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: resetToken, password: 'new-strong-password-456' }),
+    });
+    expect(resetRes.status).toBe(200);
+    const resetBody = (await resetRes.json()) as { token: string; user_id: string };
+    expect(resetBody.user_id).toBe(regBody.user_id);
+
+    // Old session token is revoked after password reset
+    const oldSessionRes = await app.request('/v1/users/@me', {
+      headers: { Authorization: regBody.token },
+    });
+    expect(oldSessionRes.status).toBe(401);
+
+    // Reset token cannot be reused
+    const checkAfterRes = await app.request(`/v1/auth/reset/${resetToken}`);
+    expect(await checkAfterRes.json()).toEqual({ valid: false });
+
+    // Login works with new password and fails with old password
+    const oldPassLogin = await app.request('/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'eve@example.com', password: 'initial-password-123' }),
+    });
+    expect(oldPassLogin.status).toBe(400);
+
+    const newPassLogin = await app.request('/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'eve@example.com', password: 'new-strong-password-456' }),
+    });
+    expect(newPassLogin.status).toBe(200);
+  });
+
+  test('rejects duplicate email/username, enforces email.driver=none guard on reset/verify, and returns 404 JSON on unknown routes', async () => {
+    const { app } = createHarness();
+
+    const first = await app.request('/v1/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'frank@example.com',
+        username: 'frank',
+        password: 'password1234',
+      }),
+    });
+    expect(first.status).toBe(200);
+
+    const dupEmail = await app.request('/v1/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'FRANK@example.com',
+        username: 'frank2',
+        password: 'password1234',
+      }),
+    });
+    expect(dupEmail.status).toBe(400);
+    expect(((await dupEmail.json()) as { code: string }).code).toBe('VALIDATION_ERROR');
+
+    const dupUsername = await app.request('/v1/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'frank2@example.com',
+        username: 'FRANK',
+        password: 'password1234',
+      }),
+    });
+    expect(dupUsername.status).toBe(400);
+    expect(((await dupUsername.json()) as { code: string }).code).toBe('VALIDATION_ERROR');
+
+    const forgotWhenDisabled = await app.request('/v1/auth/forgot', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'frank@example.com' }),
+    });
+    expect(forgotWhenDisabled.status).toBe(400);
+    expect(((await forgotWhenDisabled.json()) as { code: string }).code).toBe('EMAIL_DELIVERY_OFF');
+
+    const missingRoute = await app.request('/v1/does-not-exist');
+    expect(missingRoute.status).toBe(404);
+    expect(await missingRoute.json()).toEqual({ code: 'NOT_FOUND', message: 'Not Found' });
+  });
+});
