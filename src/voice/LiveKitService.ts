@@ -188,11 +188,50 @@ export function computeLiveKitPublishSources(permissions: {
   return sources;
 }
 
-/** Generates a `livekit.yaml` configuration file from `AppConfig`. */
-export function generateLiveKitConfigYaml(cfg: AppConfig): string {
+/** Resolves or persists the effective LiveKit API key and secret. */
+export function resolveLiveKitCredentials(
+  cfg: AppConfig,
+  db?: AppDatabase,
+): { apiKey: string; apiSecret: string } {
+  const apiKey = cfg.voice.livekitApiKey.trim() || 'nanofluxer';
+  const configuredSecret = cfg.voice.livekitApiSecret.trim();
+  if (configuredSecret.length > 0) {
+    return { apiKey, apiSecret: configuredSecret };
+  }
+
+  if (db) {
+    const existing = db.sqlite
+      .query('SELECT value FROM instance_config WHERE key = ?')
+      .get('voice.livekit_api_secret') as { value: string } | null;
+    if (existing && existing.value.trim().length > 0) {
+      return { apiKey, apiSecret: existing.value.trim() };
+    }
+
+    const generated = randomBytes(32).toString('hex');
+    db.sqlite
+      .query('INSERT OR IGNORE INTO instance_config (key, value) VALUES (?, ?)')
+      .run('voice.livekit_api_secret', generated);
+    const stored = db.sqlite
+      .query('SELECT value FROM instance_config WHERE key = ?')
+      .get('voice.livekit_api_secret') as { value: string } | null;
+    return { apiKey, apiSecret: stored?.value.trim() || generated };
+  }
+
+  throw new Error(
+    'LiveKit API secret must be configured in voice.livekitApiSecret or resolved via LiveKitService.generateConfigYaml()',
+  );
+}
+
+/** Generates a `livekit.yaml` configuration file from `AppConfig` (and optional resolved secret). */
+export function generateLiveKitConfigYaml(cfg: AppConfig, secretOverride?: string): string {
   const port = parsePortFromUrl(cfg.voice.livekitInternalUrl, 17880);
   const apiKey = cfg.voice.livekitApiKey.trim() || 'nanofluxer';
-  const apiSecret = cfg.voice.livekitApiSecret.trim() || 'nanofluxer-change-me-secret';
+  const apiSecret = (secretOverride ?? cfg.voice.livekitApiSecret).trim();
+  if (!apiSecret) {
+    throw new Error(
+      'LiveKit API secret must be configured in voice.livekitApiSecret or passed via LiveKitService.generateConfigYaml()',
+    );
+  }
   const webhookUrl = `http://${cfg.server.host}:${cfg.server.port}/internal/livekit/webhook`;
 
   return [
@@ -266,9 +305,25 @@ export class LiveKitService {
     this.bus = deps.bus;
     this.snowflakes = deps.snowflakes ?? new SnowflakeGenerator({ workerId: 1 });
     this.now = deps.now ?? (() => Date.now());
-    this.apiKey = deps.config.voice.livekitApiKey.trim() || 'nanofluxer';
-    this.apiSecret = deps.config.voice.livekitApiSecret.trim() || randomBytes(32).toString('hex');
+    const creds = resolveLiveKitCredentials(deps.config, deps.db);
+    this.apiKey = creds.apiKey;
+    this.apiSecret = creds.apiSecret;
     this.secretKeyBytes = new TextEncoder().encode(this.apiSecret);
+  }
+
+  /** Returns the resolved LiveKit API key. */
+  getApiKey(): string {
+    return this.apiKey;
+  }
+
+  /** Returns the resolved LiveKit API secret. */
+  getApiSecret(): string {
+    return this.apiSecret;
+  }
+
+  /** Generates `livekit.yaml` using the exact same resolved LiveKit credentials as this service. */
+  generateConfigYaml(): string {
+    return generateLiveKitConfigYaml(this.config, this.apiSecret);
   }
 
   /** Returns Gateway hooks suitable for `GatewayServer.setHooks(...)`. */
@@ -381,7 +436,8 @@ export class LiveKitService {
     }
 
     const prevState = this.store.getUserVoiceState(ctx.userId);
-    const isJoiningChannel = !prevState || prevState.channelId !== channel.id;
+    const isJoiningChannel =
+      !prevState || prevState.channelId !== channel.id || prevState.sessionId !== ctx.sessionId;
 
     if (channel.guild_id !== null) {
       await this.joinOrUpdateGuildVoice(ctx, channel, prevState, isJoiningChannel);

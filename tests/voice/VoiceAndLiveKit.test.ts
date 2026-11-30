@@ -786,4 +786,101 @@ describe('Voice, DM Calls & LiveKit Integration', () => {
     expect(callDelete.d.channel_id).toBe(dm.id);
     expect(harness.store.getUserVoiceState(alice.userId)).toBeUndefined();
   });
+
+  test('Round 1 fix: LiveKitService persists default secret in instance_config matching generateConfigYaml() and validates minted tokens', async () => {
+    const db = openDatabase(':memory:');
+    const store = new EphemeralStore({ cleanupIntervalMs: 0 });
+    try {
+      const cfg = loadConfig({
+        server: { publicUrl: 'https://voice.example.com' },
+        voice: { livekitApiKey: '', livekitApiSecret: '' },
+      });
+
+      expect(() => generateLiveKitConfigYaml(cfg)).toThrow();
+
+      const svc1 = new LiveKitService({ db, config: cfg, store });
+      const svc2 = new LiveKitService({ db, config: cfg, store });
+
+      expect(svc1.getApiSecret().length).toBeGreaterThanOrEqual(32);
+      expect(svc2.getApiSecret()).toBe(svc1.getApiSecret());
+
+      const yaml = svc1.generateConfigYaml();
+      expect(yaml).toContain('dynacast: true');
+      expect(yaml).toContain('tcp_port: 7881');
+      expect(yaml).toContain('udp_port: 7882');
+
+      const keyMatch = yaml.match(/keys:\n\s+"([^"]+)":\s+"([^"]+)"/);
+      expect(keyMatch).not.toBeNull();
+      const yamlApiKey = keyMatch![1]!;
+      const yamlApiSecret = keyMatch![2]!;
+      expect(yamlApiKey).toBe(svc1.getApiKey());
+      expect(yamlApiSecret).toBe(svc1.getApiSecret());
+
+      const minted = await svc1.mintParticipantToken({
+        userId: '100',
+        channelId: '200',
+        guildId: '300',
+      });
+      const verified = await jwtVerify(
+        minted.token,
+        new TextEncoder().encode(yamlApiSecret),
+        { algorithms: ['HS256'], issuer: yamlApiKey },
+      );
+      expect((verified.payload.video as Record<string, unknown>).room).toBe('guild_300_channel_200');
+    } finally {
+      store.dispose();
+      db.close();
+    }
+  });
+
+  test('Round 1 fix: re-joining same voice channel from second Gateway session issues fresh VOICE_SERVER_UPDATE while same-session mute/deaf does not', async () => {
+    const harness = createVoiceHarness();
+    const alice = await registerUser(harness.baseUrl, 'alice');
+    const bob = await registerUser(harness.baseUrl, 'bob');
+    const { guildId, voiceChannelId } = await setupGuildWithVoice(harness.baseUrl, alice.token, bob.token);
+
+    const sessionA = await connectAndIdentify(harness, alice.token);
+    const sessionB = await connectAndIdentify(harness, alice.token);
+
+    // Join voice on sessionA
+    sessionA.client.send({
+      op: GatewayOpcodes.VOICE_STATE_UPDATE,
+      d: { guild_id: guildId, channel_id: voiceChannelId, self_mute: false, self_deaf: false },
+    });
+    const serverA = await sessionA.client.waitFor((f) => f.t === 'VOICE_SERVER_UPDATE');
+    expect(harness.store.getUserVoiceState(alice.userId)?.sessionId).toBe(sessionA.sessionId);
+
+    // Drain any mirrored VOICE_SERVER_UPDATE on sessionB from initial join
+    await new Promise((r) => setTimeout(r, 30));
+    sessionB.client.frames.length = 0;
+
+    // Re-join the SAME voice channel from sessionB -> MUST emit a fresh VOICE_SERVER_UPDATE
+    sessionB.client.send({
+      op: GatewayOpcodes.VOICE_STATE_UPDATE,
+      d: { guild_id: guildId, channel_id: voiceChannelId, self_mute: false, self_deaf: false },
+    });
+    const serverB = await sessionB.client.waitFor((f) => f.t === 'VOICE_SERVER_UPDATE');
+    expect(typeof serverB.d.token).toBe('string');
+    expect(serverB.d.token).not.toBe(serverA.d.token);
+    expect(harness.store.getUserVoiceState(alice.userId)?.sessionId).toBe(sessionB.sessionId);
+
+    // Mute/deaf toggle on sessionB MUST emit VOICE_STATE_UPDATE without re-emitting VOICE_SERVER_UPDATE
+    sessionB.client.frames.length = 0;
+    sessionB.client.send({
+      op: GatewayOpcodes.VOICE_STATE_UPDATE,
+      d: { guild_id: guildId, channel_id: voiceChannelId, self_mute: true, self_deaf: true },
+    });
+    const muteState = await sessionB.client.waitFor(
+      (f) => f.t === 'VOICE_STATE_UPDATE' && f.d?.self_mute === true && f.d?.self_deaf === true,
+    );
+    expect(muteState.d.session_id).toBe(sessionB.sessionId);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(sessionB.client.frames.some((f) => f.t === 'VOICE_SERVER_UPDATE')).toBe(false);
+
+    // Closing old sessionA MUST NOT tear down sessionB's voice state
+    sessionA.client.close();
+    await sessionA.client.waitForClose();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(harness.store.getUserVoiceState(alice.userId)?.sessionId).toBe(sessionB.sessionId);
+  });
 });
