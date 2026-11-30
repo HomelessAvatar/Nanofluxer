@@ -697,4 +697,186 @@ describe('Local Media Storage & API-Proxied Attachments', () => {
     const badPubGet = await app.request(new URL(msg.attachments[0]!.url).pathname, { method: 'GET' });
     expect([401, 403]).toContain(badPubGet.status);
   });
+
+  test('Round 1 fix: handles filenames containing literal % (e.g. 100%.txt) without double-decoding', async () => {
+    const { app } = createHarness();
+    const alice = await registerUser(app, 'alice');
+    const bob = await registerUser(app, 'bob');
+    const dmId = await createDmChannel(app, alice.token, bob.userId);
+    const bytes = new TextEncoder().encode('100 percent valid payload');
+
+    const presignRes = await app.request(`/v1/channels/${dmId}/attachments`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({
+        attachments: [{ id: 0, filename: '100%.txt', file_size: bytes.byteLength, content_type: 'text/plain' }],
+      }),
+    });
+    expect(presignRes.status).toBe(200);
+    const { attachments } = (await presignRes.json()) as {
+      attachments: Array<{ filename: string; upload_filename: string; upload_url: string }>;
+    };
+    expect(attachments[0]!.filename).toBe('100%.txt');
+
+    expect(
+      (await app.request(toRequestPath(attachments[0]!.upload_url), { method: 'PUT', body: bytes })).status,
+    ).toBe(200);
+    expect(
+      (
+        await app.request(`/v1/channels/${dmId}/attachments/complete`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+          body: JSON.stringify({ uploads: [{ upload_filename: attachments[0]!.upload_filename }] }),
+        })
+      ).status,
+    ).toBe(200);
+
+    const msgRes = await app.request(`/v1/channels/${dmId}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({
+        content: 'percent filename',
+        attachments: [{ id: 0, upload_filename: attachments[0]!.upload_filename }],
+      }),
+    });
+    expect(msgRes.status).toBe(200);
+    const msg = (await msgRes.json()) as { attachments: Array<{ url: string; filename: string }> };
+    expect(msg.attachments[0]!.filename).toBe('100%.txt');
+    expect(msg.attachments[0]!.url).toContain('100%25.txt');
+
+    const readRes = await app.request(toRequestPath(msg.attachments[0]!.url), {
+      method: 'GET',
+      headers: { Authorization: bob.token },
+    });
+    expect(readRes.status).toBe(200);
+    expect(await readRes.text()).toBe('100 percent valid payload');
+
+    const refreshRes = await app.request('/v1/attachments/refresh-urls', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: bob.token },
+      body: JSON.stringify({ attachment_urls: [msg.attachments[0]!.url] }),
+    });
+    expect(refreshRes.status).toBe(200);
+    const refreshed = (await refreshRes.json()) as { refreshed_urls: Array<{ refreshed: string }> };
+    const refreshedRead = await app.request(toRequestPath(refreshed.refreshed_urls[0]!.refreshed), {
+      method: 'GET',
+      headers: { Authorization: alice.token },
+    });
+    expect(refreshedRead.status).toBe(200);
+    expect(await refreshedRead.text()).toBe('100 percent valid payload');
+  });
+
+  test('Round 1 fix: POST /attachments/refresh-urls rejects unauthorized private DM and restricted guild URLs even when publicCaddyServe=true', async () => {
+    const { app } = createHarness({ publicCaddyServe: true, signedReadUrls: true });
+    const alice = await registerUser(app, 'alice');
+    const bob = await registerUser(app, 'bob');
+    const charlie = await registerUser(app, 'charlie');
+
+    // Private DM attachment between Alice and Bob
+    const dmId = await createDmChannel(app, alice.token, bob.userId);
+    const secretBytes = new TextEncoder().encode('private dm file');
+    const dmPresign = await app.request(`/v1/channels/${dmId}/attachments`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({
+        attachments: [{ id: 0, filename: 'dm.txt', file_size: secretBytes.byteLength, content_type: 'text/plain' }],
+      }),
+    });
+    const dmAtt = (
+      (await dmPresign.json()) as { attachments: Array<{ upload_filename: string; upload_url: string }> }
+    ).attachments[0]!;
+    await app.request(toRequestPath(dmAtt.upload_url), { method: 'PUT', body: secretBytes });
+    await app.request(`/v1/channels/${dmId}/attachments/complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ uploads: [{ upload_filename: dmAtt.upload_filename }] }),
+    });
+    const dmMsgRes = await app.request(`/v1/channels/${dmId}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ attachments: [{ id: 0, upload_filename: dmAtt.upload_filename }] }),
+    });
+    const dmMsg = (await dmMsgRes.json()) as { attachments: Array<{ id: string; url: string }> };
+    const unsignedDmPath = new URL(dmMsg.attachments[0]!.url);
+    const guessedDmUrl = `${unsignedDmPath.origin}${unsignedDmPath.pathname}`;
+
+    // Charlie (unauthorized) cannot mint a signed URL via refresh-urls
+    const charlieRefresh = await app.request('/v1/attachments/refresh-urls', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: charlie.token },
+      body: JSON.stringify({ attachment_urls: [guessedDmUrl] }),
+    });
+    expect(charlieRefresh.status).toBe(403);
+
+    // Restricted guild channel attachment (member denied READ_MESSAGE_HISTORY)
+    const guildRes = await app.request('/v1/guilds', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ name: 'Restricted Guild' }),
+    });
+    const guild = (await guildRes.json()) as { id: string; channels: Array<{ id: string; type: number }> };
+    const channelId = guild.channels.find((c) => c.type === ChannelTypes.GUILD_TEXT)!.id;
+    const invRes = await app.request(`/v1/channels/${channelId}/invites`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({}),
+    });
+    const inv = (await invRes.json()) as { code: string };
+    await app.request(`/v1/invites/${inv.code}`, { method: 'POST', headers: { Authorization: charlie.token } });
+
+    const gPresign = await app.request(`/v1/channels/${channelId}/attachments`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({
+        attachments: [{ id: 0, filename: 'mod.txt', file_size: secretBytes.byteLength, content_type: 'text/plain' }],
+      }),
+    });
+    const gAtt = (
+      (await gPresign.json()) as { attachments: Array<{ upload_filename: string; upload_url: string }> }
+    ).attachments[0]!;
+    await app.request(toRequestPath(gAtt.upload_url), { method: 'PUT', body: secretBytes });
+    await app.request(`/v1/channels/${channelId}/attachments/complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ uploads: [{ upload_filename: gAtt.upload_filename }] }),
+    });
+    const gMsgRes = await app.request(`/v1/channels/${channelId}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ attachments: [{ id: 0, upload_filename: gAtt.upload_filename }] }),
+    });
+    const gMsg = (await gMsgRes.json()) as { attachments: Array<{ url: string }> };
+    const unsignedGuildUrl = (() => {
+      const u = new URL(gMsg.attachments[0]!.url);
+      return `${u.origin}${u.pathname}`;
+    })();
+
+    // Deny READ_MESSAGE_HISTORY for Charlie
+    await app.request(`/v1/channels/${channelId}/permissions/${charlie.userId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({
+        type: ChannelOverwriteTypes.MEMBER,
+        allow: '0',
+        deny: PermissionBits.READ_MESSAGE_HISTORY.toString(),
+      }),
+    });
+
+    const restrictedRefresh = await app.request('/v1/attachments/refresh-urls', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: charlie.token },
+      body: JSON.stringify({ attachment_urls: [unsignedGuildUrl] }),
+    });
+    expect(restrictedRefresh.status).toBe(403);
+
+    // Non-existent attachment ID in accessible channel cannot mint signed URL either
+    const missingAttRefresh = await app.request('/v1/attachments/refresh-urls', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({
+        attachment_urls: [`https://chat.example.com/media/files/${channelId}/999999999/ghost.txt`],
+      }),
+    });
+    expect(missingAttRefresh.status).toBe(404);
+  });
 });

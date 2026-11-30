@@ -140,9 +140,10 @@ export function AttachmentController(app: Hono<AppEnv>, deps: AttachmentControll
   });
 
   app.post('/attachments/refresh-urls', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
     const body = await parseJson(ctx, RefreshUrlsRequestSchema);
     return ctx.json({
-      refreshed_urls: attachmentService.refreshUrls(body.attachment_urls),
+      refreshed_urls: attachmentService.refreshUrls(user.id, body.attachment_urls),
     });
   });
 
@@ -164,14 +165,14 @@ export function AttachmentController(app: Hono<AppEnv>, deps: AttachmentControll
   app.on(['GET', 'HEAD'], '/media/files/:channel_id/:attachment_id/:filename{.+}', async (ctx) => {
     const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
     const attachmentId = requireSnowflakeParam(ctx.req.param('attachment_id'), 'attachment_id');
-    const rawFilename = ctx.req.param('filename');
+    const filename = ctx.req.param('filename');
     const authUser = ctx.get('user');
 
     const media = await attachmentService.resolveReadableAttachment({
       userId: authUser?.id,
       channelId,
       attachmentId,
-      rawFilename,
+      filename,
       ex: ctx.req.query('ex'),
       hm: ctx.req.query('hm'),
       download: ctx.req.query('download') === 'true',

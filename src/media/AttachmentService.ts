@@ -540,8 +540,8 @@ export class AttachmentService {
     };
   }
 
-  /** Re-signs instance attachment URLs and returns non-instance URLs unchanged. */
-  refreshUrls(urls: string[]): Array<{ original: string; refreshed: string }> {
+  /** Re-signs authorized instance attachment URLs and returns non-instance URLs unchanged. */
+  refreshUrls(userId: string, urls: string[]): Array<{ original: string; refreshed: string }> {
     let publicOrigin: string | null = null;
     let publicPathPrefix = '';
     try {
@@ -586,10 +586,31 @@ export class AttachmentService {
       try {
         decodedFilename = decodeURIComponent(match[3]!);
       } catch {
-        return { original, refreshed: original };
+        throw new BadRequestError({ message: 'Invalid attachment filename' });
       }
       if (!SNOWFLAKE_RE.test(channelId) || !SNOWFLAKE_RE.test(attachmentId) || !isSafeRouteFilename(decodedFilename)) {
-        return { original, refreshed: original };
+        throw new BadRequestError({ message: 'Invalid attachment filename' });
+      }
+
+      const access = resolveChannelAccess(this.db, channelId, userId);
+      if (access.isGuild && !access.isOwner && !hasPermission(access.permissions, PermissionBits.READ_MESSAGE_HISTORY)) {
+        throw new MissingAccessError();
+      }
+
+      const row = this.db.sqlite
+        .query('SELECT id, channel_id, uploader_id, filename, status FROM attachments WHERE id = ? AND channel_id = ?')
+        .get(attachmentId, channelId) as Pick<
+        AttachmentRow,
+        'id' | 'channel_id' | 'uploader_id' | 'filename' | 'status'
+      > | null;
+      if (!row || row.filename !== decodedFilename) {
+        throw new NotFoundError({ message: 'Attachment not found' });
+      }
+      const canRefreshStatus =
+        row.status === 'attached' ||
+        (row.uploader_id === userId && (row.status === 'uploaded' || row.status === 'completed'));
+      if (!canRefreshStatus) {
+        throw new NotFoundError({ message: 'Attachment not found' });
       }
 
       const base = `${this.publicBaseUrl}/media/files/${channelId}/${attachmentId}/${encodeURIComponent(decodedFilename)}`;
@@ -619,19 +640,12 @@ export class AttachmentService {
     userId?: string;
     channelId: string;
     attachmentId: string;
-    rawFilename: string;
+    filename: string;
     ex?: string;
     hm?: string;
     download?: boolean;
   }): Promise<ReadableAttachment> {
-    let decodedFilename: string;
-    try {
-      decodedFilename = decodeURIComponent(params.rawFilename);
-    } catch {
-      throw new NotFoundError({ message: 'Attachment not found' });
-    }
-
-    if (!isSafeRouteFilename(decodedFilename)) {
+    if (!isSafeRouteFilename(params.filename)) {
       throw new BadRequestError({ message: 'Invalid attachment filename' });
     }
 
@@ -646,13 +660,13 @@ export class AttachmentService {
     }
 
     if (this.config.media.signedReadUrls) {
-      this.verifyReadSignature(params.channelId, params.attachmentId, decodedFilename, params.ex, params.hm);
+      this.verifyReadSignature(params.channelId, params.attachmentId, params.filename, params.ex, params.hm);
     }
 
     const row = this.db.sqlite
       .query('SELECT * FROM attachments WHERE id = ? AND channel_id = ?')
       .get(params.attachmentId, params.channelId) as AttachmentRow | null;
-    if (!row || row.filename !== decodedFilename) {
+    if (!row || row.filename !== params.filename) {
       throw new NotFoundError({ message: 'Attachment not found' });
     }
 
