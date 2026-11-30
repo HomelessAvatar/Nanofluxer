@@ -5,6 +5,7 @@ import { cors } from 'hono/cors';
 import { AuthController } from './auth/AuthController';
 import { type AppEnv, createAuthMiddleware } from './auth/AuthMiddleware';
 import { AuthService } from './auth/AuthService';
+import { OidcService } from './auth/OidcService';
 import type { AppConfig } from './config/Config';
 import { errorHandler, notFoundHandler } from './core/Errors';
 import type { SnowflakeGenerator } from './core/Snowflake';
@@ -26,6 +27,7 @@ export interface HttpAppDeps {
   bus?: EventBus;
   emailDriver?: EmailDriver;
   authService?: AuthService;
+  oidcService?: OidcService;
   ssoProvider?: SsoProviderHook;
   pushConfigProvider?: PushConfigProviderHook;
   registerRoutes?: (routes: Hono<AppEnv>, context: { authService: AuthService; emailDriver: EmailDriver }) => void;
@@ -42,6 +44,15 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
       snowflakes: deps.snowflakes,
       store: deps.store,
       email: emailDriver,
+    });
+  const oidcService =
+    deps.oidcService ??
+    new OidcService({
+      db: deps.db,
+      config: deps.config,
+      snowflakes: deps.snowflakes,
+      store: deps.store,
+      authService,
     });
 
   const routes = new Hono<AppEnv>({ strict: true });
@@ -73,10 +84,10 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
 
   InstanceController(routes, {
     config: deps.config,
-    ssoProvider: deps.ssoProvider,
+    ssoProvider: deps.ssoProvider ?? (() => oidcService.getPublicStatus()),
     pushConfigProvider: deps.pushConfigProvider,
   });
-  AuthController(routes, { authService, config: deps.config });
+  AuthController(routes, { authService, oidcService, config: deps.config });
   deps.registerRoutes?.(routes, { authService, emailDriver });
 
   const app = new Hono<AppEnv>({ strict: true });

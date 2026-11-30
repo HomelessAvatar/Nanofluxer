@@ -7,6 +7,7 @@ import { APIErrorCodes } from '../core/Constants';
 import { BadRequestError, ValidationError } from '../core/Errors';
 import { type AppEnv, requireAuth } from './AuthMiddleware';
 import type { AuthService, SessionOrigin } from './AuthService';
+import type { OidcService } from './OidcService';
 
 const USERNAME_REGEX = /^[a-zA-Z0-9_]+$/;
 
@@ -58,15 +59,46 @@ const ResetPasswordBodySchema = z.object({
   password: z.string().min(8).max(256),
 });
 
-async function parseJsonBody<T extends z.ZodTypeAny>(ctx: Context<AppEnv>, schema: T): Promise<z.infer<T>> {
+const SsoStartBodySchema = z.object({
+  redirect_to: z.string().max(2048).nullish(),
+  redirect_uri: z.string().max(2048).nullish(),
+});
+
+const SsoCompleteBodySchema = z.object({
+  code: z.string().min(1).max(4096),
+  state: z.string().min(1).max(4096),
+  client_binding: z.string().min(1).max(128).nullish(),
+});
+
+async function parseJsonBody<T extends z.ZodTypeAny>(
+  ctx: Context<AppEnv>,
+  schema: T,
+  options: { allowEmpty?: boolean } = {},
+): Promise<z.infer<T>> {
   let raw: unknown;
-  try {
-    raw = await ctx.req.json();
-  } catch {
-    throw new BadRequestError({
-      code: APIErrorCodes.INVALID_FORM_BODY,
-      message: 'Invalid JSON request body',
-    });
+  if (options.allowEmpty) {
+    const text = await ctx.req.text();
+    if (!text.trim()) {
+      raw = {};
+    } else {
+      try {
+        raw = JSON.parse(text);
+      } catch {
+        throw new BadRequestError({
+          code: APIErrorCodes.INVALID_FORM_BODY,
+          message: 'Invalid JSON request body',
+        });
+      }
+    }
+  } else {
+    try {
+      raw = await ctx.req.json();
+    } catch {
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_FORM_BODY,
+        message: 'Invalid JSON request body',
+      });
+    }
   }
   const parsed = schema.safeParse(raw);
   if (!parsed.success) {
@@ -85,13 +117,57 @@ function resolveOrigin(ctx: Context<AppEnv>, trustProxy: boolean): SessionOrigin
 
 export interface AuthControllerDeps {
   authService: AuthService;
+  oidcService?: OidcService;
   config: AppConfig;
 }
 
-/** Registers local authentication and current-user (`/users/@me`) endpoints on the Hono router. */
+/** Registers local authentication, OIDC/SSO, and current-user (`/users/@me`) endpoints on the Hono router. */
 export function AuthController(app: Hono<AppEnv>, deps: AuthControllerDeps): void {
-  const { authService, config } = deps;
+  const { authService, oidcService, config } = deps;
   const trustProxy = config.server.trustProxy;
+
+  if (oidcService) {
+    app.get('/auth/sso/status', (ctx) => {
+      return ctx.json(oidcService.getPublicStatus());
+    });
+
+    app.post('/auth/sso/start', async (ctx) => {
+      const body = await parseJsonBody(ctx, SsoStartBodySchema, { allowEmpty: true });
+      const result = await oidcService.startLogin(body.redirect_to ?? undefined, {
+        redirectUri: body.redirect_uri ?? undefined,
+      });
+      return ctx.json(result);
+    });
+
+    app.post('/auth/sso/complete', async (ctx) => {
+      const body = await parseJsonBody(ctx, SsoCompleteBodySchema);
+      const result = await oidcService.completeLogin(body.code, body.state, {
+        clientBinding: body.client_binding ?? undefined,
+        origin: resolveOrigin(ctx, trustProxy),
+      });
+      return ctx.json(result);
+    });
+
+    app.get('/auth/callback', async (ctx) => {
+      const error = ctx.req.query('error');
+      const errorDescription = ctx.req.query('error_description');
+      if (error) {
+        throw new BadRequestError({
+          code: APIErrorCodes.BAD_REQUEST,
+          message: errorDescription || error,
+        });
+      }
+      const code = ctx.req.query('code');
+      const state = ctx.req.query('state');
+      if (!code || !state) {
+        throw ValidationError.fromPath(!code ? 'code' : 'state', APIErrorCodes.INVALID_FORM_BODY, 'Missing OAuth callback parameters');
+      }
+      const result = await oidcService.completeLogin(code, state, {
+        origin: resolveOrigin(ctx, trustProxy),
+      });
+      return ctx.json(result);
+    });
+  }
 
   app.post('/auth/register', async (ctx) => {
     const body = await parseJsonBody(ctx, RegisterBodySchema);

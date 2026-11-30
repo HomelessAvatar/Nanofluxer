@@ -72,6 +72,9 @@ export interface OidcStateInput {
   codeVerifier: string;
   redirectTo?: string;
   userId?: string;
+  nonce?: string;
+  clientBindingHash?: string;
+  redirectUri?: string;
 }
 
 export interface OidcStateEntry extends OidcStateInput {

@@ -47,11 +47,16 @@ export function InstanceController(app: Hono<AppEnv>, deps: InstanceControllerDe
   const publicUrl = config.server.publicUrl.replace(/\/+$/, '');
   const wsBaseUrl = toWebSocketBase(publicUrl);
 
+  const oidcReady =
+    config.oidc.enabled &&
+    config.oidc.issuerUrl.trim().length > 0 &&
+    config.oidc.clientId.trim().length > 0;
+
   const defaultSsoProvider: SsoProviderHook = () => ({
-    enabled: false,
-    enforced: false,
+    enabled: oidcReady,
+    enforced: oidcReady && config.registration.mode === 'sso_only',
     username_from_provider: false,
-    display_name: null,
+    display_name: oidcReady ? config.oidc.providerName : null,
     button_label: null,
     redirect_uri: `${publicUrl}/auth/callback`,
   });
