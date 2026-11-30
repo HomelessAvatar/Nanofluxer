@@ -512,4 +512,287 @@ describe('Guilds, Channels, Roles, Invites, Threads, Forums & DMs', () => {
     expect(delThreadRes.status).toBe(204);
     expect(events.some((e) => e.type === 'THREAD_DELETE' && e.payload.id === privThread.id)).toBe(true);
   });
+
+  test('Round 1 fixes: parent channel deletion cascades threads, hidden channel blocks invites, private thread PATCH/tag/member guards, parent_id validation, role position hierarchy, neutral EventBus payloads, and group DM invite deletion', async () => {
+    const { app, db, snowflakes, events } = createHarness();
+    const owner = await registerUser(app, 'r1owner');
+    const member = await registerUser(app, 'r1member');
+    const third = await registerUser(app, 'r1third');
+    const outsider = await registerUser(app, 'r1outsider');
+
+    // Guild 1 & Guild 2
+    const g1Res = await app.request('/v1/guilds', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ name: 'R1 Guild' }),
+    });
+    const guild = (await g1Res.json()) as Record<string, any>;
+    const g2Res = await app.request('/v1/guilds', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ name: 'Other Guild' }),
+    });
+    const otherGuild = (await g2Res.json()) as Record<string, any>;
+    const otherCatRes = await app.request(`/v1/guilds/${otherGuild.id}/channels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ name: 'Other Cat', type: ChannelTypes.GUILD_CATEGORY }),
+    });
+    const otherCat = (await otherCatRes.json()) as { id: string };
+
+    // Invite member and third into Guild 1
+    const baseText = guild.channels.find((c: any) => c.type === ChannelTypes.GUILD_TEXT);
+    const invRes = await app.request(`/v1/channels/${baseText.id}/invites`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({}),
+    });
+    const inv = (await invRes.json()) as { code: string };
+    await app.request(`/v1/invites/${inv.code}`, { method: 'POST', headers: { Authorization: member.token } });
+    await app.request(`/v1/invites/${inv.code}`, { method: 'POST', headers: { Authorization: third.token } });
+
+    // 1) Deleting a thread parent channel deletes child threads, clears starter_message thread_id, and active threads doesn't 404
+    const parentRes = await app.request(`/v1/guilds/${guild.id}/channels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ name: 'ephemeral-parent', type: ChannelTypes.GUILD_TEXT }),
+    });
+    const parentChannel = (await parentRes.json()) as { id: string };
+    const starterMsgId = snowflakes.generateString();
+    db.sqlite
+      .query('INSERT INTO messages (id, channel_id, guild_id, author_id, type, content) VALUES (?, ?, ?, ?, 0, ?)')
+      .run(starterMsgId, parentChannel.id, guild.id, owner.userId, 'Starter');
+    const childFromMsg = await app.request(
+      `/v1/channels/${parentChannel.id}/messages/${starterMsgId}/threads`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+        body: JSON.stringify({ name: 'child-msg-thread' }),
+      },
+    );
+    expect(childFromMsg.status).toBe(201);
+    const standaloneChild = await app.request(`/v1/channels/${parentChannel.id}/threads`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ name: 'child-standalone', type: ChannelTypes.PUBLIC_THREAD }),
+    });
+    expect(standaloneChild.status).toBe(201);
+    const standaloneThread = (await standaloneChild.json()) as { id: string };
+
+    // Deleting standalone thread individually clears thread_id & HAS_THREAD on starter if any
+    const msgThread2 = snowflakes.generateString();
+    db.sqlite
+      .query('INSERT INTO messages (id, channel_id, guild_id, author_id, type, content) VALUES (?, ?, ?, ?, 0, ?)')
+      .run(msgThread2, baseText.id, guild.id, owner.userId, 'Another starter');
+    await app.request(`/v1/channels/${baseText.id}/messages/${msgThread2}/threads`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ name: 'temp-thread' }),
+    });
+    await app.request(`/v1/channels/${msgThread2}`, {
+      method: 'DELETE',
+      headers: { Authorization: owner.token },
+    });
+    const clearedMsg = db.sqlite.query('SELECT flags, thread_id FROM messages WHERE id = ?').get(msgThread2) as {
+      flags: number;
+      thread_id: string | null;
+    };
+    expect((clearedMsg.flags & ServerMessageFlags.HAS_THREAD) === 0).toBe(true);
+    expect(clearedMsg.thread_id).toBeNull();
+
+    // Now delete parentChannel -> child threads deleted, THREAD_DELETE emitted, active threads succeeds (200)
+    const delParentRes = await app.request(`/v1/channels/${parentChannel.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: owner.token },
+    });
+    expect(delParentRes.status).toBe(204);
+    expect(events.some((e) => e.type === 'THREAD_DELETE' && e.payload.id === standaloneThread.id)).toBe(true);
+    expect(events.some((e) => e.type === 'THREAD_DELETE' && e.payload.id === starterMsgId)).toBe(true);
+
+    const activeThreadsRes = await app.request(`/v1/guilds/${guild.id}/threads/active`, {
+      headers: { Authorization: owner.token },
+    });
+    expect(activeThreadsRes.status).toBe(200);
+
+    // 2) Hidden channel (VIEW_CHANNEL denied) blocks CREATE_INSTANT_INVITE with 403 MISSING_ACCESS
+    const hiddenRes = await app.request(`/v1/guilds/${guild.id}/channels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({
+        name: 'hidden-room',
+        type: ChannelTypes.GUILD_TEXT,
+        permission_overwrites: [
+          {
+            id: guild.id,
+            type: ChannelOverwriteTypes.ROLE,
+            allow: PermissionBits.CREATE_INSTANT_INVITE.toString(),
+            deny: PermissionBits.VIEW_CHANNEL.toString(),
+          },
+        ],
+      }),
+    });
+    const hiddenChannel = (await hiddenRes.json()) as { id: string };
+    const hiddenInviteRes = await app.request(`/v1/channels/${hiddenChannel.id}/invites`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: member.token },
+      body: JSON.stringify({}),
+    });
+    expect(hiddenInviteRes.status).toBe(403);
+    expect(((await hiddenInviteRes.json()) as { code: string }).code).toBe('MISSING_ACCESS');
+
+    // 3) Private thread empty PATCH leak, non-owner applied_tags overwrite, and non-member add/remove block
+    const privRes = await app.request(`/v1/channels/${baseText.id}/threads`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ name: 'secret-r1', type: ChannelTypes.PRIVATE_THREAD, invitable: true }),
+    });
+    const privThread = (await privRes.json()) as { id: string };
+    const emptyPatchRes = await app.request(`/v1/channels/${privThread.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: member.token },
+      body: JSON.stringify({}),
+    });
+    expect(emptyPatchRes.status).toBe(403);
+    expect(((await emptyPatchRes.json()) as { code: string }).code).toBe('MISSING_ACCESS');
+
+    const nonMemberAdd = await app.request(`/v1/channels/${privThread.id}/thread-members/${third.userId}`, {
+      method: 'PUT',
+      headers: { Authorization: member.token },
+    });
+    expect(nonMemberAdd.status).toBe(403);
+
+    const forumRes = await app.request(`/v1/guilds/${guild.id}/channels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ name: 'r1-forum', type: ChannelTypes.GUILD_FORUM }),
+    });
+    const forum = (await forumRes.json()) as { id: string };
+    const tag1Res = await app.request(`/v1/channels/${forum.id}/tags`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ name: 'tag1' }),
+    });
+    const tagId = ((await tag1Res.json()) as { available_tags: Array<{ id: string }> }).available_tags[0]!.id;
+    const postRes = await app.request(`/v1/channels/${forum.id}/threads`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: member.token },
+      body: JSON.stringify({ name: 'member post', message: { content: 'hi' } }),
+    });
+    const post = (await postRes.json()) as { id: string };
+    const thirdTagPatch = await app.request(`/v1/channels/${post.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: third.token },
+      body: JSON.stringify({ applied_tags: [tagId] }),
+    });
+    expect(thirdTagPatch.status).toBe(403);
+
+    // 4) updateChannel parent_id validation
+    const catRes = await app.request(`/v1/guilds/${guild.id}/channels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ name: 'Valid Cat', type: ChannelTypes.GUILD_CATEGORY }),
+    });
+    const validCat = (await catRes.json()) as { id: string };
+
+    expect(
+      (
+        await app.request(`/v1/channels/${baseText.id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+          body: JSON.stringify({ parent_id: '999999999999999999' }),
+        })
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await app.request(`/v1/channels/${baseText.id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+          body: JSON.stringify({ parent_id: hiddenChannel.id }),
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await app.request(`/v1/channels/${baseText.id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+          body: JSON.stringify({ parent_id: otherCat.id }),
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await app.request(`/v1/channels/${validCat.id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+          body: JSON.stringify({ parent_id: validCat.id }),
+        })
+      ).status,
+    ).toBe(400);
+
+    // 5) updateRole position hierarchy enforcement
+    const lowRoleRes = await app.request(`/v1/guilds/${guild.id}/roles`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ name: 'Low', permissions: '0' }),
+    });
+    const lowRole = (await lowRoleRes.json()) as { id: string; position: number };
+    const mgrRoleRes = await app.request(`/v1/guilds/${guild.id}/roles`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ name: 'Mgr', permissions: PermissionBits.MANAGE_ROLES.toString() }),
+    });
+    const mgrRole = (await mgrRoleRes.json()) as { id: string; position: number };
+    await app.request(`/v1/guilds/${guild.id}/members/${member.userId}/roles/${mgrRole.id}`, {
+      method: 'PUT',
+      headers: { Authorization: owner.token },
+    });
+    const elevatePosRes = await app.request(`/v1/guilds/${guild.id}/roles/${lowRole.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: member.token },
+      body: JSON.stringify({ position: mgrRole.position }),
+    });
+    expect(elevatePosRes.status).toBe(403);
+
+    // 6) Neutral EventBus payloads for DM/Group DM & threads
+    const dmRes = await app.request('/v1/users/@me/channels', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ recipient_id: member.userId }),
+    });
+    const dm = (await dmRes.json()) as { id: string; recipients: Array<{ id: string }> };
+    expect(dm.recipients.map((r) => r.id)).toEqual([member.userId]);
+    const dmEvent = events.find((e) => e.type === 'CHANNEL_CREATE' && e.payload.id === dm.id);
+    expect(dmEvent).toBeDefined();
+    expect(((dmEvent!.payload.recipients as Array<{ id: string }>) ?? []).map((r) => r.id).sort()).toEqual(
+      [owner.userId, member.userId].sort(),
+    );
+
+    const threadCreateEvent = events.find((e) => e.type === 'THREAD_CREATE' && e.payload.id === post.id);
+    expect(threadCreateEvent).toBeDefined();
+    expect(threadCreateEvent!.payload.member).toBeUndefined();
+
+    // 7) deleteInvite authorization for non-guild (GROUP_DM) invites
+    const gdmRes = await app.request('/v1/users/@me/channels', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ recipients: [member.userId, third.userId] }),
+    });
+    const gdm = (await gdmRes.json()) as { id: string };
+    const gdmInviteCode = 'gdmtest1';
+    db.sqlite
+      .query('INSERT INTO invites (code, type, guild_id, channel_id, inviter_id) VALUES (?, 1, NULL, ?, ?)')
+      .run(gdmInviteCode, gdm.id, owner.userId);
+    const outsiderDelInv = await app.request(`/v1/invites/${gdmInviteCode}`, {
+      method: 'DELETE',
+      headers: { Authorization: outsider.token },
+    });
+    expect(outsiderDelInv.status).toBe(403);
+    const recipientDelInv = await app.request(`/v1/invites/${gdmInviteCode}`, {
+      method: 'DELETE',
+      headers: { Authorization: member.token },
+    });
+    expect(recipientDelInv.status).toBe(204);
+  });
 });

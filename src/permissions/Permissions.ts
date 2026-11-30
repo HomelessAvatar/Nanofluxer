@@ -177,7 +177,8 @@ export function threadPatchRequirement(
     patch.name !== undefined ||
     patch.auto_archive_duration !== undefined ||
     (patch.archived === true && !ctx.thread.archived) ||
-    patch.invitable !== undefined;
+    patch.invitable !== undefined ||
+    patch.applied_tags !== undefined;
   if (requiresOwnership && !ownerOrModerator) {
     return APIErrorCodes.MISSING_PERMISSIONS;
   }
@@ -203,6 +204,8 @@ export function canAddThreadMember(
   ctx: ThreadActorContext,
   target: { canViewParent: boolean; isModerator: boolean },
 ): ThreadDenial | null {
+  const view = canViewThread(ctx);
+  if (view !== null) return view;
   if (isCommunicationBlocked(ctx)) return APIErrorCodes.COMMUNICATION_DISABLED;
   if (ctx.thread.archived) return APIErrorCodes.THREAD_ARCHIVED;
   const moderator = isModerator(ctx);
@@ -219,6 +222,8 @@ export function canAddThreadMember(
 
 /** Checks whether the actor can remove another member from a thread. */
 export function canRemoveThreadMember(ctx: ThreadActorContext): ThreadDenial | null {
+  const view = canViewThread(ctx);
+  if (view !== null) return view;
   if (isCommunicationBlocked(ctx)) return APIErrorCodes.COMMUNICATION_DISABLED;
   if (ctx.thread.archived) return APIErrorCodes.THREAD_ARCHIVED;
   if (isModerator(ctx)) return null;
@@ -493,10 +498,7 @@ export function assertPermission(
     ? computeChannelPermissions(db, guildId, channelId, userId)
     : computeBasePermissions(db, guildId, userId);
 
-  if (
-    hasPermission(permission, PermissionBits.VIEW_CHANNEL) &&
-    !hasPermission(perms, PermissionBits.VIEW_CHANNEL)
-  ) {
+  if (channelId !== null && !hasPermission(perms, PermissionBits.VIEW_CHANNEL)) {
     throw new MissingAccessError();
   }
 

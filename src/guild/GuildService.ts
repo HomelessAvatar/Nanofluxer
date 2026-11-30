@@ -1008,6 +1008,9 @@ export class GuildService {
       if (role.position >= actorTop) {
         throw new MissingPermissionsError('Cannot manage a role equal to or higher than your highest role');
       }
+      if (input.position !== undefined && input.position >= actorTop) {
+        throw new MissingPermissionsError('Cannot move a role to or above your highest role');
+      }
     }
 
     let nextPermissions = role.permissions;
@@ -1357,9 +1360,11 @@ export class GuildService {
 
   acceptInvite(userId: string, code: string): Record<string, unknown> {
     const user = this.getUserOrThrow(userId);
-    const invite = this.getValidInviteOrThrow(code);
-
-    if (invite.type === InviteTypes.GUILD && invite.guild_id) {
+    const result = this.db.writeTransaction(() => {
+      const invite = this.getValidInviteOrThrow(code);
+      if (invite.type !== InviteTypes.GUILD || !invite.guild_id) {
+        throw new BadRequestError({ code: APIErrorCodes.INVALID_REQUEST, message: 'Unsupported invite type' });
+      }
       const guild = this.getGuildOrThrow(invite.guild_id);
       const banned = this.db.sqlite
         .query('SELECT 1 FROM guild_bans WHERE guild_id = ? AND user_id = ?')
@@ -1375,27 +1380,29 @@ export class GuildService {
         .query('SELECT * FROM guild_members WHERE guild_id = ? AND user_id = ?')
         .get(guild.id, userId) as GuildMemberRow | null;
 
+      let joinedMember: GuildMemberRow | null = null;
       if (!existingMember) {
         const nowIso = new Date().toISOString();
-        this.db.writeTransaction(() => {
-          this.db.sqlite
-            .query('INSERT INTO guild_members (guild_id, user_id, joined_at) VALUES (?, ?, ?)')
-            .run(guild.id, userId, nowIso);
-          this.db.sqlite.query('UPDATE invites SET uses = uses + 1 WHERE code = ?').run(code);
-        });
-        const memberRow = this.db.sqlite
+        this.db.sqlite
+          .query('INSERT INTO guild_members (guild_id, user_id, joined_at) VALUES (?, ?, ?)')
+          .run(guild.id, userId, nowIso);
+        this.db.sqlite.query('UPDATE invites SET uses = uses + 1 WHERE code = ?').run(code);
+        joinedMember = this.db.sqlite
           .query('SELECT * FROM guild_members WHERE guild_id = ? AND user_id = ?')
           .get(guild.id, userId) as GuildMemberRow;
-        const memberPayload = this.serializeMember(guild.id, memberRow, user);
-        this.bus?.emit('GUILD_MEMBER_ADD', {
-          guild_id: guild.id,
-          ...memberPayload,
-        } as { guild_id: string; user: Record<string, unknown>; [key: string]: unknown });
       }
-      return this.serializeInvite(invite, false);
-    }
 
-    throw new BadRequestError({ code: APIErrorCodes.INVALID_REQUEST, message: 'Unsupported invite type' });
+      return { invite, guild, joinedMember };
+    });
+
+    if (result.joinedMember) {
+      const memberPayload = this.serializeMember(result.guild.id, result.joinedMember, user);
+      this.bus?.emit('GUILD_MEMBER_ADD', {
+        guild_id: result.guild.id,
+        ...memberPayload,
+      } as { guild_id: string; user: Record<string, unknown>; [key: string]: unknown });
+    }
+    return this.serializeInvite(result.invite, false);
   }
 
   listChannelInvites(userId: string, channelId: string): Array<Record<string, unknown>> {
@@ -1432,6 +1439,18 @@ export class GuildService {
         hasPermission(basePerms, PermissionBits.MANAGE_GUILD);
       if (!canDelete) {
         throw new MissingPermissionsError();
+      }
+    } else {
+      const isInviter = invite.inviter_id === userId;
+      const isRecipient = invite.channel_id
+        ? Boolean(
+            this.db.sqlite
+              .query('SELECT 1 FROM dm_recipients WHERE channel_id = ? AND user_id = ?')
+              .get(invite.channel_id, userId),
+          )
+        : false;
+      if (!isInviter && !isRecipient) {
+        throw new MissingAccessError();
       }
     }
     this.db.sqlite.query('DELETE FROM invites WHERE code = ?').run(code);
@@ -1691,9 +1710,8 @@ export class GuildService {
       const nextName = input.name !== undefined ? (input.name as string | null) : channel.name;
       this.db.sqlite.query('UPDATE channels SET name = ? WHERE id = ?').run(nextName, channelId);
       const updated = this.getChannelOrThrow(channelId);
-      const payload = this.serializeChannel(updated, userId);
-      this.emitChannelEvent('CHANNEL_UPDATE', payload);
-      return payload;
+      this.emitChannelEvent('CHANNEL_UPDATE', this.serializeChannel(updated));
+      return this.serializeChannel(updated, userId);
     }
 
     if (!channel.guild_id) {
@@ -1701,6 +1719,28 @@ export class GuildService {
     }
 
     assertPermission(this.db, channel.guild_id, channel.id, userId, PermissionBits.MANAGE_CHANNELS);
+
+    if (input.parent_id !== undefined && input.parent_id !== null) {
+      if (channel.type === ChannelTypes.GUILD_CATEGORY) {
+        throw new BadRequestError({
+          code: APIErrorCodes.BAD_REQUEST,
+          message: 'Categories cannot have a parent category',
+        });
+      }
+      const parentId = String(input.parent_id);
+      const parentChannel = this.db.sqlite
+        .query('SELECT id, type, guild_id FROM channels WHERE id = ?')
+        .get(parentId) as { id: string; type: number; guild_id: string | null } | null;
+      if (!parentChannel) {
+        throw new NotFoundError({ code: APIErrorCodes.UNKNOWN_CHANNEL, message: 'Unknown parent category' });
+      }
+      if (parentChannel.guild_id !== channel.guild_id || parentChannel.type !== ChannelTypes.GUILD_CATEGORY) {
+        throw new BadRequestError({
+          code: APIErrorCodes.INVALID_CHANNEL_TYPE,
+          message: 'Parent channel must be a category in the same guild',
+        });
+      }
+    }
 
     const nextName = typeof input.name === 'string' ? input.name.trim() : channel.name;
     const nextTopic = input.topic !== undefined ? (input.topic as string | null) : channel.topic;
@@ -1775,7 +1815,7 @@ export class GuildService {
       this.db.writeTransaction(() => {
         if (channel.starter_message_id) {
           this.db.sqlite
-            .query('UPDATE messages SET flags = flags & ? WHERE id = ?')
+            .query('UPDATE messages SET flags = flags & ?, thread_id = NULL WHERE id = ?')
             .run(~ServerMessageFlags.HAS_THREAD, channel.starter_message_id);
         }
         this.db.sqlite.query('DELETE FROM channels WHERE id = ?').run(channel.id);
@@ -1790,7 +1830,47 @@ export class GuildService {
     }
 
     assertPermission(this.db, channel.guild_id, channel.id, userId, PermissionBits.MANAGE_CHANNELS);
-    this.db.sqlite.query('DELETE FROM channels WHERE id = ?').run(channelId);
+    const deletedThreads = this.db.writeTransaction(() => {
+      const childThreads = THREAD_PARENT_CHANNEL_TYPES.has(channel.type)
+        ? (this.db.sqlite
+            .query(
+              `SELECT id, type, guild_id, parent_id, starter_message_id
+               FROM channels
+               WHERE parent_id = ? AND type IN (?, ?, ?)`,
+            )
+            .all(
+              channelId,
+              ChannelTypes.ANNOUNCEMENT_THREAD,
+              ChannelTypes.PUBLIC_THREAD,
+              ChannelTypes.PRIVATE_THREAD,
+            ) as Array<{
+            id: string;
+            type: number;
+            guild_id: string;
+            parent_id: string;
+            starter_message_id: string | null;
+          }>)
+        : [];
+      for (const thread of childThreads) {
+        if (thread.starter_message_id) {
+          this.db.sqlite
+            .query('UPDATE messages SET flags = flags & ?, thread_id = NULL WHERE id = ?')
+            .run(~ServerMessageFlags.HAS_THREAD, thread.starter_message_id);
+        }
+        this.db.sqlite.query('DELETE FROM channels WHERE id = ?').run(thread.id);
+      }
+      this.db.sqlite.query('DELETE FROM channels WHERE id = ?').run(channelId);
+      return childThreads;
+    });
+
+    for (const thread of deletedThreads) {
+      this.bus?.emit('THREAD_DELETE', {
+        id: thread.id,
+        type: thread.type,
+        guild_id: thread.guild_id,
+        parent_id: thread.parent_id,
+      });
+    }
     this.bus?.emit('CHANNEL_DELETE', {
       id: channel.id,
       type: channel.type,
@@ -1873,33 +1953,36 @@ export class GuildService {
     channelId: string,
     input: { name: string; moderated?: boolean; emoji_id?: string | null; emoji_name?: string | null },
   ): Record<string, unknown> {
-    const channel = this.getForumChannelOrThrow(channelId);
-    assertPermission(this.db, channel.guild_id!, channel.id, userId, PermissionBits.MANAGE_CHANNELS);
+    const updated = this.db.writeTransaction(() => {
+      const channel = this.getForumChannelOrThrow(channelId);
+      assertPermission(this.db, channel.guild_id!, channel.id, userId, PermissionBits.MANAGE_CHANNELS);
 
-    const existing = safeJsonParse<ForumTag[]>(channel.available_tags_json, []);
-    if (existing.length >= MAX_FORUM_TAGS) {
-      throw new BadRequestError({ code: APIErrorCodes.MAX_FORUM_TAGS });
-    }
-    const nameTrimmed = input.name.trim();
-    if (existing.some((t) => t.name.toLowerCase() === nameTrimmed.toLowerCase())) {
-      throw new BadRequestError({ code: APIErrorCodes.FORUM_TAG_NAMES_MUST_BE_UNIQUE });
-    }
+      const existing = safeJsonParse<ForumTag[]>(channel.available_tags_json, []);
+      if (existing.length >= MAX_FORUM_TAGS) {
+        throw new BadRequestError({ code: APIErrorCodes.MAX_FORUM_TAGS });
+      }
+      const nameTrimmed = input.name.trim();
+      if (existing.some((t) => t.name.toLowerCase() === nameTrimmed.toLowerCase())) {
+        throw new BadRequestError({ code: APIErrorCodes.FORUM_TAG_NAMES_MUST_BE_UNIQUE });
+      }
 
-    const nextTags: ForumTag[] = [
-      ...existing,
-      {
-        id: this.snowflakes.generateString(),
-        name: nameTrimmed,
-        moderated: Boolean(input.moderated),
-        emoji_id: input.emoji_id ?? null,
-        emoji_name: input.emoji_name ?? null,
-      },
-    ];
-    this.db.sqlite
-      .query('UPDATE channels SET available_tags_json = ? WHERE id = ?')
-      .run(JSON.stringify(nextTags), channelId);
+      const nextTags: ForumTag[] = [
+        ...existing,
+        {
+          id: this.snowflakes.generateString(),
+          name: nameTrimmed,
+          moderated: Boolean(input.moderated),
+          emoji_id: input.emoji_id ?? null,
+          emoji_name: input.emoji_name ?? null,
+        },
+      ];
+      this.db.sqlite
+        .query('UPDATE channels SET available_tags_json = ? WHERE id = ?')
+        .run(JSON.stringify(nextTags), channelId);
 
-    const updated = this.getChannelOrThrow(channelId);
+      return this.getChannelOrThrow(channelId);
+    });
+
     const payload = this.serializeChannel(updated, userId);
     this.emitChannelEvent('CHANNEL_UPDATE', payload);
     return payload;
@@ -1911,50 +1994,56 @@ export class GuildService {
     tagId: string,
     input: { name: string; moderated?: boolean; emoji_id?: string | null; emoji_name?: string | null },
   ): Record<string, unknown> {
-    const channel = this.getForumChannelOrThrow(channelId);
-    assertPermission(this.db, channel.guild_id!, channel.id, userId, PermissionBits.MANAGE_CHANNELS);
+    const updated = this.db.writeTransaction(() => {
+      const channel = this.getForumChannelOrThrow(channelId);
+      assertPermission(this.db, channel.guild_id!, channel.id, userId, PermissionBits.MANAGE_CHANNELS);
 
-    const existing = safeJsonParse<ForumTag[]>(channel.available_tags_json, []);
-    const index = existing.findIndex((t) => t.id === tagId);
-    if (index === -1) {
-      throw new NotFoundError({ code: APIErrorCodes.NOT_FOUND, message: 'Unknown forum tag' });
-    }
-    const nameTrimmed = input.name.trim();
-    if (existing.some((t) => t.id !== tagId && t.name.toLowerCase() === nameTrimmed.toLowerCase())) {
-      throw new BadRequestError({ code: APIErrorCodes.FORUM_TAG_NAMES_MUST_BE_UNIQUE });
-    }
+      const existing = safeJsonParse<ForumTag[]>(channel.available_tags_json, []);
+      const index = existing.findIndex((t) => t.id === tagId);
+      if (index === -1) {
+        throw new NotFoundError({ code: APIErrorCodes.NOT_FOUND, message: 'Unknown forum tag' });
+      }
+      const nameTrimmed = input.name.trim();
+      if (existing.some((t) => t.id !== tagId && t.name.toLowerCase() === nameTrimmed.toLowerCase())) {
+        throw new BadRequestError({ code: APIErrorCodes.FORUM_TAG_NAMES_MUST_BE_UNIQUE });
+      }
 
-    existing[index] = {
-      id: tagId,
-      name: nameTrimmed,
-      moderated: Boolean(input.moderated),
-      emoji_id: input.emoji_id ?? null,
-      emoji_name: input.emoji_name ?? null,
-    };
-    this.db.sqlite
-      .query('UPDATE channels SET available_tags_json = ? WHERE id = ?')
-      .run(JSON.stringify(existing), channelId);
+      existing[index] = {
+        id: tagId,
+        name: nameTrimmed,
+        moderated: Boolean(input.moderated),
+        emoji_id: input.emoji_id ?? null,
+        emoji_name: input.emoji_name ?? null,
+      };
+      this.db.sqlite
+        .query('UPDATE channels SET available_tags_json = ? WHERE id = ?')
+        .run(JSON.stringify(existing), channelId);
 
-    const updated = this.getChannelOrThrow(channelId);
+      return this.getChannelOrThrow(channelId);
+    });
+
     const payload = this.serializeChannel(updated, userId);
     this.emitChannelEvent('CHANNEL_UPDATE', payload);
     return payload;
   }
 
   deleteForumTag(userId: string, channelId: string, tagId: string): Record<string, unknown> {
-    const channel = this.getForumChannelOrThrow(channelId);
-    assertPermission(this.db, channel.guild_id!, channel.id, userId, PermissionBits.MANAGE_CHANNELS);
+    const updated = this.db.writeTransaction(() => {
+      const channel = this.getForumChannelOrThrow(channelId);
+      assertPermission(this.db, channel.guild_id!, channel.id, userId, PermissionBits.MANAGE_CHANNELS);
 
-    const existing = safeJsonParse<ForumTag[]>(channel.available_tags_json, []);
-    const next = existing.filter((t) => t.id !== tagId);
-    if (next.length === existing.length) {
-      throw new NotFoundError({ code: APIErrorCodes.NOT_FOUND, message: 'Unknown forum tag' });
-    }
-    this.db.sqlite
-      .query('UPDATE channels SET available_tags_json = ? WHERE id = ?')
-      .run(JSON.stringify(next), channelId);
+      const existing = safeJsonParse<ForumTag[]>(channel.available_tags_json, []);
+      const next = existing.filter((t) => t.id !== tagId);
+      if (next.length === existing.length) {
+        throw new NotFoundError({ code: APIErrorCodes.NOT_FOUND, message: 'Unknown forum tag' });
+      }
+      this.db.sqlite
+        .query('UPDATE channels SET available_tags_json = ? WHERE id = ?')
+        .run(JSON.stringify(next), channelId);
 
-    const updated = this.getChannelOrThrow(channelId);
+      return this.getChannelOrThrow(channelId);
+    });
+
     const payload = this.serializeChannel(updated, userId);
     this.emitChannelEvent('CHANNEL_UPDATE', payload);
     return payload;
@@ -2088,16 +2177,16 @@ export class GuildService {
     });
 
     const threadRow = this.getChannelOrThrow(messageId);
-    const payload = this.serializeChannel(threadRow, userId);
-    this.emitThreadEvent('THREAD_CREATE', payload, { newly_created: true });
+    const eventPayload = this.serializeChannel(threadRow);
+    this.emitThreadEvent('THREAD_CREATE', eventPayload, { newly_created: true });
 
     const updatedSource = this.db.sqlite.query('SELECT * FROM messages WHERE id = ?').get(messageId) as MessageRow;
     this.bus?.emit('MESSAGE_UPDATE', {
       ...this.serializeMessage(updatedSource),
-      thread: payload,
+      thread: eventPayload,
     } as unknown as { id: string; channel_id: string; guild_id?: string | null; [key: string]: unknown });
 
-    return payload;
+    return this.serializeChannel(threadRow, userId);
   }
 
   startThread(
@@ -2204,13 +2293,13 @@ export class GuildService {
 
       const threadRow = this.getChannelOrThrow(threadId);
       const messageRow = this.db.sqlite.query('SELECT * FROM messages WHERE id = ?').get(threadId) as MessageRow;
-      const threadPayload = this.serializeChannel(threadRow, userId);
+      const threadEventPayload = this.serializeChannel(threadRow);
       const messagePayload = this.serializeMessage(messageRow);
 
-      this.emitThreadEvent('THREAD_CREATE', threadPayload, { newly_created: true });
+      this.emitThreadEvent('THREAD_CREATE', threadEventPayload, { newly_created: true });
       this.bus?.emit('MESSAGE_CREATE', messagePayload as unknown as { id: string; channel_id: string; guild_id: string | null; content: string; [key: string]: unknown });
 
-      return { ...threadPayload, message: messagePayload };
+      return { ...this.serializeChannel(threadRow, userId), message: messagePayload };
     }
 
     // Standalone text / announcement thread
@@ -2258,9 +2347,8 @@ export class GuildService {
     });
 
     const threadRow = this.getChannelOrThrow(threadId);
-    const payload = this.serializeChannel(threadRow, userId);
-    this.emitThreadEvent('THREAD_CREATE', payload, { newly_created: true });
-    return payload;
+    this.emitThreadEvent('THREAD_CREATE', this.serializeChannel(threadRow), { newly_created: true });
+    return this.serializeChannel(threadRow, userId);
   }
 
   private updateThread(
@@ -2273,6 +2361,7 @@ export class GuildService {
     }
     const parent = this.getChannelOrThrow(thread.parent_id);
     const ctx = this.buildThreadActorContext(thread, userId);
+    assertThreadAllowed(canViewThread(ctx));
     const currentMeta = this.serializeThreadMetadata(thread);
 
     const requestedFlags = typeof input.flags === 'number' ? input.flags : undefined;
@@ -2382,9 +2471,8 @@ export class GuildService {
       .run(nextName, nextSlowmode, nextFlags, JSON.stringify(nextMeta), nextAppliedTagsJson, thread.id);
 
     const updated = this.getChannelOrThrow(thread.id);
-    const payload = this.serializeChannel(updated, userId);
-    this.emitThreadEvent('THREAD_UPDATE', payload);
-    return payload;
+    this.emitThreadEvent('THREAD_UPDATE', this.serializeChannel(updated));
+    return this.serializeChannel(updated, userId);
   }
 
   joinThread(userId: string, threadId: string): void {
@@ -2643,27 +2731,27 @@ export class GuildService {
       }
       this.getUserOrThrow(recipientId);
 
-      const existing = this.db.sqlite
-        .query(
-          `SELECT c.*
-           FROM channels c
-           JOIN dm_recipients r1 ON r1.channel_id = c.id AND r1.user_id = ?
-           JOIN dm_recipients r2 ON r2.channel_id = c.id AND r2.user_id = ?
-           WHERE c.type = ?
-           LIMIT 1`,
-        )
-        .get(userId, recipientId, ChannelTypes.DM) as ChannelRow | null;
+      const { channel, createdNew } = this.db.writeTransaction(() => {
+        const existing = this.db.sqlite
+          .query(
+            `SELECT c.*
+             FROM channels c
+             JOIN dm_recipients r1 ON r1.channel_id = c.id AND r1.user_id = ?
+             JOIN dm_recipients r2 ON r2.channel_id = c.id AND r2.user_id = ?
+             WHERE c.type = ?
+             LIMIT 1`,
+          )
+          .get(userId, recipientId, ChannelTypes.DM) as ChannelRow | null;
 
-      if (existing) {
-        this.db.sqlite
-          .query('UPDATE dm_recipients SET closed = 0 WHERE channel_id = ? AND user_id = ?')
-          .run(existing.id, userId);
-        return this.serializeChannel(existing, userId);
-      }
+        if (existing) {
+          this.db.sqlite
+            .query('UPDATE dm_recipients SET closed = 0 WHERE channel_id = ? AND user_id = ?')
+            .run(existing.id, userId);
+          return { channel: existing, createdNew: false };
+        }
 
-      const channelId = this.snowflakes.generateString();
-      const nowIso = new Date().toISOString();
-      this.db.writeTransaction(() => {
+        const channelId = this.snowflakes.generateString();
+        const nowIso = new Date().toISOString();
         this.db.sqlite
           .query('INSERT INTO channels (id, type, created_at) VALUES (?, ?, ?)')
           .run(channelId, ChannelTypes.DM, nowIso);
@@ -2673,12 +2761,13 @@ export class GuildService {
         this.db.sqlite
           .query('INSERT INTO dm_recipients (channel_id, user_id, closed, joined_at) VALUES (?, ?, 0, ?)')
           .run(channelId, recipientId, nowIso);
+        return { channel: this.getChannelOrThrow(channelId), createdNew: true };
       });
 
-      const created = this.getChannelOrThrow(channelId);
-      const payload = this.serializeChannel(created, userId);
-      this.emitChannelEvent('CHANNEL_CREATE', payload);
-      return payload;
+      if (createdNew) {
+        this.emitChannelEvent('CHANNEL_CREATE', this.serializeChannel(channel));
+      }
+      return this.serializeChannel(channel, userId);
     }
 
     if (input.recipients !== undefined) {
@@ -2715,9 +2804,8 @@ export class GuildService {
       });
 
       const created = this.getChannelOrThrow(channelId);
-      const payload = this.serializeChannel(created, userId);
-      this.emitChannelEvent('CHANNEL_CREATE', payload);
-      return payload;
+      this.emitChannelEvent('CHANNEL_CREATE', this.serializeChannel(created));
+      return this.serializeChannel(created, userId);
     }
 
     throw new BadRequestError({
@@ -2727,39 +2815,43 @@ export class GuildService {
   }
 
   addGroupDmRecipient(userId: string, channelId: string, recipientId: string): void {
-    const channel = this.getChannelOrThrow(channelId);
-    if (channel.type !== ChannelTypes.GROUP_DM) {
-      throw new BadRequestError({ code: APIErrorCodes.INVALID_CHANNEL_TYPE });
-    }
-    const isCallerRecipient = this.db.sqlite
-      .query('SELECT 1 FROM dm_recipients WHERE channel_id = ? AND user_id = ?')
-      .get(channelId, userId);
-    if (!isCallerRecipient) {
-      throw new MissingAccessError();
-    }
     this.getUserOrThrow(recipientId);
 
-    const existing = this.db.sqlite
-      .query('SELECT 1 FROM dm_recipients WHERE channel_id = ? AND user_id = ?')
-      .get(channelId, recipientId);
-    if (existing) return;
+    const added = this.db.writeTransaction(() => {
+      const channel = this.getChannelOrThrow(channelId);
+      if (channel.type !== ChannelTypes.GROUP_DM) {
+        throw new BadRequestError({ code: APIErrorCodes.INVALID_CHANNEL_TYPE });
+      }
+      const isCallerRecipient = this.db.sqlite
+        .query('SELECT 1 FROM dm_recipients WHERE channel_id = ? AND user_id = ?')
+        .get(channelId, userId);
+      if (!isCallerRecipient) {
+        throw new MissingAccessError();
+      }
 
-    const count = (
+      const existing = this.db.sqlite
+        .query('SELECT 1 FROM dm_recipients WHERE channel_id = ? AND user_id = ?')
+        .get(channelId, recipientId);
+      if (existing) return null;
+
+      const count = (
+        this.db.sqlite
+          .query('SELECT COUNT(*) AS count FROM dm_recipients WHERE channel_id = ?')
+          .get(channelId) as { count: number }
+      ).count;
+      if (count >= MAX_GROUP_DM_OTHER_RECIPIENTS + 1) {
+        throw new BadRequestError({ code: APIErrorCodes.MAX_GROUP_DM_RECIPIENTS });
+      }
+
       this.db.sqlite
-        .query('SELECT COUNT(*) AS count FROM dm_recipients WHERE channel_id = ?')
-        .get(channelId) as { count: number }
-    ).count;
-    if (count >= MAX_GROUP_DM_OTHER_RECIPIENTS + 1) {
-      throw new BadRequestError({ code: APIErrorCodes.MAX_GROUP_DM_RECIPIENTS });
+        .query('INSERT INTO dm_recipients (channel_id, user_id, closed, joined_at) VALUES (?, ?, 0, ?)')
+        .run(channelId, recipientId, new Date().toISOString());
+      return this.getChannelOrThrow(channelId);
+    });
+
+    if (added) {
+      this.emitChannelEvent('CHANNEL_UPDATE', this.serializeChannel(added));
     }
-
-    this.db.sqlite
-      .query('INSERT INTO dm_recipients (channel_id, user_id, closed, joined_at) VALUES (?, ?, 0, ?)')
-      .run(channelId, recipientId, new Date().toISOString());
-
-    const updated = this.getChannelOrThrow(channelId);
-    const payload = this.serializeChannel(updated, userId);
-    this.emitChannelEvent('CHANNEL_UPDATE', payload);
   }
 
   removeGroupDmRecipient(userId: string, channelId: string, recipientId: string): void {
@@ -2802,8 +2894,7 @@ export class GuildService {
 
     const stillExists = this.db.sqlite.query('SELECT * FROM channels WHERE id = ?').get(channelId) as ChannelRow | null;
     if (stillExists) {
-      const payload = this.serializeChannel(stillExists, userId);
-      this.emitChannelEvent('CHANNEL_UPDATE', payload);
+      this.emitChannelEvent('CHANNEL_UPDATE', this.serializeChannel(stillExists));
     } else {
       this.bus?.emit('CHANNEL_DELETE', { id: channelId, type: ChannelTypes.GROUP_DM, guild_id: null });
     }

@@ -13,12 +13,15 @@ import { MissingAccessError, MissingPermissionsError } from '../../src/core/Erro
 import { openDatabase, type AppDatabase } from '../../src/db/Database';
 import {
   assertPermission,
+  canAddThreadMember,
   canCreateThread,
+  canRemoveThreadMember,
   computeBasePermissions,
   computeChannelPermissions,
   isThreadModerator,
   threadPatchRequirement,
 } from '../../src/permissions/Permissions';
+import { APIErrorCodes } from '../../src/core/Constants';
 
 const dbs: AppDatabase[] = [];
 
@@ -288,5 +291,54 @@ describe('Permissions Engine', () => {
 
     const perms = assertPermission(db, f.guildId, f.textChannelId, f.memberId, PermissionBits.SEND_MESSAGES);
     expect((perms & PermissionBits.SEND_MESSAGES) !== 0n).toBe(true);
+
+    // Denying VIEW_CHANNEL on a channel blocks action bits (CREATE_INSTANT_INVITE, MANAGE_CHANNELS) with MissingAccessError
+    db.sqlite
+      .query(
+        'INSERT OR REPLACE INTO channel_overwrites (channel_id, target_id, type, allow, deny) VALUES (?, ?, ?, ?, ?)',
+      )
+      .run(
+        f.textChannelId,
+        f.memberId,
+        ChannelOverwriteTypes.MEMBER,
+        (PermissionBits.CREATE_INSTANT_INVITE | PermissionBits.MANAGE_CHANNELS).toString(),
+        PermissionBits.VIEW_CHANNEL.toString(),
+      );
+    expect(() =>
+      assertPermission(db, f.guildId, f.textChannelId, f.memberId, PermissionBits.CREATE_INSTANT_INVITE),
+    ).toThrow(MissingAccessError);
+    expect(() =>
+      assertPermission(db, f.guildId, f.textChannelId, f.memberId, PermissionBits.MANAGE_CHANNELS),
+    ).toThrow(MissingAccessError);
+  });
+
+  test('threadPatchRequirement requires ownership/moderator for applied_tags and canAdd/RemoveThreadMember enforce view access', () => {
+    const nonOwnerCtx = {
+      permissions: PermissionBits.VIEW_CHANNEL | PermissionBits.SEND_MESSAGES | PermissionBits.SEND_MESSAGES_IN_THREADS,
+      isOwner: false,
+      timedOut: false,
+      isThreadOwner: false,
+      isMember: true,
+      thread: { type: ChannelTypes.PUBLIC_THREAD, archived: false, locked: false, invitable: true },
+    };
+    expect(threadPatchRequirement({ applied_tags: ['123'] }, 0, nonOwnerCtx)).toBe(
+      APIErrorCodes.MISSING_PERMISSIONS,
+    );
+    expect(
+      threadPatchRequirement({ applied_tags: ['123'] }, 0, { ...nonOwnerCtx, isThreadOwner: true }),
+    ).toBeNull();
+
+    const privateNonMemberCtx = {
+      permissions: PermissionBits.VIEW_CHANNEL | PermissionBits.SEND_MESSAGES | PermissionBits.SEND_MESSAGES_IN_THREADS,
+      isOwner: false,
+      timedOut: false,
+      isThreadOwner: false,
+      isMember: false,
+      thread: { type: ChannelTypes.PRIVATE_THREAD, archived: false, locked: false, invitable: true },
+    };
+    expect(
+      canAddThreadMember(privateNonMemberCtx, { canViewParent: true, isModerator: false }),
+    ).toBe(APIErrorCodes.MISSING_ACCESS);
+    expect(canRemoveThreadMember(privateNonMemberCtx)).toBe(APIErrorCodes.MISSING_ACCESS);
   });
 });
