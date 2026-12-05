@@ -1,0 +1,63 @@
+# Deployment & Packaging Guide
+
+Nanofluxer `v0.1.0` is designed for single-host deployment with **Caddy** (TLS + static `fluxer_app` SPA), **LiveKit** (WebRTC SFU), and the compiled **Nanofluxer** binary.
+
+---
+
+## Architecture & Ports
+
+| Component | Port / Protocol | Purpose |
+| :--- | :--- | :--- |
+| **Caddy** | `80/tcp`, `443/tcp` | Edge TLS, proxies API/Gateway/LiveKit, serves `fluxer_app` SPA on `/` |
+| **Nanofluxer** | `18080/tcp` (localhost) | HTTP API (`/v1/*`, `/*`), WebSocket Gateway (`/gateway`), Media, Push, optional `/admin` |
+| **LiveKit Server** | `17880/tcp` (localhost), `7881/tcp`, `7882/udp` | WebRTC SFU signaling (`/livekit*` via Caddy) and media transport (`dynacast: true`) |
+
+> Ensure firewall rules allow `80/tcp`, `443/tcp`, `7881/tcp`, and `7882/udp`.
+
+---
+
+## Option 1: Built-in Supervisor (Recommended for Single Host)
+
+`nanofluxer supervisor` generates runtime configs for `livekit-server` and `caddy` from your `nanofluxer.toml` and supervises all three processes:
+
+```sh
+nanofluxer ctl init --config /etc/nanofluxer/nanofluxer.toml --db /var/lib/nanofluxer/nanofluxer.db
+nanofluxer supervisor --config /etc/nanofluxer/nanofluxer.toml
+```
+
+Use `--no-livekit` or `--no-caddy` if you manage either service externally.
+
+---
+
+## Option 2: Templates & `systemd`
+
+Ready-to-use templates live in [`deploy/`](../deploy):
+
+- [`deploy/Caddyfile.template`](../deploy/Caddyfile.template) — Proxies `/.well-known/*`, `/_health`, `/v1/*`, `/gateway*`, `/auth/callback`, `/admin*`, `/media*`, `/internal/*` to Nanofluxer (`127.0.0.1:18080`), `/livekit*` to LiveKit (`127.0.0.1:17880`), and falls through to `/srv/fluxer_app/index.html` (including `/auth/sso/callback` for browser OIDC).
+- [`deploy/livekit.yaml.template`](../deploy/livekit.yaml.template) — Configures `rtc.tcp_port: 7881`, `rtc.udp_port: 7882`, `room.dynacast: true`, and webhook delivery to `http://127.0.0.1:18080/internal/livekit/webhook`.
+- [`deploy/systemd/nanofluxer.service`](../deploy/systemd/nanofluxer.service) — Hardened `systemd` unit running `nanofluxer supervisor`.
+
+---
+
+## Option 3: Docker
+
+Build and run the multi-stage Alpine image from [`deploy/Dockerfile`](../deploy/Dockerfile):
+
+```sh
+docker build -f deploy/Dockerfile -t nanofluxer:0.1.0 .
+docker run -d \
+  --name nanofluxer \
+  -p 18080:18080 \
+  -v nanofluxer_data:/var/lib/nanofluxer \
+  nanofluxer:0.1.0
+```
+
+> When `NANOFLUXER_HOST=0.0.0.0` (the Dockerfile default), Nanofluxer automatically normalizes the LiveKit webhook URL to `127.0.0.1` when generating `livekit.yaml`.
+
+---
+
+## Linux & Windows Packaging
+
+- **Linux install script:** [`deploy/install.sh`](../deploy/install.sh) (`x64` and `arm64`)
+- **Windows WinGet manifest:** [`packaging/winget/nanofluxer.yaml`](../packaging/winget/nanofluxer.yaml)
+- **Windows Chocolatey spec:** [`packaging/chocolatey/nanofluxer.nuspec`](../packaging/chocolatey/nanofluxer.nuspec)
