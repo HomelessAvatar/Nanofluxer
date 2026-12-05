@@ -31,6 +31,20 @@ interface ParsedArgs {
   flags: Map<string, string | boolean>;
 }
 
+const BOOLEAN_FLAGS = new Set([
+  'version',
+  'v',
+  'help',
+  'h',
+  'json',
+  'force',
+  'admin',
+  'cli-only',
+  'web-admin',
+  'no-livekit',
+  'no-caddy',
+]);
+
 function parseArgs(argv: string[]): ParsedArgs {
   const positionals: string[] = [];
   const flags = new Map<string, string | boolean>();
@@ -47,12 +61,16 @@ function parseArgs(argv: string[]): ParsedArgs {
         flags.set(arg.slice(2, eqIdx), arg.slice(eqIdx + 1));
       } else {
         const key = arg.slice(2);
-        const next = argv[i + 1];
-        if (next !== undefined && !next.startsWith('-')) {
-          flags.set(key, next);
-          i += 1;
-        } else {
+        if (BOOLEAN_FLAGS.has(key)) {
           flags.set(key, true);
+        } else {
+          const next = argv[i + 1];
+          if (next !== undefined && !next.startsWith('-')) {
+            flags.set(key, next);
+            i += 1;
+          } else {
+            flags.set(key, true);
+          }
         }
       }
       continue;
@@ -368,7 +386,14 @@ async function handleCtl(args: string[], flags: Map<string, string | boolean>, i
           db.sqlite.query("UPDATE users SET is_instance_admin = ?, updated_at = datetime('now') WHERE id = ?").run(val, user.id);
         } else {
           const val = action === 'disable' ? 1 : 0;
-          db.sqlite.query("UPDATE users SET disabled = ?, updated_at = datetime('now') WHERE id = ?").run(val, user.id);
+          db.writeTransaction(() => {
+            db.sqlite.query("UPDATE users SET disabled = ?, updated_at = datetime('now') WHERE id = ?").run(val, user.id);
+            if (val === 1) {
+              db.sqlite
+                .query("UPDATE sessions SET revoked_at = datetime('now') WHERE user_id = ? AND revoked_at IS NULL")
+                .run(user.id);
+            }
+          });
         }
         return { exitCode: 0, stdout: `Updated user ${user.username} (${user.id}): ${action}\n`, stderr: '' };
       }

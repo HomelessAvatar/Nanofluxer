@@ -78,6 +78,10 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
   return (await res.json()) as T;
 }
 
+function setDashboardError(message: string | null): void {
+  byId('dashboard-error').textContent = message ?? '';
+}
+
 function showView(authenticated: boolean): void {
   byId('login-view').classList.toggle('hidden', authenticated);
   byId('dashboard-view').classList.toggle('hidden', !authenticated);
@@ -135,21 +139,31 @@ async function loadUsers(): Promise<void> {
 
   tbody.querySelectorAll<HTMLButtonElement>('[data-toggle-admin]').forEach((btn) => {
     btn.onclick = async () => {
-      await apiFetch(`/admin/api/users/${btn.dataset.toggleAdmin}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ is_instance_admin: btn.dataset.next === 'true' }),
-      });
-      await loadUsers();
+      setDashboardError(null);
+      try {
+        await apiFetch(`/admin/api/users/${btn.dataset.toggleAdmin}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ is_instance_admin: btn.dataset.next === 'true' }),
+        });
+        await loadUsers();
+      } catch (err) {
+        setDashboardError(err instanceof Error ? err.message : 'Failed to update user role');
+      }
     };
   });
 
   tbody.querySelectorAll<HTMLButtonElement>('[data-toggle-disable]').forEach((btn) => {
     btn.onclick = async () => {
-      await apiFetch(`/admin/api/users/${btn.dataset.toggleDisable}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ disabled: btn.dataset.next === 'true' }),
-      });
-      await loadUsers();
+      setDashboardError(null);
+      try {
+        await apiFetch(`/admin/api/users/${btn.dataset.toggleDisable}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ disabled: btn.dataset.next === 'true' }),
+        });
+        await loadUsers();
+      } catch (err) {
+        setDashboardError(err instanceof Error ? err.message : 'Failed to update user status');
+      }
     };
   });
 }
@@ -171,8 +185,13 @@ async function loadGuilds(): Promise<void> {
 
   tbody.querySelectorAll<HTMLButtonElement>('[data-delete-guild]').forEach((btn) => {
     btn.onclick = async () => {
-      await apiFetch(`/admin/api/guilds/${btn.dataset.deleteGuild}`, { method: 'DELETE' });
-      await loadGuilds();
+      setDashboardError(null);
+      try {
+        await apiFetch(`/admin/api/guilds/${btn.dataset.deleteGuild}`, { method: 'DELETE' });
+        await loadGuilds();
+      } catch (err) {
+        setDashboardError(err instanceof Error ? err.message : 'Failed to delete guild');
+      }
     };
   });
 }
@@ -196,16 +215,21 @@ async function loadAuditLogs(): Promise<void> {
 }
 
 async function activateTab(tab: string): Promise<void> {
+  setDashboardError(null);
   for (const name of ['overview', 'users', 'guilds', 'audit']) {
     byId(`tab-${name}`).classList.toggle('hidden', name !== tab);
   }
   document.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
     btn.classList.toggle('secondary', btn.dataset.tab !== tab);
   });
-  if (tab === 'overview') await loadOverview();
-  if (tab === 'users') await loadUsers();
-  if (tab === 'guilds') await loadGuilds();
-  if (tab === 'audit') await loadAuditLogs();
+  try {
+    if (tab === 'overview') await loadOverview();
+    if (tab === 'users') await loadUsers();
+    if (tab === 'guilds') await loadGuilds();
+    if (tab === 'audit') await loadAuditLogs();
+  } catch (err) {
+    setDashboardError(err instanceof Error ? err.message : 'Failed to load tab');
+  }
 }
 
 async function bootstrap(): Promise<void> {
