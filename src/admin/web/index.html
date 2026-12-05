@@ -1,0 +1,158 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Nanofluxer Admin</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0e1015;
+        --panel: #161922;
+        --border: #262b38;
+        --text: #e6e9ef;
+        --muted: #9aa3b2;
+        --accent: #5865f2;
+        --danger: #e5484d;
+        --ok: #30a46c;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.45;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 14px 24px;
+        border-bottom: 1px solid var(--border);
+        background: var(--panel);
+      }
+      header h1 { font-size: 1.05rem; margin: 0; }
+      main { max-width: 1080px; margin: 24px auto; padding: 0 20px; }
+      .card {
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 16px;
+        margin-bottom: 16px;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+        gap: 12px;
+      }
+      .stat { padding: 12px; border: 1px solid var(--border); border-radius: 6px; }
+      .stat .label { font-size: 0.78rem; color: var(--muted); }
+      .stat .value { font-size: 1.35rem; font-weight: 600; margin-top: 4px; }
+      label { display: block; font-size: 0.85rem; color: var(--muted); margin-bottom: 4px; }
+      input {
+        width: 100%;
+        padding: 8px 10px;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: var(--bg);
+        color: var(--text);
+        margin-bottom: 10px;
+      }
+      button {
+        background: var(--accent);
+        color: #fff;
+        border: 0;
+        border-radius: 6px;
+        padding: 8px 14px;
+        cursor: pointer;
+        font-weight: 500;
+      }
+      button.secondary { background: #262b38; }
+      button.danger { background: var(--danger); }
+      table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+      th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--border); }
+      th { color: var(--muted); font-weight: 500; }
+      .tabs { display: flex; gap: 8px; margin-bottom: 16px; }
+      .hidden { display: none; }
+      .error { color: var(--danger); font-size: 0.88rem; margin-top: 8px; }
+      .badge {
+        display: inline-block;
+        padding: 2px 7px;
+        border-radius: 999px;
+        font-size: 0.75rem;
+        background: #262b38;
+      }
+      .badge.ok { background: rgba(48, 164, 108, 0.2); color: var(--ok); }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>Nanofluxer Admin</h1>
+      <div>
+        <span id="version-badge" class="badge">v0.1.0</span>
+        <button id="logout-btn" class="secondary hidden" type="button">Sign out</button>
+      </div>
+    </header>
+    <main>
+      <section id="login-view" class="card">
+        <h2>Instance Administrator Sign-In</h2>
+        <form id="login-form">
+          <label for="login-email">Email or Username</label>
+          <input id="login-email" type="text" required autocomplete="username" />
+          <label for="login-password">Password</label>
+          <input id="login-password" type="password" required autocomplete="current-password" />
+          <button type="submit">Sign In</button>
+        </form>
+        <div id="login-error" class="error"></div>
+      </section>
+
+      <section id="dashboard-view" class="hidden">
+        <div class="tabs">
+          <button type="button" data-tab="overview">Overview</button>
+          <button type="button" class="secondary" data-tab="users">Users</button>
+          <button type="button" class="secondary" data-tab="guilds">Guilds</button>
+          <button type="button" class="secondary" data-tab="audit">Audit Logs</button>
+        </div>
+
+        <div id="tab-overview" class="card">
+          <h2>Instance Status</h2>
+          <div id="status-stats" class="grid"></div>
+          <pre id="status-details" style="margin-top: 14px; overflow: auto; font-size: 0.82rem;"></pre>
+        </div>
+
+        <div id="tab-users" class="card hidden">
+          <h2>Users</h2>
+          <table>
+            <thead>
+              <tr><th>Username</th><th>Email</th><th>Role</th><th>Status</th><th>Actions</th></tr>
+            </thead>
+            <tbody id="users-tbody"></tbody>
+          </table>
+        </div>
+
+        <div id="tab-guilds" class="card hidden">
+          <h2>Guilds</h2>
+          <table>
+            <thead>
+              <tr><th>Name</th><th>ID</th><th>Members</th><th>Actions</th></tr>
+            </thead>
+            <tbody id="guilds-tbody"></tbody>
+          </table>
+        </div>
+
+        <div id="tab-audit" class="card hidden">
+          <h2>Recent Audit Logs</h2>
+          <table>
+            <thead>
+              <tr><th>ID</th><th>Guild</th><th>Action</th><th>Actor</th><th>Target</th><th>Reason</th></tr>
+            </thead>
+            <tbody id="audit-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+    <script type="module" src="/admin/admin.js"></script>
+  </body>
+</html>

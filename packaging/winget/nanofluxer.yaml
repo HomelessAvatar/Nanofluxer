@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+PackageIdentifier: Nanofluxer.Nanofluxer
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: Nanofluxer Contributors
+PackageName: Nanofluxer
+License: AGPL-3.0-or-later
+ShortDescription: Ultra-lightweight AGPLv3 single-binary Bun + SQLite server compatible with fluxer_app
+Moniker: nanofluxer
+Installers:
+  - Architecture: x64
+    InstallerType: portable
+    InstallerUrl: https://github.com/nanofluxer/nanofluxer/releases/download/v0.1.0/nanofluxer-windows-x64.exe
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+    Commands:
+      - nanofluxer
+ManifestType: singleton
+ManifestVersion: 1.6.0

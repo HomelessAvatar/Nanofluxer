@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Caddyfile template for single-host Nanofluxer + LiveKit + fluxer_app SPA deployment
+
+{$NANOFLUXER_DOMAIN:chat.example.com} {
+	encode zstd gzip
+
+	@api path /.well-known/* /_health /v1/* /gateway* /auth/* /admin* /media* /internal/*
+	handle @api {
+		reverse_proxy 127.0.0.1:18080
+	}
+
+	handle_path /livekit* {
+		reverse_proxy 127.0.0.1:17880
+	}
+
+	# Optional: uncomment when media.publicCaddyServe = true
+	# handle_path /media/* {
+	# 	root * /var/lib/nanofluxer/media
+	# 	file_server
+	# }
+
+	handle {
+		root * /srv/fluxer_app
+		try_files {path} /index.html
+		file_server
+	}
+}

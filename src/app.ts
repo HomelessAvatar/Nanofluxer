@@ -2,6 +2,7 @@
 
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
+import { AdminController } from './admin/AdminController';
 import { AuthController } from './auth/AuthController';
 import { type AppEnv, createAuthMiddleware } from './auth/AuthMiddleware';
 import { AuthService } from './auth/AuthService';
@@ -211,6 +212,9 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
   SearchController(routes, { searchService });
   VoiceController(routes, { liveKitService });
   PushController(routes, { pushDispatcher });
+  if (deps.config.admin.webEnabled) {
+    AdminController(routes, { config: deps.config, db: deps.db });
+  }
   deps.registerRoutes?.(routes, {
     authService,
     emailDriver,

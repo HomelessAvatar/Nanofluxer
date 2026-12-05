@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+[Unit]
+Description=Nanofluxer Server & Supervisor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nanofluxer
+Group=nanofluxer
+WorkingDirectory=/var/lib/nanofluxer
+ExecStart=/usr/local/bin/nanofluxer supervisor --config /etc/nanofluxer/nanofluxer.toml
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/nanofluxer
+
+[Install]
+WantedBy=multi-user.target
