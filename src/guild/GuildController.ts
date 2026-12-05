@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { type AppEnv, requireAuth } from '../auth/AuthMiddleware';
 import { APIErrorCodes } from '../core/Constants';
 import { BadRequestError, ValidationError } from '../core/Errors';
+import { parseAuditLogReasonHeader } from '../moderation/AuditLogService';
 import type { GuildService } from './GuildService';
 
 const SnowflakeSchema = z.string().regex(/^\d+$/, 'Invalid snowflake ID');
@@ -41,10 +42,6 @@ const RoleCreateSchema = z.object({
 
 const RoleUpdateSchema = RoleCreateSchema.extend({
   position: z.number().int().min(0).optional(),
-});
-
-const BanBodySchema = z.object({
-  reason: z.string().max(512).nullish(),
 });
 
 const OverwriteSchema = z.object({
@@ -220,8 +217,9 @@ export function GuildController(app: Hono<AppEnv>, deps: GuildControllerDeps): v
 
   app.patch('/guilds/:guild_id', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
+    const reason = parseAuditLogReasonHeader(ctx.req.header('X-Audit-Log-Reason'));
     const body = await parseJson(ctx, GuildUpdateSchema);
-    return ctx.json(guildService.updateGuild(user.id, ctx.req.param('guild_id'), body));
+    return ctx.json(guildService.updateGuild(user.id, ctx.req.param('guild_id'), body, reason));
   });
 
   app.post('/guilds/:guild_id/delete', requireAuth, (ctx) => {
@@ -244,21 +242,24 @@ export function GuildController(app: Hono<AppEnv>, deps: GuildControllerDeps): v
 
   app.post('/guilds/:guild_id/roles', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
+    const reason = parseAuditLogReasonHeader(ctx.req.header('X-Audit-Log-Reason'));
     const body = await parseJson(ctx, RoleCreateSchema, { allowEmpty: true });
-    return ctx.json(guildService.createRole(user.id, ctx.req.param('guild_id'), body));
+    return ctx.json(guildService.createRole(user.id, ctx.req.param('guild_id'), body, reason));
   });
 
   app.patch('/guilds/:guild_id/roles/:role_id', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
+    const reason = parseAuditLogReasonHeader(ctx.req.header('X-Audit-Log-Reason'));
     const body = await parseJson(ctx, RoleUpdateSchema);
     return ctx.json(
-      guildService.updateRole(user.id, ctx.req.param('guild_id'), ctx.req.param('role_id'), body),
+      guildService.updateRole(user.id, ctx.req.param('guild_id'), ctx.req.param('role_id'), body, reason),
     );
   });
 
   app.delete('/guilds/:guild_id/roles/:role_id', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
-    guildService.deleteRole(user.id, ctx.req.param('guild_id'), ctx.req.param('role_id'));
+    const reason = parseAuditLogReasonHeader(ctx.req.header('X-Audit-Log-Reason'));
+    guildService.deleteRole(user.id, ctx.req.param('guild_id'), ctx.req.param('role_id'), reason);
     return ctx.body(null, 204);
   });
 
@@ -288,44 +289,29 @@ export function GuildController(app: Hono<AppEnv>, deps: GuildControllerDeps): v
     );
   });
 
-  app.delete('/guilds/:guild_id/members/:user_id', requireAuth, (ctx) => {
-    const user = ctx.get('user')!;
-    guildService.kickMember(user.id, ctx.req.param('guild_id'), ctx.req.param('user_id'));
-    return ctx.body(null, 204);
-  });
-
   app.put('/guilds/:guild_id/members/:user_id/roles/:role_id', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
+    const reason = parseAuditLogReasonHeader(ctx.req.header('X-Audit-Log-Reason'));
     guildService.addMemberRole(
       user.id,
       ctx.req.param('guild_id'),
       ctx.req.param('user_id'),
       ctx.req.param('role_id'),
+      reason,
     );
     return ctx.body(null, 204);
   });
 
   app.delete('/guilds/:guild_id/members/:user_id/roles/:role_id', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
+    const reason = parseAuditLogReasonHeader(ctx.req.header('X-Audit-Log-Reason'));
     guildService.removeMemberRole(
       user.id,
       ctx.req.param('guild_id'),
       ctx.req.param('user_id'),
       ctx.req.param('role_id'),
+      reason,
     );
-    return ctx.body(null, 204);
-  });
-
-  app.put('/guilds/:guild_id/bans/:user_id', requireAuth, async (ctx) => {
-    const user = ctx.get('user')!;
-    const body = await parseJson(ctx, BanBodySchema, { allowEmpty: true });
-    guildService.banMember(user.id, ctx.req.param('guild_id'), ctx.req.param('user_id'), body.reason);
-    return ctx.body(null, 204);
-  });
-
-  app.delete('/guilds/:guild_id/bans/:user_id', requireAuth, (ctx) => {
-    const user = ctx.get('user')!;
-    guildService.unbanMember(user.id, ctx.req.param('guild_id'), ctx.req.param('user_id'));
     return ctx.body(null, 204);
   });
 
@@ -337,8 +323,9 @@ export function GuildController(app: Hono<AppEnv>, deps: GuildControllerDeps): v
 
   app.post('/guilds/:guild_id/channels', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
+    const reason = parseAuditLogReasonHeader(ctx.req.header('X-Audit-Log-Reason'));
     const body = await parseJson(ctx, ChannelCreateSchema);
-    return ctx.json(guildService.createChannel(user.id, ctx.req.param('guild_id'), body));
+    return ctx.json(guildService.createChannel(user.id, ctx.req.param('guild_id'), body, reason));
   });
 
   app.get('/channels/:channel_id', requireAuth, (ctx) => {
@@ -348,34 +335,40 @@ export function GuildController(app: Hono<AppEnv>, deps: GuildControllerDeps): v
 
   app.patch('/channels/:channel_id', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
+    const reason = parseAuditLogReasonHeader(ctx.req.header('X-Audit-Log-Reason'));
     const body = await parseJson(ctx, ChannelUpdateSchema);
-    return ctx.json(guildService.updateChannel(user.id, ctx.req.param('channel_id'), body));
+    return ctx.json(guildService.updateChannel(user.id, ctx.req.param('channel_id'), body, reason));
   });
 
   app.delete('/channels/:channel_id', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
-    guildService.deleteChannel(user.id, ctx.req.param('channel_id'));
+    const reason = parseAuditLogReasonHeader(ctx.req.header('X-Audit-Log-Reason'));
+    guildService.deleteChannel(user.id, ctx.req.param('channel_id'), reason);
     return ctx.body(null, 204);
   });
 
   app.put('/channels/:channel_id/permissions/:overwrite_id', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
+    const reason = parseAuditLogReasonHeader(ctx.req.header('X-Audit-Log-Reason'));
     const body = await parseJson(ctx, OverwritePutSchema);
     guildService.setChannelPermissionOverwrite(
       user.id,
       ctx.req.param('channel_id'),
       ctx.req.param('overwrite_id'),
       body,
+      reason,
     );
     return ctx.body(null, 204);
   });
 
   app.delete('/channels/:channel_id/permissions/:overwrite_id', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
+    const reason = parseAuditLogReasonHeader(ctx.req.header('X-Audit-Log-Reason'));
     guildService.deleteChannelPermissionOverwrite(
       user.id,
       ctx.req.param('channel_id'),
       ctx.req.param('overwrite_id'),
+      reason,
     );
     return ctx.body(null, 204);
   });
@@ -383,8 +376,9 @@ export function GuildController(app: Hono<AppEnv>, deps: GuildControllerDeps): v
   // ---- Invites ----
   app.post('/channels/:channel_id/invites', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
+    const reason = parseAuditLogReasonHeader(ctx.req.header('X-Audit-Log-Reason'));
     const body = await parseJson(ctx, InviteCreateSchema, { allowEmpty: true });
-    return ctx.json(guildService.createChannelInvite(user.id, ctx.req.param('channel_id'), body));
+    return ctx.json(guildService.createChannelInvite(user.id, ctx.req.param('channel_id'), body, reason));
   });
 
   app.get('/channels/:channel_id/invites', requireAuth, (ctx) => {
@@ -408,7 +402,8 @@ export function GuildController(app: Hono<AppEnv>, deps: GuildControllerDeps): v
 
   app.delete('/invites/:invite_code', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
-    guildService.deleteInvite(user.id, ctx.req.param('invite_code'));
+    const reason = parseAuditLogReasonHeader(ctx.req.header('X-Audit-Log-Reason'));
+    guildService.deleteInvite(user.id, ctx.req.param('invite_code'), reason);
     return ctx.body(null, 204);
   });
 
@@ -437,6 +432,7 @@ export function GuildController(app: Hono<AppEnv>, deps: GuildControllerDeps): v
   // ---- Threads ----
   app.post('/channels/:channel_id/messages/:message_id/threads', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
+    const reason = parseAuditLogReasonHeader(ctx.req.header('X-Audit-Log-Reason'));
     const body = await parseJson(ctx, StartThreadFromMessageSchema);
     return ctx.json(
       guildService.startThreadFromMessage(
@@ -444,6 +440,7 @@ export function GuildController(app: Hono<AppEnv>, deps: GuildControllerDeps): v
         ctx.req.param('channel_id'),
         ctx.req.param('message_id'),
         body,
+        reason,
       ),
       201,
     );
@@ -451,8 +448,9 @@ export function GuildController(app: Hono<AppEnv>, deps: GuildControllerDeps): v
 
   app.post('/channels/:channel_id/threads', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
+    const reason = parseAuditLogReasonHeader(ctx.req.header('X-Audit-Log-Reason'));
     const body = await parseJson(ctx, StartThreadSchema);
-    return ctx.json(guildService.startThread(user.id, ctx.req.param('channel_id'), body), 201);
+    return ctx.json(guildService.startThread(user.id, ctx.req.param('channel_id'), body, reason), 201);
   });
 
   app.get('/guilds/:guild_id/threads/active', requireAuth, (ctx) => {

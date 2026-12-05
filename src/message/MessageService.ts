@@ -9,6 +9,7 @@ import type {
 } from '../media/AttachmentService';
 import {
   APIErrorCodes,
+  AuditLogActionType,
   ChannelTypes,
   MessageTypes,
   PermissionBits,
@@ -38,6 +39,7 @@ import {
 } from '../permissions/Permissions';
 import type { EphemeralStore } from '../runtime/EphemeralStore';
 import type { EventBus } from '../runtime/EventBus';
+import { AuditLogService } from '../moderation/AuditLogService';
 
 export interface MessageServiceDeps {
   db: AppDatabase;
@@ -45,6 +47,7 @@ export interface MessageServiceDeps {
   store: EphemeralStore;
   bus?: EventBus;
   attachmentService?: AttachmentService;
+  auditLogService?: AuditLogService;
 }
 
 export interface ChannelRow {
@@ -683,6 +686,7 @@ export class MessageService {
   private readonly store: EphemeralStore;
   private readonly bus?: EventBus;
   private readonly attachmentService?: AttachmentService;
+  private readonly auditLog: AuditLogService;
 
   constructor(deps: MessageServiceDeps) {
     this.db = deps.db;
@@ -690,6 +694,13 @@ export class MessageService {
     this.store = deps.store;
     this.bus = deps.bus;
     this.attachmentService = deps.attachmentService;
+    this.auditLog =
+      deps.auditLogService ??
+      new AuditLogService({
+        db: deps.db,
+        snowflakes: deps.snowflakes,
+        bus: deps.bus,
+      });
   }
 
   private getMessageRowOrThrow(channelId: string, messageId: string): MessageRow {
@@ -1115,7 +1126,12 @@ export class MessageService {
   }
 
   /** Deletes a message (allowed for the message author or moderators with `MANAGE_MESSAGES`). */
-  async deleteMessage(userId: string, channelId: string, messageId: string): Promise<void> {
+  async deleteMessage(
+    userId: string,
+    channelId: string,
+    messageId: string,
+    options: { reason?: string | null } = {},
+  ): Promise<void> {
     const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
     assertThreadMutable(access);
 
@@ -1156,6 +1172,18 @@ export class MessageService {
       await this.attachmentService.deleteAttachmentFiles(storageKeys);
     }
 
+    if (access.isGuild && access.channel.guild_id) {
+      this.auditLog.record({
+        guild_id: access.channel.guild_id,
+        actor_id: userId,
+        action_type: AuditLogActionType.MESSAGE_DELETE,
+        target_id: messageId,
+        target_type: 'message',
+        options: { channel_id: channelId },
+        reason: options.reason ?? null,
+      });
+    }
+
     this.bus?.emit('MESSAGE_DELETE', {
       id: messageId,
       channel_id: channelId,
@@ -1164,7 +1192,12 @@ export class MessageService {
   }
 
   /** Bulk-deletes multiple messages in a guild channel, requiring `MANAGE_MESSAGES`. */
-  async bulkDeleteMessages(userId: string, channelId: string, messageIds: string[]): Promise<void> {
+  async bulkDeleteMessages(
+    userId: string,
+    channelId: string,
+    messageIds: string[],
+    options: { reason?: string | null } = {},
+  ): Promise<void> {
     const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
     if (!access.isGuild) {
       throw new BadRequestError({
@@ -1226,6 +1259,16 @@ export class MessageService {
     }
 
     if (deletedCount > 0) {
+      if (access.channel.guild_id) {
+        this.auditLog.record({
+          guild_id: access.channel.guild_id,
+          actor_id: userId,
+          action_type: AuditLogActionType.MESSAGE_BULK_DELETE,
+          target_id: null,
+          options: { channel_id: channelId, count: deletedCount },
+          reason: options.reason ?? null,
+        });
+      }
       this.bus?.emit('MESSAGE_DELETE_BULK', {
         ids: uniqueIds,
         channel_id: channelId,
@@ -1470,7 +1513,7 @@ export class MessageService {
   }
 
   /** Pins a message in a channel (requires `PIN_MESSAGES` in guild channels). */
-  pinMessage(userId: string, channelId: string, messageId: string): void {
+  pinMessage(userId: string, channelId: string, messageId: string, options: { reason?: string | null } = {}): void {
     const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
     assertThreadMutable(access);
     if (access.isGuild && !access.isOwner && !hasPermission(access.permissions, PermissionBits.PIN_MESSAGES)) {
@@ -1492,6 +1535,18 @@ export class MessageService {
       this.db.sqlite.query('UPDATE channels SET last_pin_timestamp = ? WHERE id = ?').run(nowIso, channelId);
     });
 
+    if (access.isGuild && access.channel.guild_id) {
+      this.auditLog.record({
+        guild_id: access.channel.guild_id,
+        actor_id: userId,
+        action_type: AuditLogActionType.MESSAGE_PIN,
+        target_id: row.author_id,
+        target_type: 'user',
+        options: { channel_id: channelId, message_id: messageId },
+        reason: options.reason ?? null,
+      });
+    }
+
     const updated = this.getMessageRowOrThrow(channelId, messageId);
     this.bus?.emit('CHANNEL_PINS_UPDATE', {
       channel_id: channelId,
@@ -1510,7 +1565,7 @@ export class MessageService {
   }
 
   /** Unpins a message in a channel (requires `PIN_MESSAGES` in guild channels). */
-  unpinMessage(userId: string, channelId: string, messageId: string): void {
+  unpinMessage(userId: string, channelId: string, messageId: string, options: { reason?: string | null } = {}): void {
     const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
     assertThreadMutable(access);
     if (access.isGuild && !access.isOwner && !hasPermission(access.permissions, PermissionBits.PIN_MESSAGES)) {
@@ -1521,6 +1576,18 @@ export class MessageService {
     if (!row.pinned) return;
 
     this.db.sqlite.query('UPDATE messages SET pinned = 0 WHERE id = ? AND channel_id = ?').run(messageId, channelId);
+
+    if (access.isGuild && access.channel.guild_id) {
+      this.auditLog.record({
+        guild_id: access.channel.guild_id,
+        actor_id: userId,
+        action_type: AuditLogActionType.MESSAGE_UNPIN,
+        target_id: row.author_id,
+        target_type: 'user',
+        options: { channel_id: channelId, message_id: messageId },
+        reason: options.reason ?? null,
+      });
+    }
 
     const updated = this.getMessageRowOrThrow(channelId, messageId);
     this.bus?.emit('CHANNEL_PINS_UPDATE', {

@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto';
 import type { UserPartialResponse } from '../auth/AuthService';
 import {
   APIErrorCodes,
+  AuditLogActionType,
   ChannelFlags,
   ChannelOverwriteTypes,
   ChannelTypes,
@@ -55,12 +56,17 @@ import {
   type ThreadActor,
   type ThreadActorContext,
 } from '../permissions/Permissions';
+import type { AttachmentService } from '../media/AttachmentService';
+import { AuditLogService, computeAuditLogChanges } from '../moderation/AuditLogService';
+import { ModerationService } from '../moderation/ModerationService';
 import type { EventBus } from '../runtime/EventBus';
 
 export interface GuildServiceDeps {
   db: AppDatabase;
   snowflakes: SnowflakeGenerator;
   bus?: EventBus;
+  auditLogService?: AuditLogService;
+  attachmentService?: AttachmentService;
 }
 
 interface GuildRow {
@@ -292,11 +298,27 @@ export class GuildService {
   private readonly db: AppDatabase;
   private readonly snowflakes: SnowflakeGenerator;
   private readonly bus?: EventBus;
+  private readonly auditLog: AuditLogService;
+  private readonly moderation: ModerationService;
 
   constructor(deps: GuildServiceDeps) {
     this.db = deps.db;
     this.snowflakes = deps.snowflakes;
     this.bus = deps.bus;
+    this.auditLog =
+      deps.auditLogService ??
+      new AuditLogService({
+        db: deps.db,
+        snowflakes: deps.snowflakes,
+        bus: deps.bus,
+      });
+    this.moderation = new ModerationService({
+      db: deps.db,
+      snowflakes: deps.snowflakes,
+      bus: deps.bus,
+      auditLogService: this.auditLog,
+      attachmentService: deps.attachmentService,
+    });
   }
 
   private getUserOrThrow(userId: string): UserRow {
@@ -836,9 +858,23 @@ export class GuildService {
       explicit_content_filter?: number;
       default_message_notifications?: number;
     },
+    auditLogReason?: string | null,
   ): Record<string, unknown> {
     const guild = this.assertGuildMember(guildId, userId);
     assertPermission(this.db, guildId, null, userId, PermissionBits.MANAGE_GUILD);
+
+    const beforeSnapshot: Record<string, unknown> = {
+      name: guild.name,
+      description: guild.description,
+      system_channel_id: guild.system_channel_id,
+      system_channel_flags: guild.system_channel_flags,
+      rules_channel_id: guild.rules_channel_id,
+      afk_channel_id: guild.afk_channel_id,
+      afk_timeout: guild.afk_timeout,
+      verification_level: guild.verification_level,
+      explicit_content_filter: guild.explicit_content_filter,
+      default_message_notifications: guild.default_message_notifications,
+    };
 
     const nextName = input.name !== undefined ? input.name.trim() : guild.name;
     const nextDescription = input.description !== undefined ? input.description : guild.description;
@@ -882,6 +918,31 @@ export class GuildService {
       );
 
     const updated = this.getGuildOrThrow(guildId);
+    const afterSnapshot: Record<string, unknown> = {
+      name: updated.name,
+      description: updated.description,
+      system_channel_id: updated.system_channel_id,
+      system_channel_flags: updated.system_channel_flags,
+      rules_channel_id: updated.rules_channel_id,
+      afk_channel_id: updated.afk_channel_id,
+      afk_timeout: updated.afk_timeout,
+      verification_level: updated.verification_level,
+      explicit_content_filter: updated.explicit_content_filter,
+      default_message_notifications: updated.default_message_notifications,
+    };
+    const changes = computeAuditLogChanges(beforeSnapshot, afterSnapshot);
+    if (changes.length > 0) {
+      this.auditLog.record({
+        guild_id: guildId,
+        actor_id: userId,
+        action_type: AuditLogActionType.GUILD_UPDATE,
+        target_id: guildId,
+        target_type: 'guild',
+        changes,
+        reason: auditLogReason ?? null,
+      });
+    }
+
     const payload = this.serializeGuild(updated, userId, { includeDetails: true });
     this.bus?.emit('GUILD_UPDATE', payload as { id: string; [key: string]: unknown });
     return payload;
@@ -932,6 +993,7 @@ export class GuildService {
       hoist?: boolean;
       mentionable?: boolean;
     },
+    auditLogReason?: string | null,
   ): Record<string, unknown> {
     const guild = this.assertGuildMember(guildId, userId);
     const basePerms = assertPermission(this.db, guildId, null, userId, PermissionBits.MANAGE_ROLES);
@@ -976,6 +1038,21 @@ export class GuildService {
 
     const role = this.db.sqlite.query('SELECT * FROM roles WHERE id = ?').get(roleId) as RoleRow;
     const payload = this.serializeRole(role);
+    this.auditLog.record({
+      guild_id: guildId,
+      actor_id: userId,
+      action_type: AuditLogActionType.ROLE_CREATE,
+      target_id: roleId,
+      target_type: 'role',
+      changes: computeAuditLogChanges(null, {
+        name: role.name,
+        color: role.color,
+        permissions: role.permissions,
+        hoist: Boolean(role.hoist),
+        mentionable: Boolean(role.mentionable),
+      }),
+      reason: auditLogReason ?? null,
+    });
     this.bus?.emit('GUILD_ROLE_CREATE', { guild_id: guildId, role: payload });
     return payload;
   }
@@ -992,6 +1069,7 @@ export class GuildService {
       mentionable?: boolean;
       position?: number;
     },
+    auditLogReason?: string | null,
   ): Record<string, unknown> {
     const guild = this.assertGuildMember(guildId, userId);
     const basePerms = assertPermission(this.db, guildId, null, userId, PermissionBits.MANAGE_ROLES);
@@ -1024,6 +1102,15 @@ export class GuildService {
       nextPermissions = requested.toString();
     }
 
+    const prevSnapshot: Record<string, unknown> = {
+      name: role.name,
+      color: role.color,
+      permissions: role.permissions,
+      hoist: Boolean(role.hoist),
+      mentionable: Boolean(role.mentionable),
+      position: role.position,
+    };
+
     this.db.sqlite
       .query(
         `UPDATE roles
@@ -1043,11 +1130,30 @@ export class GuildService {
 
     const updated = this.db.sqlite.query('SELECT * FROM roles WHERE id = ?').get(roleId) as RoleRow;
     const payload = this.serializeRole(updated);
+    const changes = computeAuditLogChanges(prevSnapshot, {
+      name: updated.name,
+      color: updated.color,
+      permissions: updated.permissions,
+      hoist: Boolean(updated.hoist),
+      mentionable: Boolean(updated.mentionable),
+      position: updated.position,
+    });
+    if (changes.length > 0) {
+      this.auditLog.record({
+        guild_id: guildId,
+        actor_id: userId,
+        action_type: AuditLogActionType.ROLE_UPDATE,
+        target_id: roleId,
+        target_type: 'role',
+        changes,
+        reason: auditLogReason ?? null,
+      });
+    }
     this.bus?.emit('GUILD_ROLE_UPDATE', { guild_id: guildId, role: payload });
     return payload;
   }
 
-  deleteRole(userId: string, guildId: string, roleId: string): void {
+  deleteRole(userId: string, guildId: string, roleId: string, auditLogReason?: string | null): void {
     const guild = this.assertGuildMember(guildId, userId);
     assertPermission(this.db, guildId, null, userId, PermissionBits.MANAGE_ROLES);
     if (roleId === guildId) {
@@ -1063,6 +1169,24 @@ export class GuildService {
       throw new MissingPermissionsError();
     }
     this.db.sqlite.query('DELETE FROM roles WHERE id = ? AND guild_id = ?').run(roleId, guildId);
+    this.auditLog.record({
+      guild_id: guildId,
+      actor_id: userId,
+      action_type: AuditLogActionType.ROLE_DELETE,
+      target_id: roleId,
+      target_type: 'role',
+      changes: computeAuditLogChanges(
+        {
+          name: role.name,
+          color: role.color,
+          permissions: role.permissions,
+          hoist: Boolean(role.hoist),
+          mentionable: Boolean(role.mentionable),
+        },
+        null,
+      ),
+      reason: auditLogReason ?? null,
+    });
     this.bus?.emit('GUILD_ROLE_DELETE', { guild_id: guildId, role_id: roleId });
   }
 
@@ -1115,11 +1239,29 @@ export class GuildService {
     return this.serializeMember(guildId, memberRow, userRow);
   }
 
-  addMemberRole(userId: string, guildId: string, targetUserId: string, roleId: string): void {
+  addMemberRole(
+    userId: string,
+    guildId: string,
+    targetUserId: string,
+    roleId: string,
+    auditLogReason?: string | null,
+  ): void {
     const member = this.validateRoleAssignment(userId, guildId, targetUserId, roleId);
-    this.db.sqlite
+    const res = this.db.sqlite
       .query('INSERT OR IGNORE INTO member_roles (guild_id, user_id, role_id) VALUES (?, ?, ?)')
       .run(guildId, targetUserId, roleId);
+    if (res.changes > 0) {
+      const role = this.db.sqlite.query('SELECT name FROM roles WHERE id = ?').get(roleId) as { name: string } | null;
+      this.auditLog.record({
+        guild_id: guildId,
+        actor_id: userId,
+        action_type: AuditLogActionType.MEMBER_ROLE_UPDATE,
+        target_id: targetUserId,
+        target_type: 'user',
+        changes: [{ key: '$add', new_value: [{ id: roleId, name: role?.name ?? '' }] }],
+        reason: auditLogReason ?? null,
+      });
+    }
     const user = this.getUserOrThrow(targetUserId);
     this.bus?.emit('GUILD_MEMBER_UPDATE', {
       guild_id: guildId,
@@ -1127,11 +1269,29 @@ export class GuildService {
     } as { guild_id: string; user: Record<string, unknown>; [key: string]: unknown });
   }
 
-  removeMemberRole(userId: string, guildId: string, targetUserId: string, roleId: string): void {
+  removeMemberRole(
+    userId: string,
+    guildId: string,
+    targetUserId: string,
+    roleId: string,
+    auditLogReason?: string | null,
+  ): void {
     const member = this.validateRoleAssignment(userId, guildId, targetUserId, roleId);
-    this.db.sqlite
+    const res = this.db.sqlite
       .query('DELETE FROM member_roles WHERE guild_id = ? AND user_id = ? AND role_id = ?')
       .run(guildId, targetUserId, roleId);
+    if (res.changes > 0) {
+      const role = this.db.sqlite.query('SELECT name FROM roles WHERE id = ?').get(roleId) as { name: string } | null;
+      this.auditLog.record({
+        guild_id: guildId,
+        actor_id: userId,
+        action_type: AuditLogActionType.MEMBER_ROLE_UPDATE,
+        target_id: targetUserId,
+        target_type: 'user',
+        changes: [{ key: '$remove', new_value: [{ id: roleId, name: role?.name ?? '' }] }],
+        reason: auditLogReason ?? null,
+      });
+    }
     const user = this.getUserOrThrow(targetUserId);
     this.bus?.emit('GUILD_MEMBER_UPDATE', {
       guild_id: guildId,
@@ -1139,77 +1299,27 @@ export class GuildService {
     } as { guild_id: string; user: Record<string, unknown>; [key: string]: unknown });
   }
 
-  kickMember(userId: string, guildId: string, targetUserId: string): void {
-    const guild = this.assertGuildMember(guildId, userId);
-    assertPermission(this.db, guildId, null, userId, PermissionBits.KICK_MEMBERS);
-    if (targetUserId === guild.owner_id) {
-      throw new MissingPermissionsError('Cannot kick the guild owner');
-    }
-    if (
-      guild.owner_id !== userId &&
-      this.getHighestRolePosition(guildId, targetUserId) >= this.getHighestRolePosition(guildId, userId)
-    ) {
-      throw new MissingPermissionsError();
-    }
-    const member = this.db.sqlite
-      .query('SELECT * FROM guild_members WHERE guild_id = ? AND user_id = ?')
-      .get(guildId, targetUserId) as GuildMemberRow | null;
-    if (!member) {
-      throw new NotFoundError({ code: APIErrorCodes.UNKNOWN_MEMBER, message: 'Unknown member' });
-    }
-    const user = this.getUserOrThrow(targetUserId);
-    this.db.sqlite.query('DELETE FROM guild_members WHERE guild_id = ? AND user_id = ?').run(guildId, targetUserId);
-    this.bus?.emit('GUILD_MEMBER_REMOVE', {
-      guild_id: guildId,
-      user: this.toPartialUser(user) as unknown as Record<string, unknown>,
+  kickMember(userId: string, guildId: string, targetUserId: string, auditLogReason?: string | null): void {
+    this.moderation.kickMember(userId, guildId, targetUserId, { reason: auditLogReason });
+  }
+
+  async banMember(
+    userId: string,
+    guildId: string,
+    targetUserId: string,
+    reason?: string | null,
+    options?: { delete_message_seconds?: number; delete_message_days?: number; audit_log_reason?: string | null },
+  ): Promise<void> {
+    await this.moderation.banMember(userId, guildId, targetUserId, {
+      reason,
+      delete_message_seconds: options?.delete_message_seconds,
+      delete_message_days: options?.delete_message_days,
+      audit_log_reason: options?.audit_log_reason,
     });
   }
 
-  banMember(userId: string, guildId: string, targetUserId: string, reason?: string | null): void {
-    const guild = this.assertGuildMember(guildId, userId);
-    assertPermission(this.db, guildId, null, userId, PermissionBits.BAN_MEMBERS);
-    if (targetUserId === guild.owner_id) {
-      throw new MissingPermissionsError('Cannot ban the guild owner');
-    }
-    const targetUser = this.getUserOrThrow(targetUserId);
-    if (
-      guild.owner_id !== userId &&
-      this.getHighestRolePosition(guildId, targetUserId) >= this.getHighestRolePosition(guildId, userId)
-    ) {
-      throw new MissingPermissionsError();
-    }
-
-    const nowIso = new Date().toISOString();
-    this.db.writeTransaction(() => {
-      this.db.sqlite
-        .query(
-          `INSERT OR REPLACE INTO guild_bans (guild_id, user_id, reason, banned_by, created_at)
-           VALUES (?, ?, ?, ?, ?)`,
-        )
-        .run(guildId, targetUserId, reason ?? null, userId, nowIso);
-      this.db.sqlite.query('DELETE FROM guild_members WHERE guild_id = ? AND user_id = ?').run(guildId, targetUserId);
-    });
-
-    const partial = this.toPartialUser(targetUser) as unknown as Record<string, unknown>;
-    this.bus?.emit('GUILD_MEMBER_REMOVE', { guild_id: guildId, user: partial });
-    this.bus?.emit('GUILD_BAN_ADD', { guild_id: guildId, user: partial });
-  }
-
-  unbanMember(userId: string, guildId: string, targetUserId: string): void {
-    this.assertGuildMember(guildId, userId);
-    assertPermission(this.db, guildId, null, userId, PermissionBits.BAN_MEMBERS);
-    const existing = this.db.sqlite
-      .query('SELECT 1 FROM guild_bans WHERE guild_id = ? AND user_id = ?')
-      .get(guildId, targetUserId);
-    if (!existing) {
-      throw new NotFoundError({ code: APIErrorCodes.UNKNOWN_BAN, message: 'Unknown ban' });
-    }
-    const targetUser = this.getUserOrThrow(targetUserId);
-    this.db.sqlite.query('DELETE FROM guild_bans WHERE guild_id = ? AND user_id = ?').run(guildId, targetUserId);
-    this.bus?.emit('GUILD_BAN_REMOVE', {
-      guild_id: guildId,
-      user: this.toPartialUser(targetUser) as unknown as Record<string, unknown>,
-    });
+  unbanMember(userId: string, guildId: string, targetUserId: string, auditLogReason?: string | null): void {
+    this.moderation.unbanMember(userId, guildId, targetUserId, { reason: auditLogReason });
   }
 
   // ======================== INVITES ========================
@@ -1307,6 +1417,7 @@ export class GuildService {
     userId: string,
     channelId: string,
     input: { max_uses?: number | null; max_age?: number | null; temporary?: boolean | null; unique?: boolean | null },
+    auditLogReason?: string | null,
   ): Record<string, unknown> {
     const channel = this.getChannelOrThrow(channelId);
     if (!channel.guild_id) {
@@ -1350,6 +1461,20 @@ export class GuildService {
       );
 
     const row = this.db.sqlite.query('SELECT * FROM invites WHERE code = ?').get(code) as InviteRow;
+    this.auditLog.record({
+      guild_id: channel.guild_id,
+      actor_id: userId,
+      action_type: AuditLogActionType.INVITE_CREATE,
+      target_id: code,
+      target_type: 'invite',
+      options: {
+        channel_id: channel.id,
+        max_age: maxAge,
+        max_uses: maxUses,
+        temporary,
+      },
+      reason: auditLogReason ?? null,
+    });
     return this.serializeInvite(row, true);
   }
 
@@ -1426,7 +1551,7 @@ export class GuildService {
     return rows.map((row) => this.serializeInvite(row, true));
   }
 
-  deleteInvite(userId: string, code: string): void {
+  deleteInvite(userId: string, code: string, auditLogReason?: string | null): void {
     const invite = this.db.sqlite.query('SELECT * FROM invites WHERE code = ?').get(code) as InviteRow | null;
     if (!invite) {
       throw new NotFoundError({ code: APIErrorCodes.UNKNOWN_INVITE, message: 'Unknown invite' });
@@ -1454,6 +1579,21 @@ export class GuildService {
       }
     }
     this.db.sqlite.query('DELETE FROM invites WHERE code = ?').run(code);
+    if (invite.guild_id) {
+      this.auditLog.record({
+        guild_id: invite.guild_id,
+        actor_id: userId,
+        action_type: AuditLogActionType.INVITE_DELETE,
+        target_id: code,
+        target_type: 'invite',
+        options: {
+          ...(invite.channel_id ? { channel_id: invite.channel_id } : {}),
+          ...(invite.inviter_id ? { inviter_id: invite.inviter_id } : {}),
+          uses: invite.uses,
+        },
+        reason: auditLogReason ?? null,
+      });
+    }
   }
 
   // ======================== CHANNELS & OVERWRITES ========================
@@ -1496,6 +1636,7 @@ export class GuildService {
         deny?: string | number;
       }>;
     },
+    auditLogReason?: string | null,
   ): Record<string, unknown> {
     const guild = this.assertGuildMember(guildId, userId);
     const channelType = input.type ?? ChannelTypes.GUILD_TEXT;
@@ -1659,6 +1800,20 @@ export class GuildService {
 
     const created = this.getChannelOrThrow(channelId);
     const payload = this.serializeChannel(created, userId);
+    this.auditLog.record({
+      guild_id: guildId,
+      actor_id: userId,
+      action_type: AuditLogActionType.CHANNEL_CREATE,
+      target_id: channelId,
+      target_type: 'channel',
+      options: { type: channelType },
+      changes: computeAuditLogChanges(null, {
+        name: created.name,
+        type: created.type,
+        nsfw: Boolean(created.nsfw),
+      }),
+      reason: auditLogReason ?? null,
+    });
     this.emitChannelEvent('CHANNEL_CREATE', payload);
     return payload;
   }
@@ -1693,11 +1848,12 @@ export class GuildService {
     userId: string,
     channelId: string,
     input: Record<string, unknown>,
+    auditLogReason?: string | null,
   ): Record<string, unknown> {
     const channel = this.getChannelOrThrow(channelId);
 
     if (THREAD_CHANNEL_TYPES.has(channel.type)) {
-      return this.updateThread(userId, channel, input);
+      return this.updateThread(userId, channel, input, auditLogReason);
     }
 
     if (channel.type === ChannelTypes.GROUP_DM) {
@@ -1780,12 +1936,46 @@ export class GuildService {
       );
 
     const updated = this.getChannelOrThrow(channelId);
+    const changes = computeAuditLogChanges(
+      {
+        name: channel.name,
+        topic: channel.topic,
+        nsfw: Boolean(channel.nsfw),
+        rate_limit_per_user: channel.rate_limit_per_user,
+        position: channel.position,
+        parent_id: channel.parent_id,
+        bitrate: channel.bitrate,
+        user_limit: channel.user_limit,
+      },
+      {
+        name: updated.name,
+        topic: updated.topic,
+        nsfw: Boolean(updated.nsfw),
+        rate_limit_per_user: updated.rate_limit_per_user,
+        position: updated.position,
+        parent_id: updated.parent_id,
+        bitrate: updated.bitrate,
+        user_limit: updated.user_limit,
+      },
+    );
+    if (changes.length > 0) {
+      this.auditLog.record({
+        guild_id: channel.guild_id,
+        actor_id: userId,
+        action_type: AuditLogActionType.CHANNEL_UPDATE,
+        target_id: channelId,
+        target_type: 'channel',
+        options: { type: channel.type },
+        changes,
+        reason: auditLogReason ?? null,
+      });
+    }
     const payload = this.serializeChannel(updated, userId);
     this.emitChannelEvent('CHANNEL_UPDATE', payload);
     return payload;
   }
 
-  deleteChannel(userId: string, channelId: string): void {
+  deleteChannel(userId: string, channelId: string, auditLogReason?: string | null): void {
     const channel = this.getChannelOrThrow(channelId);
 
     if (channel.type === ChannelTypes.DM) {
@@ -1819,6 +2009,15 @@ export class GuildService {
             .run(~ServerMessageFlags.HAS_THREAD, channel.starter_message_id);
         }
         this.db.sqlite.query('DELETE FROM channels WHERE id = ?').run(channel.id);
+      });
+      this.auditLog.record({
+        guild_id: channel.guild_id,
+        actor_id: userId,
+        action_type: AuditLogActionType.THREAD_DELETE,
+        target_id: channel.id,
+        target_type: 'thread',
+        changes: computeAuditLogChanges({ name: channel.name, type: channel.type }, null),
+        reason: auditLogReason ?? null,
       });
       this.bus?.emit('THREAD_DELETE', {
         id: channel.id,
@@ -1871,6 +2070,16 @@ export class GuildService {
         parent_id: thread.parent_id,
       });
     }
+    this.auditLog.record({
+      guild_id: channel.guild_id,
+      actor_id: userId,
+      action_type: AuditLogActionType.CHANNEL_DELETE,
+      target_id: channel.id,
+      target_type: 'channel',
+      options: { type: channel.type },
+      changes: computeAuditLogChanges({ name: channel.name, type: channel.type }, null),
+      reason: auditLogReason ?? null,
+    });
     this.bus?.emit('CHANNEL_DELETE', {
       id: channel.id,
       type: channel.type,
@@ -1883,6 +2092,7 @@ export class GuildService {
     channelId: string,
     overwriteId: string,
     input: { type: number; allow?: string | number; deny?: string | number },
+    auditLogReason?: string | null,
   ): void {
     const channel = this.getChannelOrThrow(channelId);
     if (!channel.guild_id || THREAD_CHANNEL_TYPES.has(channel.type)) {
@@ -1915,20 +2125,58 @@ export class GuildService {
       )
       .run(channelId, overwriteId, overwriteType, allowBits.toString(), denyBits.toString());
 
+    const changes = computeAuditLogChanges(
+      existing ? { allow: existing.allow, deny: existing.deny } : null,
+      { allow: allowBits.toString(), deny: denyBits.toString() },
+    );
+    this.auditLog.record({
+      guild_id: channel.guild_id,
+      actor_id: userId,
+      action_type: existing
+        ? AuditLogActionType.CHANNEL_OVERWRITE_UPDATE
+        : AuditLogActionType.CHANNEL_OVERWRITE_CREATE,
+      target_id: overwriteId,
+      target_type: overwriteType === ChannelOverwriteTypes.MEMBER ? 'member' : 'role',
+      options: { id: overwriteId, channel_id: channelId, type: overwriteType },
+      changes: changes.length > 0 ? changes : null,
+      reason: auditLogReason ?? null,
+    });
+
     const updated = this.getChannelOrThrow(channelId);
     const payload = this.serializeChannel(updated, userId);
     this.emitChannelEvent('CHANNEL_UPDATE', payload);
   }
 
-  deleteChannelPermissionOverwrite(userId: string, channelId: string, overwriteId: string): void {
+  deleteChannelPermissionOverwrite(
+    userId: string,
+    channelId: string,
+    overwriteId: string,
+    auditLogReason?: string | null,
+  ): void {
     const channel = this.getChannelOrThrow(channelId);
     if (!channel.guild_id || THREAD_CHANNEL_TYPES.has(channel.type)) {
       throw new BadRequestError({ code: APIErrorCodes.INVALID_CHANNEL_TYPE });
     }
     assertPermission(this.db, channel.guild_id, channel.id, userId, PermissionBits.MANAGE_ROLES);
+    const existing = this.db.sqlite
+      .query('SELECT type, allow, deny FROM channel_overwrites WHERE channel_id = ? AND target_id = ?')
+      .get(channelId, overwriteId) as { type: number; allow: string; deny: string } | null;
     this.db.sqlite
       .query('DELETE FROM channel_overwrites WHERE channel_id = ? AND target_id = ?')
       .run(channelId, overwriteId);
+
+    if (existing) {
+      this.auditLog.record({
+        guild_id: channel.guild_id,
+        actor_id: userId,
+        action_type: AuditLogActionType.CHANNEL_OVERWRITE_DELETE,
+        target_id: overwriteId,
+        target_type: existing.type === ChannelOverwriteTypes.MEMBER ? 'member' : 'role',
+        options: { id: overwriteId, channel_id: channelId, type: existing.type },
+        changes: computeAuditLogChanges({ allow: existing.allow, deny: existing.deny }, null),
+        reason: auditLogReason ?? null,
+      });
+    }
 
     const updated = this.getChannelOrThrow(channelId);
     const payload = this.serializeChannel(updated, userId);
@@ -2096,6 +2344,7 @@ export class GuildService {
     channelId: string,
     messageId: string,
     input: { name: string; auto_archive_duration?: number; rate_limit_per_user?: number },
+    auditLogReason?: string | null,
   ): Record<string, unknown> {
     const parent = this.getChannelOrThrow(channelId);
     if (!parent.guild_id || !TEXT_THREAD_PARENT_CHANNEL_TYPES.has(parent.type)) {
@@ -2178,6 +2427,15 @@ export class GuildService {
 
     const threadRow = this.getChannelOrThrow(messageId);
     const eventPayload = this.serializeChannel(threadRow);
+    this.auditLog.record({
+      guild_id: parent.guild_id,
+      actor_id: userId,
+      action_type: AuditLogActionType.THREAD_CREATE,
+      target_id: threadRow.id,
+      target_type: 'thread',
+      options: { channel_id: parent.id, type: threadRow.type },
+      reason: auditLogReason ?? null,
+    });
     this.emitThreadEvent('THREAD_CREATE', eventPayload, { newly_created: true });
 
     const updatedSource = this.db.sqlite.query('SELECT * FROM messages WHERE id = ?').get(messageId) as MessageRow;
@@ -2201,6 +2459,7 @@ export class GuildService {
       applied_tags?: string[];
       message?: { content?: string; embeds?: unknown[] };
     },
+    auditLogReason?: string | null,
   ): Record<string, unknown> {
     const parent = this.getChannelOrThrow(channelId);
     if (!parent.guild_id || !THREAD_PARENT_CHANNEL_TYPES.has(parent.type)) {
@@ -2296,6 +2555,15 @@ export class GuildService {
       const threadEventPayload = this.serializeChannel(threadRow);
       const messagePayload = this.serializeMessage(messageRow);
 
+      this.auditLog.record({
+        guild_id: parent.guild_id,
+        actor_id: userId,
+        action_type: AuditLogActionType.THREAD_CREATE,
+        target_id: threadId,
+        target_type: 'thread',
+        options: { channel_id: parent.id, type: threadRow.type },
+        reason: auditLogReason ?? null,
+      });
       this.emitThreadEvent('THREAD_CREATE', threadEventPayload, { newly_created: true });
       this.bus?.emit('MESSAGE_CREATE', messagePayload as unknown as { id: string; channel_id: string; guild_id: string | null; content: string; [key: string]: unknown });
 
@@ -2347,6 +2615,15 @@ export class GuildService {
     });
 
     const threadRow = this.getChannelOrThrow(threadId);
+    this.auditLog.record({
+      guild_id: parent.guild_id,
+      actor_id: userId,
+      action_type: AuditLogActionType.THREAD_CREATE,
+      target_id: threadId,
+      target_type: 'thread',
+      options: { channel_id: parent.id, type: threadRow.type },
+      reason: auditLogReason ?? null,
+    });
     this.emitThreadEvent('THREAD_CREATE', this.serializeChannel(threadRow), { newly_created: true });
     return this.serializeChannel(threadRow, userId);
   }
@@ -2355,6 +2632,7 @@ export class GuildService {
     userId: string,
     thread: ChannelRow,
     input: Record<string, unknown>,
+    auditLogReason?: string | null,
   ): Record<string, unknown> {
     if (!thread.guild_id || !thread.parent_id) {
       throw new NotFoundError({ code: APIErrorCodes.UNKNOWN_CHANNEL });
@@ -2471,6 +2749,33 @@ export class GuildService {
       .run(nextName, nextSlowmode, nextFlags, JSON.stringify(nextMeta), nextAppliedTagsJson, thread.id);
 
     const updated = this.getChannelOrThrow(thread.id);
+    const changes = computeAuditLogChanges(
+      {
+        name: thread.name,
+        rate_limit_per_user: thread.rate_limit_per_user,
+        archived: currentMeta.archived,
+        locked: currentMeta.locked,
+        auto_archive_duration: currentMeta.auto_archive_duration,
+      },
+      {
+        name: updated.name,
+        rate_limit_per_user: updated.rate_limit_per_user,
+        archived: nextMeta.archived,
+        locked: nextMeta.locked,
+        auto_archive_duration: nextMeta.auto_archive_duration,
+      },
+    );
+    if (changes.length > 0) {
+      this.auditLog.record({
+        guild_id: thread.guild_id,
+        actor_id: userId,
+        action_type: AuditLogActionType.THREAD_UPDATE,
+        target_id: thread.id,
+        target_type: 'thread',
+        changes,
+        reason: auditLogReason ?? null,
+      });
+    }
     this.emitThreadEvent('THREAD_UPDATE', this.serializeChannel(updated));
     return this.serializeChannel(updated, userId);
   }

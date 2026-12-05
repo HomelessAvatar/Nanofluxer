@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { type AppEnv, requireAuth } from '../auth/AuthMiddleware';
 import { APIErrorCodes } from '../core/Constants';
 import { BadRequestError, ValidationError } from '../core/Errors';
+import { parseAuditLogReasonHeader } from '../moderation/AuditLogService';
 import type { MessageService } from './MessageService';
 
 const SnowflakeSchema = z.string().regex(/^\d+$/, 'Invalid snowflake ID');
@@ -234,8 +235,9 @@ export function MessageController(app: Hono<AppEnv>, deps: MessageControllerDeps
   app.post('/channels/:channel_id/messages/bulk-delete', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
+    const reason = parseAuditLogReasonHeader(ctx.req.header('X-Audit-Log-Reason'));
     const body = await parseJson(ctx, BulkDeleteSchema);
-    await messageService.bulkDeleteMessages(user.id, channelId, body.message_ids);
+    await messageService.bulkDeleteMessages(user.id, channelId, body.message_ids, { reason });
     return ctx.body(null, 204);
   });
 
@@ -243,7 +245,8 @@ export function MessageController(app: Hono<AppEnv>, deps: MessageControllerDeps
     const user = ctx.get('user')!;
     const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
     const messageId = requireSnowflakeParam(ctx.req.param('message_id'), 'message_id');
-    await messageService.deleteMessage(user.id, channelId, messageId);
+    const reason = parseAuditLogReasonHeader(ctx.req.header('X-Audit-Log-Reason'));
+    await messageService.deleteMessage(user.id, channelId, messageId, { reason });
     return ctx.body(null, 204);
   });
 
@@ -272,7 +275,8 @@ export function MessageController(app: Hono<AppEnv>, deps: MessageControllerDeps
     const user = ctx.get('user')!;
     const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
     const messageId = requireSnowflakeParam(ctx.req.param('message_id'), 'message_id');
-    messageService.pinMessage(user.id, channelId, messageId);
+    const reason = parseAuditLogReasonHeader(ctx.req.header('X-Audit-Log-Reason'));
+    messageService.pinMessage(user.id, channelId, messageId, { reason });
     return ctx.body(null, 204);
   });
 
@@ -280,7 +284,8 @@ export function MessageController(app: Hono<AppEnv>, deps: MessageControllerDeps
     const user = ctx.get('user')!;
     const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
     const messageId = requireSnowflakeParam(ctx.req.param('message_id'), 'message_id');
-    messageService.unpinMessage(user.id, channelId, messageId);
+    const reason = parseAuditLogReasonHeader(ctx.req.header('X-Audit-Log-Reason'));
+    messageService.unpinMessage(user.id, channelId, messageId, { reason });
     return ctx.body(null, 204);
   });
 

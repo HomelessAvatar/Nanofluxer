@@ -23,6 +23,9 @@ import { AttachmentController } from './media/AttachmentController';
 import { AttachmentService } from './media/AttachmentService';
 import { MessageController } from './message/MessageController';
 import { MessageService } from './message/MessageService';
+import { AuditLogService } from './moderation/AuditLogService';
+import { ModerationController } from './moderation/ModerationController';
+import { ModerationService } from './moderation/ModerationService';
 import type { EphemeralStore } from './runtime/EphemeralStore';
 import type { EventBus } from './runtime/EventBus';
 import { SearchController } from './search/SearchController';
@@ -47,6 +50,8 @@ export interface HttpAppDeps {
   messageService?: MessageService;
   searchService?: SearchService;
   liveKitService?: LiveKitService;
+  auditLogService?: AuditLogService;
+  moderationService?: ModerationService;
   ssoProvider?: SsoProviderHook;
   pushConfigProvider?: PushConfigProviderHook;
   registerRoutes?: (
@@ -59,6 +64,8 @@ export interface HttpAppDeps {
       messageService: MessageService;
       searchService: SearchService;
       liveKitService: LiveKitService;
+      auditLogService: AuditLogService;
+      moderationService: ModerationService;
     },
   ) => void;
 }
@@ -85,13 +92,6 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
       authService,
     });
 
-  const guildService =
-    deps.guildService ??
-    new GuildService({
-      db: deps.db,
-      snowflakes: deps.snowflakes,
-      bus: deps.bus,
-    });
   const storageDriver = deps.storageDriver ?? new LocalStorageDriver(deps.config.media.dataDir);
   const attachmentService =
     deps.attachmentService ??
@@ -101,6 +101,32 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
       snowflakes: deps.snowflakes,
       storage: storageDriver,
     });
+  const auditLogService =
+    deps.auditLogService ??
+    new AuditLogService({
+      db: deps.db,
+      snowflakes: deps.snowflakes,
+      bus: deps.bus,
+    });
+  const moderationService =
+    deps.moderationService ??
+    new ModerationService({
+      db: deps.db,
+      snowflakes: deps.snowflakes,
+      bus: deps.bus,
+      auditLogService,
+      attachmentService,
+      store: deps.store,
+    });
+  const guildService =
+    deps.guildService ??
+    new GuildService({
+      db: deps.db,
+      snowflakes: deps.snowflakes,
+      bus: deps.bus,
+      auditLogService,
+      attachmentService,
+    });
   const messageService =
     deps.messageService ??
     new MessageService({
@@ -109,6 +135,7 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
       store: deps.store,
       bus: deps.bus,
       attachmentService,
+      auditLogService,
     });
   const searchService =
     deps.searchService ??
@@ -161,6 +188,7 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
   AuthController(routes, { authService, oidcService, config: deps.config });
   GatewayController(routes, { config: deps.config, db: deps.db });
   GuildController(routes, { guildService });
+  ModerationController(routes, { moderationService, auditLogService });
   AttachmentController(routes, { attachmentService, config: deps.config });
   MessageController(routes, { messageService });
   SearchController(routes, { searchService });
@@ -173,6 +201,8 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
     messageService,
     searchService,
     liveKitService,
+    auditLogService,
+    moderationService,
   });
 
   const app = new Hono<AppEnv>({ strict: true });
