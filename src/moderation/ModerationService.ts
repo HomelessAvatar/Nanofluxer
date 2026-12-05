@@ -623,6 +623,7 @@ export class ModerationService {
 
     const previousRoleIds = this.getMemberRoleIds(guildId, targetUserId);
     let nextRoleIds: string[] | null = null;
+    let roleMap: Map<string, RoleRow> | null = null;
     if (input.roles !== undefined) {
       assertPermission(this.db, guildId, null, actorId, PermissionBits.MANAGE_ROLES);
       if (!isSelf) {
@@ -633,7 +634,7 @@ export class ModerationService {
       const guildRoles = this.db.sqlite
         .query('SELECT id, guild_id, name, position FROM roles WHERE guild_id = ?')
         .all(guildId) as RoleRow[];
-      const roleMap = new Map(guildRoles.map((r) => [r.id, r]));
+      roleMap = new Map(guildRoles.map((r) => [r.id, r]));
 
       for (const roleId of requested) {
         const role = roleMap.get(roleId);
@@ -724,19 +725,27 @@ export class ModerationService {
     if (nextRoleIds !== null) {
       const prevSet = new Set(previousRoleIds);
       const nextSet = new Set(nextRoleIds);
-      const rolesDiffer =
-        prevSet.size !== nextSet.size || [...prevSet].some((id) => !nextSet.has(id));
-      if (rolesDiffer) {
+      const addedRoles = nextRoleIds
+        .filter((id) => !prevSet.has(id))
+        .map((id) => ({ id, name: roleMap?.get(id)?.name ?? '' }));
+      const removedRoles = previousRoleIds
+        .filter((id) => !nextSet.has(id))
+        .map((id) => ({ id, name: roleMap?.get(id)?.name ?? '' }));
+      if (addedRoles.length > 0 || removedRoles.length > 0) {
+        const roleChanges: Array<{ key: string; new_value: Array<{ id: string; name: string }> }> = [];
+        if (addedRoles.length > 0) {
+          roleChanges.push({ key: '$add', new_value: addedRoles });
+        }
+        if (removedRoles.length > 0) {
+          roleChanges.push({ key: '$remove', new_value: removedRoles });
+        }
         this.auditLog.record({
           guild_id: guildId,
           actor_id: actorId,
           action_type: AuditLogActionType.MEMBER_ROLE_UPDATE,
           target_id: targetUserId,
           target_type: 'user',
-          changes: computeAuditLogChanges(
-            { roles: previousRoleIds },
-            { roles: nextRoleIds },
-          ),
+          changes: roleChanges,
           reason: options.reason ?? null,
         });
       }

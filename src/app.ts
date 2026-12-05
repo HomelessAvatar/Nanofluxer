@@ -126,6 +126,7 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
       bus: deps.bus,
       auditLogService,
       attachmentService,
+      store: deps.store,
     });
   const messageService =
     deps.messageService ??

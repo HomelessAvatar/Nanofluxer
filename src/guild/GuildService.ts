@@ -59,6 +59,7 @@ import {
 import type { AttachmentService } from '../media/AttachmentService';
 import { AuditLogService, computeAuditLogChanges } from '../moderation/AuditLogService';
 import { ModerationService } from '../moderation/ModerationService';
+import type { EphemeralStore } from '../runtime/EphemeralStore';
 import type { EventBus } from '../runtime/EventBus';
 
 export interface GuildServiceDeps {
@@ -67,6 +68,7 @@ export interface GuildServiceDeps {
   bus?: EventBus;
   auditLogService?: AuditLogService;
   attachmentService?: AttachmentService;
+  store?: EphemeralStore;
 }
 
 interface GuildRow {
@@ -318,6 +320,7 @@ export class GuildService {
       bus: deps.bus,
       auditLogService: this.auditLog,
       attachmentService: deps.attachmentService,
+      store: deps.store,
     });
   }
 
