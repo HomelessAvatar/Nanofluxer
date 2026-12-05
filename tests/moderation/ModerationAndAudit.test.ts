@@ -11,12 +11,10 @@ import {
   AuditLogActionType,
   ChannelTypes,
   GatewayErrorCodes,
-  GatewayOpcodes,
   PermissionBits,
 } from '../../src/core/Constants';
 import { SnowflakeGenerator } from '../../src/core/Snowflake';
 import { openDatabase, type AppDatabase } from '../../src/db/Database';
-import { GatewayServer, type GatewaySocketData } from '../../src/gateway/GatewayServer';
 import { EphemeralStore } from '../../src/runtime/EphemeralStore';
 import { EventBus, type DomainEvent } from '../../src/runtime/EventBus';
 import { LocalStorageDriver } from '../../src/storage/LocalStorageDriver';
@@ -667,5 +665,127 @@ describe('Advanced Moderation & Audit Logs', () => {
     expect(
       db.sqlite.query('SELECT 1 FROM guild_members WHERE guild_id = ? AND user_id = ?').get(guild.id, member.userId),
     ).toBeNull();
+  });
+
+  test('guild/channel deletion cleans up attachment files on disk and kick/ban/leave clean up thread_members & member_count', async () => {
+    const { app, db, snowflakes, storage } = createHarness();
+    const owner = await registerUser(app, 'td_owner');
+    const member1 = await registerUser(app, 'td_m1');
+    const member2 = await registerUser(app, 'td_m2');
+
+    const guildRes = await app.request('/v1/guilds', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ name: 'Teardown Guild' }),
+    });
+    const guild = (await guildRes.json()) as { id: string; channels: Array<{ id: string; type: number }> };
+    const textChId = guild.channels.find((c) => c.type === ChannelTypes.GUILD_TEXT)!.id;
+
+    // Add member1 & member2 via invite
+    const invRes = await app.request(`/v1/channels/${textChId}/invites`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({}),
+    });
+    const inv = (await invRes.json()) as { code: string };
+    await app.request(`/v1/invites/${inv.code}`, { method: 'POST', headers: { Authorization: member1.token } });
+    await app.request(`/v1/invites/${inv.code}`, { method: 'POST', headers: { Authorization: member2.token } });
+
+    // Create a thread and add member1 + member2
+    const threadRes = await app.request(`/v1/channels/${textChId}/threads`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ name: 't1', type: ChannelTypes.PUBLIC_THREAD }),
+    });
+    expect(threadRes.status).toBe(201);
+    const thread = (await threadRes.json()) as { id: string };
+    await app.request(`/v1/channels/${thread.id}/thread-members/@me`, {
+      method: 'PUT',
+      headers: { Authorization: member1.token },
+    });
+    await app.request(`/v1/channels/${thread.id}/thread-members/@me`, {
+      method: 'PUT',
+      headers: { Authorization: member2.token },
+    });
+
+    // Kick member1 -> thread_members row removed & member_count decremented
+    const kickRes = await app.request(`/v1/guilds/${guild.id}/members/${member1.userId}`, {
+      method: 'DELETE',
+      headers: { Authorization: owner.token },
+    });
+    expect(kickRes.status).toBe(204);
+    expect(
+      db.sqlite
+        .query('SELECT 1 FROM thread_members WHERE thread_id = ? AND user_id = ?')
+        .get(thread.id, member1.userId),
+    ).toBeNull();
+    const afterKickCount = db.sqlite
+      .query('SELECT member_count FROM channels WHERE id = ?')
+      .get(thread.id) as { member_count: number };
+    expect(afterKickCount.member_count).toBe(2); // owner + member2
+
+    // member2 leaves guild -> thread_members row removed & member_count decremented
+    const leaveRes = await app.request(`/v1/users/@me/guilds/${guild.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: member2.token },
+    });
+    expect(leaveRes.status).toBe(204);
+    expect(
+      db.sqlite
+        .query('SELECT 1 FROM thread_members WHERE thread_id = ? AND user_id = ?')
+        .get(thread.id, member2.userId),
+    ).toBeNull();
+    const afterLeaveCount = db.sqlite
+      .query('SELECT member_count FROM channels WHERE id = ?')
+      .get(thread.id) as { member_count: number };
+    expect(afterLeaveCount.member_count).toBe(1); // owner only
+
+    // Create extra channel with attachment, delete channel -> attachment file deleted from disk
+    const ch2Res = await app.request(`/v1/guilds/${guild.id}/channels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ name: 'files', type: ChannelTypes.GUILD_TEXT }),
+    });
+    const ch2 = (await ch2Res.json()) as { id: string };
+    const ch2Key = `att/${snowflakes.generateString()}/file.bin`;
+    await storage.writeStream(ch2Key, new Blob([new Uint8Array([9, 8, 7])]).stream(), { maxBytes: 1024 });
+    expect(await storage.statObject(ch2Key)).not.toBeNull();
+    const mCh2 = snowflakes.generateString();
+    db.sqlite
+      .query("INSERT INTO messages (id, channel_id, guild_id, author_id, content) VALUES (?, ?, ?, ?, 'f')")
+      .run(mCh2, ch2.id, guild.id, owner.userId);
+    db.sqlite
+      .query(
+        "INSERT INTO attachments (id, message_id, channel_id, filename, size, content_type, storage_key) VALUES (?, ?, ?, 'file.bin', 3, 'application/octet-stream', ?)",
+      )
+      .run(snowflakes.generateString(), mCh2, ch2.id, ch2Key);
+
+    const delChRes = await app.request(`/v1/channels/${ch2.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: owner.token },
+    });
+    expect(delChRes.status).toBe(204);
+    expect(await storage.statObject(ch2Key)).toBeNull();
+
+    // Put attachment in remaining text channel and delete guild -> attachment file deleted from disk
+    const guildKey = `att/${snowflakes.generateString()}/guild.bin`;
+    await storage.writeStream(guildKey, new Blob([new Uint8Array([1, 2])]).stream(), { maxBytes: 1024 });
+    expect(await storage.statObject(guildKey)).not.toBeNull();
+    const mGuild = snowflakes.generateString();
+    db.sqlite
+      .query("INSERT INTO messages (id, channel_id, guild_id, author_id, content) VALUES (?, ?, ?, ?, 'g')")
+      .run(mGuild, textChId, guild.id, owner.userId);
+    db.sqlite
+      .query(
+        "INSERT INTO attachments (id, message_id, channel_id, filename, size, content_type, storage_key) VALUES (?, ?, ?, 'guild.bin', 2, 'application/octet-stream', ?)",
+      )
+      .run(snowflakes.generateString(), mGuild, textChId, guildKey);
+
+    const delGuildRes = await app.request(`/v1/guilds/${guild.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: owner.token },
+    });
+    expect(delGuildRes.status).toBe(204);
+    expect(await storage.statObject(guildKey)).toBeNull();
   });
 });

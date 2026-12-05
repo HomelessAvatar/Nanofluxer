@@ -8,6 +8,7 @@ import { SnowflakeGenerator } from '../../src/core/Snowflake';
 import { openDatabase, type AppDatabase } from '../../src/db/Database';
 import { NoopEmailDriver, type EmailDriver, type EmailMessage } from '../../src/email/EmailDriver';
 import { EphemeralStore } from '../../src/runtime/EphemeralStore';
+import { EventBus, type DomainEvent } from '../../src/runtime/EventBus';
 
 class MemoryEmailDriver implements EmailDriver {
   readonly kind = 'resend' as const;
@@ -116,7 +117,7 @@ describe('Instance Discovery (/.well-known/fluxer)', () => {
           username_from_provider: true,
           display_name: 'Authelia',
           button_label: 'Continue with Authelia',
-          redirect_uri: 'https://chat.example.com/auth/callback',
+          redirect_uri: 'https://chat.example.com/auth/sso/callback',
         }),
         pushConfigProvider: () => ({
           public_vapid_key: 'BTestVapidPublicKey',
@@ -135,7 +136,7 @@ describe('Instance Discovery (/.well-known/fluxer)', () => {
       username_from_provider: true,
       display_name: 'Authelia',
       button_label: 'Continue with Authelia',
-      redirect_uri: 'https://chat.example.com/auth/callback',
+      redirect_uri: 'https://chat.example.com/auth/sso/callback',
     });
     expect(body.push).toEqual({
       public_vapid_key: 'BTestVapidPublicKey',
@@ -618,5 +619,81 @@ describe('Local Auth & /users/@me', () => {
       body: JSON.stringify({ email: 'noproxy@example.com', password: 'correct-password-123' }),
     });
     expect(blocked.status).toBe(429);
+  });
+
+  test('invite registration rejects Group DM invites and emits GUILD_MEMBER_ADD for guild invites', async () => {
+    const db = openDatabase(':memory:');
+    const store = new EphemeralStore({ cleanupIntervalMs: 0 });
+    const bus = new EventBus();
+    const events: DomainEvent[] = [];
+    bus.subscribe((e) => {
+      events.push(e);
+    });
+    const config = loadConfig({ registration: { mode: 'invite_only' } });
+    const snowflakes = new SnowflakeGenerator({ workerId: 1 });
+    const app = createHttpApp({ config, db, snowflakes, store, bus });
+
+    try {
+      const ownerId = snowflakes.generateString();
+      const guildId = snowflakes.generateString();
+      const chId = snowflakes.generateString();
+      const dmChId = snowflakes.generateString();
+      db.sqlite
+        .query("INSERT INTO users (id, username, discriminator) VALUES (?, 'owner', '0000')")
+        .run(ownerId);
+      db.sqlite
+        .query('INSERT INTO guilds (id, name, owner_id) VALUES (?, ?, ?)')
+        .run(guildId, 'Invite Guild', ownerId);
+      db.sqlite
+        .query('INSERT INTO channels (id, guild_id, type, name) VALUES (?, ?, 0, ?)')
+        .run(chId, guildId, 'general');
+      db.sqlite
+        .query('INSERT INTO channels (id, guild_id, type, name) VALUES (?, NULL, 3, ?)')
+        .run(dmChId, 'group-dm');
+
+      // Group DM invite (type = 1, guild_id = NULL) must NOT be accepted as a guild registration invite
+      db.sqlite
+        .query('INSERT INTO invites (code, type, guild_id, channel_id, max_uses, uses) VALUES (?, 1, NULL, ?, 5, 0)')
+        .run('GDM_INV', dmChId);
+
+      const badRes = await app.request('/v1/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'gdm@example.com',
+          username: 'gdmuser',
+          password: 'password1234',
+          invite_code: 'GDM_INV',
+        }),
+      });
+      expect(badRes.status).toBe(400);
+      expect(((await badRes.json()) as { code: string }).code).toBe('UNKNOWN_INVITE');
+
+      // Guild invite (type = 0, guild_id = guildId) succeeds and emits GUILD_MEMBER_ADD
+      db.sqlite
+        .query('INSERT INTO invites (code, type, guild_id, channel_id, max_uses, uses) VALUES (?, 0, ?, ?, 5, 0)')
+        .run('GUILD_INV', guildId, chId);
+
+      const okRes = await app.request('/v1/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'joined@example.com',
+          username: 'joineduser',
+          password: 'password1234',
+          invite_code: 'GUILD_INV',
+        }),
+      });
+      expect(okRes.status).toBe(200);
+      const okBody = (await okRes.json()) as { user_id: string };
+
+      const memberAddEvent = events.find(
+        (e) => e.type === 'GUILD_MEMBER_ADD' && e.payload.guild_id === guildId,
+      );
+      expect(memberAddEvent).toBeDefined();
+      expect((memberAddEvent!.payload.user as { id: string }).id).toBe(okBody.user_id);
+    } finally {
+      db.close();
+    }
   });
 });

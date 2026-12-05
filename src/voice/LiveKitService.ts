@@ -155,6 +155,20 @@ function yamlScalar(value: string): string {
   return JSON.stringify(value);
 }
 
+function normalizeWebhookHost(host: string): string {
+  const trimmed = host.trim();
+  if (!trimmed || trimmed === '0.0.0.0') {
+    return '127.0.0.1';
+  }
+  if (trimmed === '::' || trimmed === '[::]') {
+    return '[::1]';
+  }
+  if (trimmed.includes(':') && !trimmed.startsWith('[')) {
+    return `[${trimmed}]`;
+  }
+  return trimmed;
+}
+
 /** Resolves the client-facing LiveKit WebSocket endpoint URL (`wss://<host>/livekit` or configured URL). */
 export function resolveLiveKitEndpoint(cfg: AppConfig): string {
   const configured = cfg.voice.livekitUrl.trim().replace(/\/+$/, '');
@@ -232,7 +246,8 @@ export function generateLiveKitConfigYaml(cfg: AppConfig, secretOverride?: strin
       'LiveKit API secret must be configured in voice.livekitApiSecret or passed via LiveKitService.generateConfigYaml()',
     );
   }
-  const webhookUrl = `http://${cfg.server.host}:${cfg.server.port}/internal/livekit/webhook`;
+  const webhookHost = normalizeWebhookHost(cfg.server.host);
+  const webhookUrl = `http://${webhookHost}:${cfg.server.port}/internal/livekit/webhook`;
 
   return [
     `port: ${port}`,
@@ -309,6 +324,27 @@ export class LiveKitService {
     this.apiKey = creds.apiKey;
     this.apiSecret = creds.apiSecret;
     this.secretKeyBytes = new TextEncoder().encode(this.apiSecret);
+
+    if (this.bus) {
+      this.bus.on('CHANNEL_DELETE', (payload) => {
+        for (const state of this.store.getChannelVoiceStates(payload.id)) {
+          this.cleanupUserVoiceState(state.userId);
+        }
+      });
+      this.bus.on('GUILD_MEMBER_REMOVE', (payload) => {
+        const removedUserId = typeof payload.user?.id === 'string' ? payload.user.id : null;
+        if (!removedUserId) return;
+        const state = this.store.getUserVoiceState(removedUserId);
+        if (state && state.guildId === payload.guild_id) {
+          this.cleanupUserVoiceState(removedUserId);
+        }
+      });
+      this.bus.on('GUILD_DELETE', (payload) => {
+        for (const state of this.store.getGuildVoiceStates(payload.id)) {
+          this.cleanupUserVoiceState(state.userId);
+        }
+      });
+    }
   }
 
   /** Returns the resolved LiveKit API key. */
@@ -551,9 +587,8 @@ export class LiveKitService {
       for (const recipientId of recipientsToRing) {
         call.ringing.add(recipientId);
       }
+      this.emitCallEvent('CALL_UPDATE', call);
     }
-
-    this.emitCallEvent('CALL_UPDATE', call);
 
     if (recipientsToRing.length > 0) {
       const caller = this.getCallerInfo(userId);
@@ -923,15 +958,28 @@ export class LiveKitService {
 
   private createActiveDmCall(channelId: string, initiatorId: string, ringing: string[]): ActiveDmCall {
     const messageId = this.snowflakes.generate().toString();
+    const createdAt = new Date(this.now()).toISOString();
     this.db.sqlite
       .query(
-        `INSERT INTO messages (id, channel_id, guild_id, author_id, type, content)
-         VALUES (?, ?, NULL, ?, ?, '')`,
+        `INSERT INTO messages (id, channel_id, guild_id, author_id, type, content, created_at)
+         VALUES (?, ?, NULL, ?, ?, '', ?)`,
       )
-      .run(messageId, channelId, initiatorId, MessageTypes.CALL);
+      .run(messageId, channelId, initiatorId, MessageTypes.CALL, createdAt);
     this.db.sqlite
       .query('UPDATE channels SET last_message_id = ? WHERE id = ?')
       .run(messageId, channelId);
+
+    const authorRow = this.db.sqlite
+      .query('SELECT id, username, discriminator, global_name, avatar_hash, flags, is_bot FROM users WHERE id = ?')
+      .get(initiatorId) as {
+      id: string;
+      username: string;
+      discriminator: string;
+      global_name: string | null;
+      avatar_hash: string | null;
+      flags: number;
+      is_bot: number;
+    } | null;
 
     const call: ActiveDmCall = {
       channelId,
@@ -941,6 +989,37 @@ export class LiveKitService {
       createdAt: this.now(),
     };
     this.activeCalls.set(channelId, call);
+
+    if (authorRow) {
+      this.bus?.emit('MESSAGE_CREATE', {
+        id: messageId,
+        channel_id: channelId,
+        guild_id: null,
+        author: {
+          id: authorRow.id,
+          username: authorRow.username,
+          discriminator: authorRow.discriminator,
+          global_name: authorRow.global_name,
+          avatar: authorRow.avatar_hash,
+          bot: Boolean(authorRow.is_bot),
+          flags: authorRow.flags,
+        },
+        content: '',
+        timestamp: createdAt,
+        edited_timestamp: null,
+        tts: false,
+        mention_everyone: false,
+        mentions: [],
+        mention_roles: [],
+        attachments: [],
+        embeds: [],
+        reactions: [],
+        pinned: false,
+        type: MessageTypes.CALL,
+        flags: 0,
+      });
+    }
+
     return call;
   }
 

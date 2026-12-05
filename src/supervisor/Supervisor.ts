@@ -4,10 +4,12 @@ import type { Subprocess } from 'bun';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { AppConfig } from '../config/Config';
-import { generateLiveKitConfigYaml } from '../voice/LiveKitService';
+import type { AppDatabase } from '../db/Database';
+import { generateLiveKitConfigYaml, resolveLiveKitCredentials } from '../voice/LiveKitService';
 
 export interface SupervisorOptions {
   config: AppConfig;
+  db?: AppDatabase;
   runtimeDir?: string;
   livekitSecret?: string;
   livekitBin?: string;
@@ -60,7 +62,7 @@ export function generateCaddyfile(config: AppConfig, webappRoot = '/srv/fluxer_a
     `${siteAddress} {`,
     `  encode zstd gzip`,
     '',
-    `  @api path /.well-known/* /_health /v1/* /gateway* /auth/* /admin* /media* /internal/*`,
+    `  @api path /.well-known/* /_health /v1/* /gateway* /auth/callback /admin* /media* /internal/*`,
     `  handle @api {`,
     `    reverse_proxy ${appUpstream}`,
     `  }`,
@@ -115,15 +117,20 @@ export class Supervisor {
   constructor(options: SupervisorOptions) {
     this.config = options.config;
     this.runtimeDir = resolve(options.runtimeDir ?? './data/supervisor');
-    this.livekitSecret =
-      options.livekitSecret?.trim() ||
-      options.config.voice.livekitApiSecret.trim() ||
-      'nanofluxer-dev-livekit-secret-change-me-32b';
     this.livekitBin = options.livekitBin ?? 'livekit-server';
     this.caddyBin = options.caddyBin ?? 'caddy';
     this.enableLivekit = options.enableLivekit ?? options.config.voice.enabled;
     this.enableCaddy = options.enableCaddy ?? true;
     this.webappRoot = options.webappRoot ?? '/srv/fluxer_app';
+
+    const explicitSecret = options.livekitSecret?.trim();
+    if (explicitSecret) {
+      this.livekitSecret = explicitSecret;
+    } else if (this.enableLivekit || options.config.voice.livekitApiSecret.trim() || options.db) {
+      this.livekitSecret = resolveLiveKitCredentials(options.config, options.db).apiSecret;
+    } else {
+      this.livekitSecret = '';
+    }
   }
 
   /** Writes `livekit.yaml` and `Caddyfile` into the supervisor runtime directory. */
@@ -132,10 +139,11 @@ export class Supervisor {
     const livekitConfigPath = join(this.runtimeDir, 'livekit.yaml');
     const caddyfilePath = join(this.runtimeDir, 'Caddyfile');
 
-    const livekitYaml = generateLiveKitConfigYaml(this.config, this.livekitSecret);
+    if (this.livekitSecret) {
+      const livekitYaml = generateLiveKitConfigYaml(this.config, this.livekitSecret);
+      writeFileSync(livekitConfigPath, livekitYaml, 'utf8');
+    }
     const caddyfile = generateCaddyfile(this.config, this.webappRoot);
-
-    writeFileSync(livekitConfigPath, livekitYaml, 'utf8');
     writeFileSync(caddyfilePath, caddyfile, 'utf8');
 
     return {

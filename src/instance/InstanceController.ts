@@ -58,7 +58,7 @@ export function InstanceController(app: Hono<AppEnv>, deps: InstanceControllerDe
     username_from_provider: false,
     display_name: oidcReady ? config.oidc.providerName : null,
     button_label: null,
-    redirect_uri: `${publicUrl}/auth/callback`,
+    redirect_uri: `${publicUrl}/auth/sso/callback`,
   });
 
   const defaultPushProvider: PushConfigProviderHook = () => ({

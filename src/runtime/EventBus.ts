@@ -248,6 +248,10 @@ export interface DomainEventMap {
     id: string;
     [key: string]: unknown;
   };
+  USER_DISABLED: {
+    id: string;
+    [key: string]: unknown;
+  };
   READ_STATE_UPDATE: {
     user_id: string;
     channel_id: string;

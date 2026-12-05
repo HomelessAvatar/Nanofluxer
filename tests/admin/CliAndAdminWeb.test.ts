@@ -11,6 +11,8 @@ import { loadConfig, type ConfigOverrides } from '../../src/config/Config';
 import { SnowflakeGenerator } from '../../src/core/Snowflake';
 import { openDatabase, type AppDatabase } from '../../src/db/Database';
 import { EphemeralStore } from '../../src/runtime/EphemeralStore';
+import { EventBus, type DomainEvent } from '../../src/runtime/EventBus';
+import { LocalStorageDriver } from '../../src/storage/LocalStorageDriver';
 import { Supervisor } from '../../src/supervisor/Supervisor';
 
 interface TestHarness {
@@ -376,5 +378,123 @@ describe('Supervisor config generation', () => {
     expect(caddyfile).toContain('chat.example.com');
     expect(caddyfile).toContain('127.0.0.1:18080');
     expect(caddyfile).toContain('/livekit*');
+    expect(caddyfile).toContain('/auth/callback');
+    expect(caddyfile).not.toContain('/auth/*');
+  });
+
+  test('Supervisor resolves persisted LiveKit secret from instance_config when db is provided', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'nanofluxer-sup-secret-'));
+    tempDirs.push(dir);
+    const db = openDatabase(join(dir, 'test.db'));
+    try {
+      const config = loadConfig({
+        server: { host: '0.0.0.0', port: 18080, publicUrl: 'https://chat.example.com' },
+        voice: { enabled: true, livekitApiKey: 'nfkey', livekitApiSecret: '' },
+      });
+
+      const supervisor = new Supervisor({ config, db, runtimeDir: dir });
+      const files = supervisor.writeConfigs();
+      const livekitYaml = readFileSync(files.livekitConfigPath, 'utf8');
+      const stored = db.sqlite
+        .query("SELECT value FROM instance_config WHERE key = 'voice.livekit_api_secret'")
+        .get() as { value: string } | null;
+
+      expect(stored?.value).toBeTruthy();
+      expect(livekitYaml).toContain(stored!.value);
+      expect(livekitYaml).toContain('http://127.0.0.1:18080/internal/livekit/webhook');
+    } finally {
+      db.close();
+    }
+  });
+
+  test('/admin web UI includes SSO Login support and admin API guild delete / user disable emit cleanup events', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'nanofluxer-admin-sso-'));
+    tempDirs.push(dir);
+    const db = openDatabase(join(dir, 'test.db'));
+    const store = new EphemeralStore({ cleanupIntervalMs: 0 });
+    const bus = new EventBus();
+    const events: DomainEvent[] = [];
+    bus.subscribe((e) => {
+      events.push(e);
+    });
+    const config = loadConfig({
+      admin: { webEnabled: true },
+      media: { dataDir: join(dir, 'media') },
+    });
+    const snowflakes = new SnowflakeGenerator({ workerId: 1 });
+    const storageDriver = new LocalStorageDriver(config.media.dataDir);
+    const app = createHttpApp({ config, db, snowflakes, store, bus, storageDriver });
+
+    try {
+      const htmlRes = await app.request('/admin');
+      expect(htmlRes.status).toBe(200);
+      const html = await htmlRes.text();
+      expect(html).toContain('id="sso-login-section"');
+      expect(html).toContain('id="sso-login-btn"');
+
+      const jsRes = await app.request('/admin/admin.js');
+      expect(jsRes.status).toBe(200);
+      const js = await jsRes.text();
+      expect(js).toContain('/.well-known/fluxer');
+      expect(js).toContain('/v1/auth/sso/start');
+
+      // Register admin + target user, create guild with attachment
+      const adminReg = await app.request('/v1/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'adm@example.com', username: 'adm', password: 'password1234' }),
+      });
+      const adminBody = (await adminReg.json()) as { token: string; user_id: string };
+      db.sqlite.query('UPDATE users SET is_instance_admin = 1 WHERE id = ?').run(adminBody.user_id);
+
+      const targetReg = await app.request('/v1/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'usr@example.com', username: 'usr', password: 'password1234' }),
+      });
+      const targetBody = (await targetReg.json()) as { token: string; user_id: string };
+
+      const guildRes = await app.request('/v1/guilds', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: adminBody.token },
+        body: JSON.stringify({ name: 'Admin Delete Guild' }),
+      });
+      const guild = (await guildRes.json()) as { id: string; channels: Array<{ id: string; type: number }> };
+      const channelId = guild.channels[0]!.id;
+
+      // Write attachment file to storage and attach to a message in the guild
+      const storageKey = `att/${snowflakes.generateString()}/test.txt`;
+      await storageDriver.writeStream(storageKey, new Blob([new Uint8Array([1, 2, 3, 4, 5])]).stream(), {
+        maxBytes: 1024,
+      });
+      expect(await storageDriver.statObject(storageKey)).not.toBeNull();
+      const msgId = snowflakes.generateString();
+      db.sqlite
+        .query("INSERT INTO messages (id, channel_id, guild_id, author_id, content) VALUES (?, ?, ?, ?, 'hi')")
+        .run(msgId, channelId, guild.id, adminBody.user_id);
+      db.sqlite
+        .query(
+          "INSERT INTO attachments (id, message_id, channel_id, filename, size, content_type, storage_key) VALUES (?, ?, ?, 'test.txt', 5, 'text/plain', ?)",
+        )
+        .run(snowflakes.generateString(), msgId, channelId, storageKey);
+
+      const delGuildRes = await app.request(`/admin/api/guilds/${guild.id}`, {
+        method: 'DELETE',
+        headers: { Authorization: adminBody.token },
+      });
+      expect(delGuildRes.status).toBe(204);
+      expect(events.some((e) => e.type === 'GUILD_DELETE' && e.payload.id === guild.id)).toBe(true);
+      expect(await storageDriver.statObject(storageKey)).toBeNull();
+
+      const disableRes = await app.request(`/admin/api/users/${targetBody.user_id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: adminBody.token },
+        body: JSON.stringify({ disabled: true }),
+      });
+      expect(disableRes.status).toBe(200);
+      expect(events.some((e) => e.type === 'USER_DISABLED' && e.payload.id === targetBody.user_id)).toBe(true);
+    } finally {
+      db.close();
+    }
   });
 });

@@ -190,7 +190,7 @@ describe('OidcService & SSO Routes', () => {
       username_from_provider: false,
       display_name: null,
       button_label: null,
-      redirect_uri: 'https://chat.example.com/auth/callback',
+      redirect_uri: 'https://chat.example.com/auth/sso/callback',
     });
 
     const enabledHarness = createOidcHarness(idp, {
@@ -205,7 +205,7 @@ describe('OidcService & SSO Routes', () => {
       username_from_provider: false,
       display_name: 'Authelia',
       button_label: null,
-      redirect_uri: 'https://chat.example.com/auth/callback',
+      redirect_uri: 'https://chat.example.com/auth/sso/callback',
     });
 
     const wkRes = await enabledHarness.app.request('/.well-known/fluxer');
@@ -217,7 +217,7 @@ describe('OidcService & SSO Routes', () => {
       username_from_provider: false,
       display_name: 'Authelia',
       button_label: null,
-      redirect_uri: 'https://chat.example.com/auth/callback',
+      redirect_uri: 'https://chat.example.com/auth/sso/callback',
     });
     expect(wkBody.registration.mode).toBe('closed');
 
@@ -247,7 +247,7 @@ describe('OidcService & SSO Routes', () => {
       redirect_uri: string;
       client_binding: string;
     };
-    expect(startBody.redirect_uri).toBe('https://chat.example.com/auth/callback');
+    expect(startBody.redirect_uri).toBe('https://chat.example.com/auth/sso/callback');
     expect(startBody.state.length).toBeGreaterThanOrEqual(16);
     expect(startBody.client_binding.length).toBeGreaterThanOrEqual(16);
 
@@ -255,7 +255,7 @@ describe('OidcService & SSO Routes', () => {
     expect(`${authUrl.origin}${authUrl.pathname}`).toBe('https://idp.example.com/oauth2/authorize');
     expect(authUrl.searchParams.get('response_type')).toBe('code');
     expect(authUrl.searchParams.get('client_id')).toBe('fluxer-client');
-    expect(authUrl.searchParams.get('redirect_uri')).toBe('https://chat.example.com/auth/callback');
+    expect(authUrl.searchParams.get('redirect_uri')).toBe('https://chat.example.com/auth/sso/callback');
     expect(authUrl.searchParams.get('state')).toBe(startBody.state);
     expect(authUrl.searchParams.get('code_challenge_method')).toBe('S256');
     const codeChallenge = authUrl.searchParams.get('code_challenge');

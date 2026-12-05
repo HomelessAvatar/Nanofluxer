@@ -805,5 +805,24 @@ describe('Real-Time WebSocket Gateway (Bun.serve)', () => {
     const hbTimeoutConn = await connectAndIdentify(timeoutHarness, timeoutUser.token);
     const hbClose = await hbTimeoutConn.client.waitForClose();
     expect(hbClose.code).toBe(GatewayCloseCodes.SESSION_TIMEOUT);
+
+    // Failed RESUME re-arms identifyTimer so socket closes with SESSION_TIMEOUT if client does not re-IDENTIFY
+    const failedResumeClient = new TestWsClient(timeoutHarness.wsUrl);
+    timeoutHarness.clients.push(failedResumeClient);
+    await failedResumeClient.waitFor((f) => f.op === GatewayOpcodes.HELLO);
+    failedResumeClient.send({
+      op: GatewayOpcodes.RESUME,
+      d: { token: timeoutUser.token, session_id: 'nonexistent-session', seq: 0 },
+    });
+    const invalidSession = await failedResumeClient.waitFor((f) => f.op === GatewayOpcodes.INVALID_SESSION);
+    expect(invalidSession.d).toBe(false);
+    const resumeTimeoutClose = await failedResumeClient.waitForClose();
+    expect(resumeTimeoutClose.code).toBe(GatewayCloseCodes.SESSION_TIMEOUT);
+
+    // USER_DISABLED event disconnects active Gateway WebSockets for that user
+    const activeConn = await connectAndIdentify(harness, alice.token);
+    harness.bus.emit('USER_DISABLED', { id: alice.userId });
+    const disabledClose = await activeConn.client.waitForClose();
+    expect(disabledClose.code).toBe(GatewayCloseCodes.AUTHENTICATION_FAILED);
   });
 });

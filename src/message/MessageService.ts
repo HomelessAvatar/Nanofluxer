@@ -626,12 +626,12 @@ function extractMentions(
     ? true
     : parseModes !== undefined
       ? parseModes.includes('users')
-      : allowedMentions.users === undefined;
+      : false;
   const allowRoleParse = !hasExplicitConfig
     ? true
     : parseModes !== undefined
       ? parseModes.includes('roles')
-      : allowedMentions.roles === undefined;
+      : false;
   const allowEveryoneParse = !hasExplicitConfig
     ? true
     : parseModes !== undefined
@@ -1220,11 +1220,11 @@ export class MessageService {
 
     const placeholders = uniqueIds.map(() => '?').join(', ');
     const deletedStorageKeys: string[] = [];
-    const deletedCount = this.db.writeTransaction(() => {
+    const deletedIds = this.db.writeTransaction(() => {
       const existing = this.db.sqlite
         .query(`SELECT id FROM messages WHERE channel_id = ? AND id IN (${placeholders})`)
         .all(channelId, ...uniqueIds) as Array<{ id: string }>;
-      if (existing.length === 0) return 0;
+      if (existing.length === 0) return [] as string[];
 
       const existingIds = existing.map((r) => r.id);
       const delPlaceholders = existingIds.map(() => '?').join(', ');
@@ -1251,26 +1251,26 @@ export class MessageService {
           .run(existingIds.length, channelId);
       }
 
-      return existingIds.length;
+      return existingIds;
     });
 
     if (deletedStorageKeys.length > 0 && this.attachmentService) {
       await this.attachmentService.deleteAttachmentFiles(deletedStorageKeys);
     }
 
-    if (deletedCount > 0) {
+    if (deletedIds.length > 0) {
       if (access.channel.guild_id) {
         this.auditLog.record({
           guild_id: access.channel.guild_id,
           actor_id: userId,
           action_type: AuditLogActionType.MESSAGE_BULK_DELETE,
           target_id: null,
-          options: { channel_id: channelId, count: deletedCount },
+          options: { channel_id: channelId, count: deletedIds.length },
           reason: options.reason ?? null,
         });
       }
       this.bus?.emit('MESSAGE_DELETE_BULK', {
-        ids: uniqueIds,
+        ids: deletedIds,
         channel_id: channelId,
         guild_id: access.channel.guild_id,
       });

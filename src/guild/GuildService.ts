@@ -58,7 +58,7 @@ import {
 } from '../permissions/Permissions';
 import type { AttachmentService } from '../media/AttachmentService';
 import { AuditLogService, computeAuditLogChanges } from '../moderation/AuditLogService';
-import { ModerationService } from '../moderation/ModerationService';
+import { cleanupGuildThreadMemberships, ModerationService } from '../moderation/ModerationService';
 import type { EphemeralStore } from '../runtime/EphemeralStore';
 import type { EventBus } from '../runtime/EventBus';
 
@@ -301,12 +301,14 @@ export class GuildService {
   private readonly snowflakes: SnowflakeGenerator;
   private readonly bus?: EventBus;
   private readonly auditLog: AuditLogService;
+  private readonly attachmentService?: AttachmentService;
   private readonly moderation: ModerationService;
 
   constructor(deps: GuildServiceDeps) {
     this.db = deps.db;
     this.snowflakes = deps.snowflakes;
     this.bus = deps.bus;
+    this.attachmentService = deps.attachmentService;
     this.auditLog =
       deps.auditLogService ??
       new AuditLogService({
@@ -951,13 +953,58 @@ export class GuildService {
     return payload;
   }
 
-  deleteGuild(userId: string, guildId: string): void {
+  private collectGuildAttachmentKeys(guildId: string): string[] {
+    const rows = this.db.sqlite
+      .query(
+        `SELECT DISTINCT a.storage_key
+         FROM attachments a
+         JOIN messages m ON m.id = a.message_id
+         JOIN channels c ON c.id = m.channel_id
+         WHERE c.guild_id = ?`,
+      )
+      .all(guildId) as Array<{ storage_key: string }>;
+    return rows.map((r) => r.storage_key);
+  }
+
+  private collectChannelAttachmentKeys(channelIds: string[]): string[] {
+    if (channelIds.length === 0) return [];
+    const placeholders = channelIds.map(() => '?').join(', ');
+    const rows = this.db.sqlite
+      .query(
+        `SELECT DISTINCT a.storage_key
+         FROM attachments a
+         JOIN messages m ON m.id = a.message_id
+         WHERE m.channel_id IN (${placeholders})`,
+      )
+      .all(...channelIds) as Array<{ storage_key: string }>;
+    return rows.map((r) => r.storage_key);
+  }
+
+  private async performDeleteGuild(guildId: string): Promise<void> {
+    const storageKeys = this.collectGuildAttachmentKeys(guildId);
+    this.db.sqlite.query('DELETE FROM guilds WHERE id = ?').run(guildId);
+    if (storageKeys.length > 0 && this.attachmentService) {
+      await this.attachmentService.deleteAttachmentFiles(storageKeys);
+    }
+    this.bus?.emit('GUILD_DELETE', { id: guildId });
+  }
+
+  async deleteGuild(userId: string, guildId: string): Promise<void> {
     const guild = this.getGuildOrThrow(guildId);
     if (guild.owner_id !== userId) {
       throw new MissingPermissionsError('Only the guild owner can delete the guild');
     }
-    this.db.sqlite.query('DELETE FROM guilds WHERE id = ?').run(guildId);
-    this.bus?.emit('GUILD_DELETE', { id: guildId });
+    await this.performDeleteGuild(guildId);
+  }
+
+  /** Deletes a guild unconditionally on behalf of an instance admin or CLI command. */
+  async deleteGuildAsAdmin(guildId: string): Promise<boolean> {
+    const existing = this.db.sqlite.query('SELECT id FROM guilds WHERE id = ?').get(guildId) as { id: string } | null;
+    if (!existing) {
+      return false;
+    }
+    await this.performDeleteGuild(guildId);
+    return true;
   }
 
   leaveGuild(userId: string, guildId: string): void {
@@ -969,7 +1016,10 @@ export class GuildService {
       });
     }
     const user = this.getUserOrThrow(userId);
-    this.db.sqlite.query('DELETE FROM guild_members WHERE guild_id = ? AND user_id = ?').run(guildId, userId);
+    this.db.writeTransaction(() => {
+      this.db.sqlite.query('DELETE FROM guild_members WHERE guild_id = ? AND user_id = ?').run(guildId, userId);
+      cleanupGuildThreadMemberships(this.db, guildId, userId);
+    });
     this.bus?.emit('GUILD_MEMBER_REMOVE', {
       guild_id: guildId,
       user: this.toPartialUser(user) as unknown as Record<string, unknown>,
@@ -1978,7 +2028,7 @@ export class GuildService {
     return payload;
   }
 
-  deleteChannel(userId: string, channelId: string, auditLogReason?: string | null): void {
+  async deleteChannel(userId: string, channelId: string, auditLogReason?: string | null): Promise<void> {
     const channel = this.getChannelOrThrow(channelId);
 
     if (channel.type === ChannelTypes.DM) {
@@ -2005,6 +2055,7 @@ export class GuildService {
       if (!channel.parent_id) throw new NotFoundError({ code: APIErrorCodes.UNKNOWN_CHANNEL });
       const actor = this.buildThreadActor(channel.guild_id, channel.parent_id, userId);
       assertThreadAllowed(canDeleteThread(actor));
+      const storageKeys = this.collectChannelAttachmentKeys([channel.id]);
       this.db.writeTransaction(() => {
         if (channel.starter_message_id) {
           this.db.sqlite
@@ -2013,6 +2064,9 @@ export class GuildService {
         }
         this.db.sqlite.query('DELETE FROM channels WHERE id = ?').run(channel.id);
       });
+      if (storageKeys.length > 0 && this.attachmentService) {
+        await this.attachmentService.deleteAttachmentFiles(storageKeys);
+      }
       this.auditLog.record({
         guild_id: channel.guild_id,
         actor_id: userId,
@@ -2032,7 +2086,7 @@ export class GuildService {
     }
 
     assertPermission(this.db, channel.guild_id, channel.id, userId, PermissionBits.MANAGE_CHANNELS);
-    const deletedThreads = this.db.writeTransaction(() => {
+    const { deletedThreads, storageKeys } = this.db.writeTransaction(() => {
       const childThreads = THREAD_PARENT_CHANNEL_TYPES.has(channel.type)
         ? (this.db.sqlite
             .query(
@@ -2053,6 +2107,7 @@ export class GuildService {
             starter_message_id: string | null;
           }>)
         : [];
+      const keys = this.collectChannelAttachmentKeys([channelId, ...childThreads.map((t) => t.id)]);
       for (const thread of childThreads) {
         if (thread.starter_message_id) {
           this.db.sqlite
@@ -2062,8 +2117,12 @@ export class GuildService {
         this.db.sqlite.query('DELETE FROM channels WHERE id = ?').run(thread.id);
       }
       this.db.sqlite.query('DELETE FROM channels WHERE id = ?').run(channelId);
-      return childThreads;
+      return { deletedThreads: childThreads, storageKeys: keys };
     });
+
+    if (storageKeys.length > 0 && this.attachmentService) {
+      await this.attachmentService.deleteAttachmentFiles(storageKeys);
+    }
 
     for (const thread of deletedThreads) {
       this.bus?.emit('THREAD_DELETE', {

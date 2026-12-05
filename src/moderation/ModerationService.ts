@@ -126,10 +126,40 @@ function snowflakeTimestampMs(id: string): number {
   }
 }
 
+/** Removes all `thread_members` rows for `userId` in `guildId` and updates `channels.member_count`. */
+export function cleanupGuildThreadMemberships(db: AppDatabase, guildId: string, userId: string): void {
+  const affectedThreads = db.sqlite
+    .query(
+      `SELECT tm.thread_id
+       FROM thread_members tm
+       JOIN channels c ON c.id = tm.thread_id
+       WHERE c.guild_id = ? AND tm.user_id = ?`,
+    )
+    .all(guildId, userId) as Array<{ thread_id: string }>;
+
+  if (affectedThreads.length === 0) {
+    return;
+  }
+
+  db.sqlite
+    .query(
+      `DELETE FROM thread_members
+       WHERE user_id = ? AND thread_id IN (SELECT id FROM channels WHERE guild_id = ?)`,
+    )
+    .run(userId, guildId);
+
+  for (const row of affectedThreads) {
+    db.sqlite
+      .query(
+        'UPDATE channels SET member_count = (SELECT COUNT(*) FROM thread_members WHERE thread_id = ?) WHERE id = ?',
+      )
+      .run(row.thread_id, row.thread_id);
+  }
+}
+
 /** Handles guild moderation actions (kick, ban/unban + message purge, timeouts, member updates) and records audit logs. */
 export class ModerationService {
   private readonly db: AppDatabase;
-  private readonly snowflakes: SnowflakeGenerator;
   private readonly bus?: EventBus;
   private readonly auditLog: AuditLogService;
   private readonly attachmentService?: AttachmentService;
@@ -137,7 +167,6 @@ export class ModerationService {
 
   constructor(deps: ModerationServiceDeps) {
     this.db = deps.db;
-    this.snowflakes = deps.snowflakes;
     this.bus = deps.bus;
     this.auditLog =
       deps.auditLogService ??
@@ -282,9 +311,12 @@ export class ModerationService {
     }
 
     const user = this.getUserOrThrow(targetUserId);
-    this.db.sqlite
-      .query('DELETE FROM guild_members WHERE guild_id = ? AND user_id = ?')
-      .run(guildId, targetUserId);
+    this.db.writeTransaction(() => {
+      this.db.sqlite
+        .query('DELETE FROM guild_members WHERE guild_id = ? AND user_id = ?')
+        .run(guildId, targetUserId);
+      cleanupGuildThreadMemberships(this.db, guildId, targetUserId);
+    });
 
     this.disconnectActiveGuildVoice(guildId, targetUserId);
 
@@ -356,6 +388,7 @@ export class ModerationService {
         this.db.sqlite
           .query('DELETE FROM guild_members WHERE guild_id = ? AND user_id = ?')
           .run(guildId, targetUserId);
+        cleanupGuildThreadMemberships(this.db, guildId, targetUserId);
       }
 
       if (effectiveDeleteSeconds > 0) {

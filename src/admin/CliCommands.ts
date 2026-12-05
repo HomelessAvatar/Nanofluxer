@@ -9,7 +9,10 @@ import { type AppConfig, type ConfigOverrides, loadConfig } from '../config/Conf
 import { SnowflakeGenerator } from '../core/Snowflake';
 import { type AppDatabase, openDatabase } from '../db/Database';
 import { createEmailDriver, NoopEmailDriver } from '../email/EmailDriver';
+import { GuildService } from '../guild/GuildService';
+import { AttachmentService } from '../media/AttachmentService';
 import { EphemeralStore } from '../runtime/EphemeralStore';
+import { LocalStorageDriver } from '../storage/LocalStorageDriver';
 
 export const NANOFLUXER_VERSION = '0.1.0';
 
@@ -418,8 +421,12 @@ async function handleCtl(args: string[], flags: Map<string, string | boolean>, i
         if (!guildId) {
           return { exitCode: 1, stdout: '', stderr: 'Usage: nanofluxer ctl guilds delete <guildId>\n' };
         }
-        const res = db.sqlite.query('DELETE FROM guilds WHERE id = ?').run(guildId);
-        if (res.changes === 0) {
+        const storage = new LocalStorageDriver(config.media.dataDir);
+        const snowflakes = new SnowflakeGenerator({ workerId: 1 });
+        const attachmentService = new AttachmentService({ db, config, snowflakes, storage });
+        const guildService = new GuildService({ db, snowflakes, attachmentService });
+        const deleted = await guildService.deleteGuildAsAdmin(guildId);
+        if (!deleted) {
           return { exitCode: 1, stdout: '', stderr: `Guild not found: ${guildId}\n` };
         }
         return { exitCode: 0, stdout: `Deleted guild ${guildId}\n`, stderr: '' };

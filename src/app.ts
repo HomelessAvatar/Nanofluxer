@@ -86,6 +86,7 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
       snowflakes: deps.snowflakes,
       store: deps.store,
       email: emailDriver,
+      bus: deps.bus,
     });
   const oidcService =
     deps.oidcService ??
@@ -213,7 +214,12 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
   VoiceController(routes, { liveKitService });
   PushController(routes, { pushDispatcher });
   if (deps.config.admin.webEnabled) {
-    AdminController(routes, { config: deps.config, db: deps.db });
+    AdminController(routes, {
+      config: deps.config,
+      db: deps.db,
+      bus: deps.bus,
+      guildService,
+    });
   }
   deps.registerRoutes?.(routes, {
     authService,

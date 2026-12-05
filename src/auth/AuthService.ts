@@ -2,7 +2,7 @@
 
 import { createHash, randomBytes } from 'node:crypto';
 import type { AppConfig } from '../config/Config';
-import { APIErrorCodes } from '../core/Constants';
+import { APIErrorCodes, InviteTypes } from '../core/Constants';
 import {
   BadRequestError,
   ForbiddenError,
@@ -13,6 +13,7 @@ import type { SnowflakeGenerator } from '../core/Snowflake';
 import type { AppDatabase } from '../db/Database';
 import type { EmailDriver } from '../email/EmailDriver';
 import type { EphemeralStore } from '../runtime/EphemeralStore';
+import type { EventBus } from '../runtime/EventBus';
 
 export interface UserRecord {
   id: string;
@@ -143,6 +144,7 @@ export interface AuthServiceDeps {
   snowflakes: SnowflakeGenerator;
   store: EphemeralStore;
   email: EmailDriver;
+  bus?: EventBus;
   loginFailureLimit?: number;
   loginFailureWindowMs?: number;
 }
@@ -216,6 +218,7 @@ export class AuthService {
   private readonly snowflakes: SnowflakeGenerator;
   private readonly store: EphemeralStore;
   private readonly email: EmailDriver;
+  private readonly bus?: EventBus;
   private readonly loginFailureLimit: number;
   private readonly loginFailureWindowMs: number;
   private dummyHashPromise: Promise<string> | null = null;
@@ -226,6 +229,7 @@ export class AuthService {
     this.snowflakes = deps.snowflakes;
     this.store = deps.store;
     this.email = deps.email;
+    this.bus = deps.bus;
     this.loginFailureLimit = deps.loginFailureLimit ?? LOGIN_FAILURE_LIMIT;
     this.loginFailureWindowMs = deps.loginFailureWindowMs ?? LOGIN_FAILURE_WINDOW_MS;
   }
@@ -381,6 +385,7 @@ export class AuthService {
     const nowIso = new Date().toISOString();
 
     let verificationToken: string | null = null;
+    let joinedGuildId: string | null = null;
 
     const user = this.db.writeTransaction(() => {
       const existingEmail = this.db.sqlite
@@ -394,16 +399,23 @@ export class AuthService {
       const inviteCode = input.invite_code?.trim();
       if (this.config.registration.mode === 'invite_only' || inviteCode) {
         const invite = this.db.sqlite
-          .query('SELECT code, guild_id, max_uses, uses, expires_at FROM invites WHERE code = ?')
+          .query('SELECT code, type, guild_id, channel_id, max_uses, uses, expires_at FROM invites WHERE code = ?')
           .get(inviteCode ?? '') as {
           code: string;
+          type: number;
           guild_id: string | null;
+          channel_id: string | null;
           max_uses: number;
           uses: number;
           expires_at: string | null;
         } | null;
 
-        if (!invite || isExpired(invite.expires_at) || (invite.max_uses > 0 && invite.uses >= invite.max_uses)) {
+        if (
+          !invite ||
+          invite.type !== InviteTypes.GUILD ||
+          isExpired(invite.expires_at) ||
+          (invite.max_uses > 0 && invite.uses >= invite.max_uses)
+        ) {
           throw new BadRequestError({
             code: APIErrorCodes.UNKNOWN_INVITE,
             message: 'Invalid or expired invite code',
@@ -436,8 +448,9 @@ export class AuthService {
 
       if (inviteGuildId) {
         this.db.sqlite
-          .query('INSERT OR IGNORE INTO guild_members (guild_id, user_id) VALUES (?, ?)')
-          .run(inviteGuildId, userId);
+          .query('INSERT OR IGNORE INTO guild_members (guild_id, user_id, joined_at) VALUES (?, ?, ?)')
+          .run(inviteGuildId, userId, nowIso);
+        joinedGuildId = inviteGuildId;
       }
 
       if (emailDeliveryEnabled) {
@@ -453,6 +466,17 @@ export class AuthService {
 
       return this.getUserById(userId)!;
     });
+
+    if (joinedGuildId) {
+      this.bus?.emit('GUILD_MEMBER_ADD', {
+        guild_id: joinedGuildId,
+        user: this.toPartialUser(user) as unknown as Record<string, unknown>,
+        roles: [],
+        joined_at: nowIso,
+        deaf: false,
+        mute: false,
+      });
+    }
 
     if (verificationToken) {
       await this.sendVerificationMessage(email, verificationToken);

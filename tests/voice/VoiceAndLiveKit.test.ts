@@ -504,9 +504,9 @@ describe('Voice, DM Calls & LiveKit Integration', () => {
     });
     expect(ringRes.status).toBe(204);
 
-    // Bob receives CALL_UPDATE with ringing: [bob.userId]
+    // Bob receives CALL_CREATE with ringing: [bob.userId]
     const bobCallUpdate = await bobConn.client.waitFor(
-      (f) => f.t === 'CALL_UPDATE' && f.d?.channel_id === dm.id,
+      (f) => f.t === 'CALL_CREATE' && f.d?.channel_id === dm.id,
     );
     expect(bobCallUpdate.d.ringing).toEqual([bob.userId]);
 
@@ -882,5 +882,79 @@ describe('Voice, DM Calls & LiveKit Integration', () => {
     await sessionA.client.waitForClose();
     await new Promise((r) => setTimeout(r, 30));
     expect(harness.store.getUserVoiceState(alice.userId)?.sessionId).toBe(sessionB.sessionId);
+  });
+
+  test('generateLiveKitConfigYaml normalizes wildcard/IPv6 hosts and LiveKitService evicts voice states on CHANNEL_DELETE & GUILD_MEMBER_REMOVE', async () => {
+    const cfg0 = loadConfig({
+      server: { host: '0.0.0.0', port: 18080 },
+      voice: { enabled: true, livekitApiKey: 'k', livekitApiSecret: 'secret-12345678901234567890123456' },
+    });
+    expect(generateLiveKitConfigYaml(cfg0)).toContain('http://127.0.0.1:18080/internal/livekit/webhook');
+
+    const cfgV6Any = loadConfig({
+      server: { host: '::', port: 18080 },
+      voice: { enabled: true, livekitApiKey: 'k', livekitApiSecret: 'secret-12345678901234567890123456' },
+    });
+    expect(generateLiveKitConfigYaml(cfgV6Any)).toContain('http://[::1]:18080/internal/livekit/webhook');
+
+    const cfgV6Raw = loadConfig({
+      server: { host: 'fe80::1', port: 18080 },
+      voice: { enabled: true, livekitApiKey: 'k', livekitApiSecret: 'secret-12345678901234567890123456' },
+    });
+    expect(generateLiveKitConfigYaml(cfgV6Raw)).toContain('http://[fe80::1]:18080/internal/livekit/webhook');
+
+    const harness = createVoiceHarness();
+    const alice = await registerUser(harness.baseUrl, 'alice_ev');
+    const bob = await registerUser(harness.baseUrl, 'bob_ev');
+    const aliceConn = await connectAndIdentify(harness, alice.token);
+    const bobConn = await connectAndIdentify(harness, bob.token);
+    const { guildId, voiceChannelId } = await setupGuildWithVoice(harness.baseUrl, alice.token, bob.token);
+
+    // Bob joins voice
+    bobConn.client.send({
+      op: GatewayOpcodes.VOICE_STATE_UPDATE,
+      d: { guild_id: guildId, channel_id: voiceChannelId, self_mute: false, self_deaf: false },
+    });
+    await bobConn.client.waitFor((f) => f.t === 'VOICE_SERVER_UPDATE');
+    expect(harness.store.getUserVoiceState(bob.userId)?.channelId).toBe(voiceChannelId);
+
+    // GUILD_MEMBER_REMOVE evicts Bob's voice state
+    harness.bus.emit('GUILD_MEMBER_REMOVE', { guild_id: guildId, user: { id: bob.userId } });
+    expect(harness.store.getUserVoiceState(bob.userId)).toBeUndefined();
+
+    // Alice joins voice, then CHANNEL_DELETE evicts Alice's voice state
+    aliceConn.client.send({
+      op: GatewayOpcodes.VOICE_STATE_UPDATE,
+      d: { guild_id: guildId, channel_id: voiceChannelId, self_mute: false, self_deaf: false },
+    });
+    await aliceConn.client.waitFor((f) => f.t === 'VOICE_SERVER_UPDATE');
+    expect(harness.store.getUserVoiceState(alice.userId)?.channelId).toBe(voiceChannelId);
+
+    harness.bus.emit('CHANNEL_DELETE', { id: voiceChannelId, type: ChannelTypes.GUILD_VOICE, guild_id: guildId });
+    expect(harness.store.getUserVoiceState(alice.userId)).toBeUndefined();
+
+    // DM call ring emits MESSAGE_CREATE (type CALL) and CALL_CREATE without redundant CALL_UPDATE
+    const dmRes = await fetch(`${harness.baseUrl}/v1/users/@me/channels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ recipient_id: bob.userId }),
+    });
+    const dm = (await dmRes.json()) as { id: string };
+
+    const emitted: Array<{ type: string; payload: unknown }> = [];
+    const unsub = harness.bus.subscribe((ev) => {
+      emitted.push({ type: ev.type, payload: ev.payload });
+    });
+    const ringRes = await fetch(`${harness.baseUrl}/v1/channels/${dm.id}/call/ring`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ recipients: [bob.userId] }),
+    });
+    expect(ringRes.status).toBe(204);
+    unsub();
+
+    expect(emitted.some((e) => e.type === 'MESSAGE_CREATE' && (e.payload as { type: number }).type === 3)).toBe(true);
+    expect(emitted.filter((e) => e.type === 'CALL_CREATE').length).toBe(1);
+    expect(emitted.filter((e) => e.type === 'CALL_UPDATE').length).toBe(0);
   });
 });

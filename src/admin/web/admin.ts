@@ -244,9 +244,94 @@ async function bootstrap(): Promise<void> {
     showView(false);
   };
 
+  const errorEl = byId('login-error');
+
+  // Handle OIDC SSO callback on /admin?code=...&state=...
+  const params = new URLSearchParams(window.location.search);
+  const ssoCode = params.get('code');
+  const ssoState = params.get('state');
+  const clientBinding = sessionStorage.getItem('nf_admin_sso_binding');
+  if (ssoCode && ssoState && clientBinding) {
+    sessionStorage.removeItem('nf_admin_sso_binding');
+    window.history.replaceState({}, '', '/admin');
+    try {
+      const res = await fetch('/v1/auth/sso/complete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          code: ssoCode,
+          state: ssoState,
+          client_binding: clientBinding,
+        }),
+      });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { message?: string };
+        throw new Error(err.message ?? `SSO login failed (${res.status})`);
+      }
+      const data = (await res.json()) as { token: string };
+      setToken(data.token);
+      await loadOverview();
+      showView(true);
+      return;
+    } catch (err) {
+      setToken(null);
+      errorEl.textContent = err instanceof Error ? err.message : 'SSO login failed';
+    }
+  }
+
+  try {
+    const wellKnownRes = await fetch('/.well-known/fluxer');
+    if (wellKnownRes.ok) {
+      const wellKnown = (await wellKnownRes.json()) as {
+        registration_mode?: string;
+        sso?: { enabled?: boolean; enforced?: boolean; display_name?: string | null };
+      };
+      const ssoEnabled = Boolean(wellKnown.sso?.enabled);
+      const ssoOnly = wellKnown.registration_mode === 'sso_only' || Boolean(wellKnown.sso?.enforced);
+      if (ssoEnabled || ssoOnly) {
+        const ssoSection = byId('sso-login-section');
+        const ssoBtn = byId<HTMLButtonElement>('sso-login-btn');
+        const ssoHint = byId('sso-hint');
+        ssoSection.classList.remove('hidden');
+        if (wellKnown.sso?.display_name) {
+          ssoBtn.textContent = `Sign in with ${wellKnown.sso.display_name}`;
+        }
+        if (ssoOnly) {
+          byId('login-form').classList.add('hidden');
+          ssoHint.textContent = 'Local password sign-in is disabled (sso_only).';
+        }
+        ssoBtn.onclick = async () => {
+          errorEl.textContent = '';
+          try {
+            const startRes = await fetch('/v1/auth/sso/start', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                redirect_uri: `${window.location.origin}/admin`,
+              }),
+            });
+            if (!startRes.ok) {
+              const err = (await startRes.json().catch(() => ({}))) as { message?: string };
+              throw new Error(err.message ?? `SSO start failed (${startRes.status})`);
+            }
+            const startData = (await startRes.json()) as {
+              authorization_url: string;
+              client_binding: string;
+            };
+            sessionStorage.setItem('nf_admin_sso_binding', startData.client_binding);
+            window.location.href = startData.authorization_url;
+          } catch (err) {
+            errorEl.textContent = err instanceof Error ? err.message : 'SSO start failed';
+          }
+        };
+      }
+    }
+  } catch {
+    // Ignore discovery failure; password login remains available
+  }
+
   byId<HTMLFormElement>('login-form').onsubmit = async (event) => {
     event.preventDefault();
-    const errorEl = byId('login-error');
     errorEl.textContent = '';
     const login = byId<HTMLInputElement>('login-email').value.trim();
     const password = byId<HTMLInputElement>('login-password').value;

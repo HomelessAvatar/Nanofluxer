@@ -841,4 +841,64 @@ describe('Messaging, Unicode Reactions, Read States & FTS5 Search', () => {
     expect(matchBody.total).toBe(1);
     expect(matchBody.messages.map((m) => m.id)).toEqual([parentMsg.id]);
   });
+
+  test('allowed_mentions: {} suppresses user/role mentions and bulk-delete emits only existingIds', async () => {
+    const { app, snowflakes, bus } = createHarness();
+    const events: DomainEvent[] = [];
+    bus.subscribe((e) => {
+      events.push(e);
+    });
+
+    const alice = await registerUser(app, 'alice_m');
+    const bob = await registerUser(app, 'bob_m');
+
+    const guildRes = await app.request('/v1/guilds', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ name: 'Mention Guild' }),
+    });
+    const guild = (await guildRes.json()) as {
+      id: string;
+      roles: Array<{ id: string }>;
+      channels: Array<{ id: string; type: number }>;
+    };
+    const channelId = guild.channels.find((c) => c.type === ChannelTypes.GUILD_TEXT)!.id;
+    const roleId = guild.roles[0]!.id;
+
+    // 1. allowed_mentions: {} must NOT parse <@userId> or <@&roleId>
+    const msgRes = await app.request(`/v1/channels/${channelId}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({
+        content: `Hello <@${bob.userId}> and <@&${roleId}>`,
+        allowed_mentions: {},
+      }),
+    });
+    expect(msgRes.status).toBe(200);
+    const msg = (await msgRes.json()) as { id: string; mentions: unknown[]; mention_roles: string[] };
+    expect(msg.mentions).toEqual([]);
+    expect(msg.mention_roles).toEqual([]);
+
+    // 2. bulkDeleteMessages emits only existingIds (excluding non-existent IDs)
+    const msg2Res = await app.request(`/v1/channels/${channelId}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ content: 'second' }),
+    });
+    const msg2 = (await msg2Res.json()) as { id: string };
+    const fakeId = snowflakes.generateString();
+
+    events.length = 0;
+    const bulkRes = await app.request(`/v1/channels/${channelId}/messages/bulk-delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ messages: [msg.id, msg2.id, fakeId] }),
+    });
+    expect(bulkRes.status).toBe(204);
+
+    const bulkEvent = events.find((e) => e.type === 'MESSAGE_DELETE_BULK');
+    expect(bulkEvent).toBeDefined();
+    expect((bulkEvent!.payload.ids as string[]).sort()).toEqual([msg.id, msg2.id].sort());
+    expect(bulkEvent!.payload.ids).not.toContain(fakeId);
+  });
 });

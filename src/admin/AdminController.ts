@@ -7,6 +7,8 @@ import type { AppConfig } from '../config/Config';
 import { APIErrorCodes, HttpStatus } from '../core/Constants';
 import { BadRequestError, NotFoundError, ValidationError } from '../core/Errors';
 import type { AppDatabase } from '../db/Database';
+import type { GuildService } from '../guild/GuildService';
+import type { EventBus } from '../runtime/EventBus';
 // @ts-expect-error Bun embeds .ts as text via import attribute for runtime browser transpilation
 import adminTs from './web/admin.ts' with { type: 'text' };
 import adminHtml from './web/index.html' with { type: 'text' };
@@ -14,6 +16,8 @@ import adminHtml from './web/index.html' with { type: 'text' };
 export interface AdminControllerDeps {
   config: AppConfig;
   db: AppDatabase;
+  bus?: EventBus;
+  guildService?: GuildService;
 }
 
 const UserPatchSchema = z
@@ -265,6 +269,10 @@ export function AdminController(app: Hono<AppEnv>, deps: AdminControllerDeps): v
       }
     });
 
+    if (nextDisabled === 1) {
+      deps.bus?.emit('USER_DISABLED', { id: targetId });
+    }
+
     return ctx.json({
       id: targetId,
       is_instance_admin: Boolean(nextAdmin),
@@ -298,12 +306,20 @@ export function AdminController(app: Hono<AppEnv>, deps: AdminControllerDeps): v
     return ctx.json({ guilds: rows });
   });
 
-  app.delete('/admin/api/guilds/:id', (ctx) => {
+  app.delete('/admin/api/guilds/:id', async (ctx) => {
     const guildId = ctx.req.param('id');
+    if (deps.guildService) {
+      const deleted = await deps.guildService.deleteGuildAsAdmin(guildId);
+      if (!deleted) {
+        throw new NotFoundError({ code: APIErrorCodes.NOT_FOUND, message: 'Guild not found' });
+      }
+      return ctx.body(null, HttpStatus.NO_CONTENT);
+    }
     const result = db.sqlite.query('DELETE FROM guilds WHERE id = ?').run(guildId);
     if (result.changes === 0) {
       throw new NotFoundError({ code: APIErrorCodes.NOT_FOUND, message: 'Guild not found' });
     }
+    deps.bus?.emit('GUILD_DELETE', { id: guildId });
     return ctx.body(null, HttpStatus.NO_CONTENT);
   });
 }

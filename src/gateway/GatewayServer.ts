@@ -312,6 +312,18 @@ export class GatewayServer {
     if (hooks.onDisconnect !== undefined) this.onDisconnectHook = hooks.onDisconnect;
   }
 
+  /** Forcefully disconnects all active Gateway WebSockets and expires sessions for a user (e.g. on account disable). */
+  disconnectUser(userId: string): void {
+    const sockets = [...(this.socketsByUser.get(userId) ?? [])];
+    for (const ws of sockets) {
+      this.closeSocket(ws, GatewayCloseCodes.AUTHENTICATION_FAILED, 'Account disabled');
+    }
+    const sessions = [...(this.sessionsByUser.get(userId) ?? [])];
+    for (const session of sessions) {
+      this.expireSession(session.sessionId);
+    }
+  }
+
   /** Returns the count of currently open WebSocket connections. */
   getActiveConnectionCount(): number {
     return this.connections.size;
@@ -428,12 +440,7 @@ export class GatewayServer {
       d: { heartbeat_interval: this.heartbeatIntervalMs },
     });
 
-    ws.data.identifyTimer = setTimeout(() => {
-      if (!ws.data.authenticated) {
-        this.closeSocket(ws, GatewayCloseCodes.SESSION_TIMEOUT, 'Identify timeout');
-      }
-    }, this.identifyTimeoutMs);
-    ws.data.identifyTimer.unref?.();
+    this.armIdentifyTimer(ws);
 
     const checkInterval = Math.max(25, Math.floor(this.heartbeatIntervalMs / 3));
     const timeoutMs = Math.ceil(this.heartbeatIntervalMs * 1.5);
@@ -727,11 +734,13 @@ export class GatewayServer {
       (session.disconnectedAt !== null && Date.now() - session.disconnectedAt > this.resumeTtlMs)
     ) {
       this.sendRawFrame(ws, { op: GatewayOpcodes.INVALID_SESSION, d: false });
+      this.armIdentifyTimer(ws);
       return;
     }
 
     if (data.seq > session.seq || data.seq < session.replayFloor) {
       this.sendRawFrame(ws, { op: GatewayOpcodes.INVALID_SESSION, d: false });
+      this.armIdentifyTimer(ws);
       return;
     }
 
@@ -1016,6 +1025,16 @@ export class GatewayServer {
     }
   }
 
+  private armIdentifyTimer(ws: ServerWebSocket<GatewaySocketData>): void {
+    this.clearIdentifyTimer(ws);
+    ws.data.identifyTimer = setTimeout(() => {
+      if (!ws.data.authenticated) {
+        this.closeSocket(ws, GatewayCloseCodes.SESSION_TIMEOUT, 'Identify timeout');
+      }
+    }, this.identifyTimeoutMs);
+    ws.data.identifyTimer.unref?.();
+  }
+
   private clearIdentifyTimer(ws: ServerWebSocket<GatewaySocketData>): void {
     if (ws.data.identifyTimer) {
       clearTimeout(ws.data.identifyTimer);
@@ -1227,6 +1246,10 @@ export class GatewayServer {
 
       case 'USER_UPDATE':
         this.sendToUser(event.payload.id, 'USER_UPDATE', event.payload);
+        return;
+
+      case 'USER_DISABLED':
+        this.disconnectUser(event.payload.id);
         return;
 
       case 'READ_STATE_UPDATE':

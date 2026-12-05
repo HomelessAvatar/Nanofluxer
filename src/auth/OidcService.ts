@@ -216,7 +216,7 @@ export class OidcService {
 
   private getDefaultRedirectUri(): string {
     const publicUrl = this.config.server.publicUrl.replace(/\/+$/, '');
-    return `${publicUrl}/auth/callback`;
+    return `${publicUrl}/auth/sso/callback`;
   }
 
   private isConfigured(): boolean {
@@ -256,7 +256,12 @@ export class OidcService {
       return defaultUri;
     }
     const publicUrl = this.config.server.publicUrl.replace(/\/+$/, '');
-    if (trimmed === `${publicUrl}/auth/sso/callback` || trimmed === SSO_MOBILE_CALLBACK_URI) {
+    if (
+      trimmed === `${publicUrl}/auth/sso/callback` ||
+      trimmed === `${publicUrl}/auth/callback` ||
+      (this.config.admin.webEnabled && trimmed === `${publicUrl}/admin`) ||
+      trimmed === SSO_MOBILE_CALLBACK_URI
+    ) {
       return trimmed;
     }
     throw ValidationError.fromPath('redirect_uri', 'INVALID_URL_FORMAT', 'Invalid SSO redirect_uri');

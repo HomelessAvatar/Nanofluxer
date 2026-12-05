@@ -40,7 +40,7 @@ export function startNanofluxerServer(config: AppConfig): RunningServer & { live
   const emailDriver = createEmailDriver(config);
   const storageDriver = new LocalStorageDriver(config.media.dataDir);
 
-  const authService = new AuthService({ db, config, snowflakes, store, email: emailDriver });
+  const authService = new AuthService({ db, config, snowflakes, store, email: emailDriver, bus });
   const oidcService = new OidcService({ db, config, snowflakes, store, authService });
   const attachmentService = new AttachmentService({ db, config, snowflakes, storage: storageDriver });
   const auditLogService = new AuditLogService({ db, snowflakes, bus });
