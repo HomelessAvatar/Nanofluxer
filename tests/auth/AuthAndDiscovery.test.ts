@@ -96,7 +96,9 @@ describe('Instance Discovery (/.well-known/fluxer)', () => {
       mode: 'open',
       admin_registration_urls_enabled: false,
     });
-    expect(body.push).toEqual({ public_vapid_key: null });
+    expect(typeof body.push.public_vapid_key).toBe('string');
+    expect(body.push.public_vapid_key.length).toBeGreaterThan(0);
+    expect(body.push.delivery_mode).toBe('direct');
 
     const v1Res = await app.request('/v1/.well-known/fluxer');
     expect(v1Res.status).toBe(200);

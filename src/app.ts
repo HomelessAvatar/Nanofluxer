@@ -26,6 +26,8 @@ import { MessageService } from './message/MessageService';
 import { AuditLogService } from './moderation/AuditLogService';
 import { ModerationController } from './moderation/ModerationController';
 import { ModerationService } from './moderation/ModerationService';
+import { PushController } from './push/PushController';
+import { PushDispatcher } from './push/PushDispatcher';
 import type { EphemeralStore } from './runtime/EphemeralStore';
 import type { EventBus } from './runtime/EventBus';
 import { SearchController } from './search/SearchController';
@@ -52,6 +54,7 @@ export interface HttpAppDeps {
   liveKitService?: LiveKitService;
   auditLogService?: AuditLogService;
   moderationService?: ModerationService;
+  pushDispatcher?: PushDispatcher;
   ssoProvider?: SsoProviderHook;
   pushConfigProvider?: PushConfigProviderHook;
   registerRoutes?: (
@@ -66,6 +69,7 @@ export interface HttpAppDeps {
       liveKitService: LiveKitService;
       auditLogService: AuditLogService;
       moderationService: ModerationService;
+      pushDispatcher: PushDispatcher;
     },
   ) => void;
 }
@@ -153,6 +157,18 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
       bus: deps.bus,
       snowflakes: deps.snowflakes,
     });
+  const pushDispatcher =
+    deps.pushDispatcher ??
+    new PushDispatcher({
+      db: deps.db,
+      config: deps.config,
+      bus: deps.bus,
+      store: deps.store,
+      snowflakes: deps.snowflakes,
+    });
+  if (!deps.pushDispatcher && deps.bus) {
+    pushDispatcher.start();
+  }
 
   const routes = new Hono<AppEnv>({ strict: true });
   routes.onError(errorHandler);
@@ -184,7 +200,7 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
   InstanceController(routes, {
     config: deps.config,
     ssoProvider: deps.ssoProvider ?? (() => oidcService.getPublicStatus()),
-    pushConfigProvider: deps.pushConfigProvider,
+    pushConfigProvider: deps.pushConfigProvider ?? (() => pushDispatcher.getPushDiscoveryConfig()),
   });
   AuthController(routes, { authService, oidcService, config: deps.config });
   GatewayController(routes, { config: deps.config, db: deps.db });
@@ -194,6 +210,7 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
   MessageController(routes, { messageService });
   SearchController(routes, { searchService });
   VoiceController(routes, { liveKitService });
+  PushController(routes, { pushDispatcher });
   deps.registerRoutes?.(routes, {
     authService,
     emailDriver,
@@ -204,6 +221,7 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
     liveKitService,
     auditLogService,
     moderationService,
+    pushDispatcher,
   });
 
   const app = new Hono<AppEnv>({ strict: true });
