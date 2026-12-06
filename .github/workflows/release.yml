@@ -17,6 +17,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.4.4"
@@ -30,6 +32,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.4.4"
@@ -51,6 +55,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.4.4"
@@ -72,6 +78,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: docker/setup-qemu-action@v3
 
@@ -110,6 +118,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/download-artifact@v4
         with:
@@ -125,8 +135,34 @@ jobs:
           WIN_SHA=$(sha256sum release-assets/nanofluxer-windows-x64.exe | awk '{print toupper($1)}')
           sed "s/0000000000000000000000000000000000000000000000000000000000000000/${WIN_SHA}/" packaging/winget/nanofluxer.yaml > release-assets/nanofluxer.winget.yaml
 
+          TAG="${GITHUB_REF_NAME}"
+          PREV_TAG=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)
+          {
+            echo "## Nanofluxer ${TAG}"
+            echo ""
+            echo "### Docker Image"
+            echo "\`\`\`sh"
+            echo "docker pull ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/nanofluxer:${TAG#v}"
+            echo "\`\`\`"
+            echo ""
+            echo "### Binaries"
+            echo "- \`nanofluxer-linux-x64\` (Linux x86_64)"
+            echo "- \`nanofluxer-linux-arm64\` (Linux ARM64)"
+            echo "- \`nanofluxer-windows-x64.exe\` (Windows x64)"
+            echo "- \`SHA256SUMS.txt\`"
+            echo ""
+            echo "### Commits"
+            if [ -n "$PREV_TAG" ]; then
+              git log "${PREV_TAG}..${TAG}" --pretty=format:"- %s (%h)"
+            else
+              git log "${TAG}" --pretty=format:"- %s (%h)"
+            fi
+            echo ""
+          } > release-assets/RELEASE_NOTES.md
+
       - uses: softprops/action-gh-release@v2
         with:
+          body_path: release-assets/RELEASE_NOTES.md
           generate_release_notes: true
           files: |
             release-assets/nanofluxer-linux-x64
