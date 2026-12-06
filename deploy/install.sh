@@ -21,7 +21,7 @@ if [ "$OS" != "linux" ]; then
   exit 1
 fi
 
-BIN_URL="https://github.com/nanofluxer/nanofluxer/releases/download/v${VERSION}/nanofluxer-linux-${ARCH}"
+BIN_URL="https://github.com/HomelessAvatar/Nanofluxer/releases/download/v${VERSION}/nanofluxer-linux-${ARCH}"
 TMP_BIN="$(mktemp)"
 trap 'rm -f "$TMP_BIN"' EXIT
 

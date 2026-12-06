@@ -7,7 +7,7 @@
     <title>Nanofluxer</title>
     <authors>Nanofluxer Contributors</authors>
     <license type="expression">AGPL-3.0-or-later</license>
-    <projectUrl>https://github.com/nanofluxer/nanofluxer</projectUrl>
+    <projectUrl>https://github.com/HomelessAvatar/Nanofluxer</projectUrl>
     <requireLicenseAcceptance>false</requireLicenseAcceptance>
     <description>Ultra-lightweight AGPLv3 single-binary Bun + SQLite server compatible with fluxer_app.</description>
     <tags>nanofluxer fluxer chat voice livekit sqlite bun</tags>

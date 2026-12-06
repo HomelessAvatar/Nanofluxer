@@ -10,7 +10,7 @@ Moniker: nanofluxer
 Installers:
   - Architecture: x64
     InstallerType: portable
-    InstallerUrl: https://github.com/nanofluxer/nanofluxer/releases/download/v0.1.0/nanofluxer-windows-x64.exe
+    InstallerUrl: https://github.com/HomelessAvatar/Nanofluxer/releases/download/v0.1.0/nanofluxer-windows-x64.exe
     InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
     Commands:
       - nanofluxer
