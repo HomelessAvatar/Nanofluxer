@@ -1,5 +1,6 @@
 .worktrees/
 .superpowers/
+.gemini/
 node_modules/
 dist/
 *.db

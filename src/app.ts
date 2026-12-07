@@ -271,6 +271,24 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
     }
 
     const report = deps.db.writeTransaction(() => {
+      if (guild_id !== undefined) {
+        const guildRow = deps.db.sqlite
+          .query('SELECT id FROM guilds WHERE id = ?')
+          .get(guild_id) as { id: string } | null;
+        if (!guildRow) {
+          throw new NotFoundError({ message: 'Guild not found' });
+        }
+      }
+
+      if (channel_id !== undefined) {
+        const channelRow = deps.db.sqlite
+          .query('SELECT id FROM channels WHERE id = ?')
+          .get(channel_id) as { id: string } | null;
+        if (!channelRow) {
+          throw new NotFoundError({ message: 'Channel not found' });
+        }
+      }
+
       const existingOpen = deps.db.sqlite
         .query(
           "SELECT id FROM reports WHERE reporter_id = ? AND target_type = ? AND target_id = ? AND status = 'open'",

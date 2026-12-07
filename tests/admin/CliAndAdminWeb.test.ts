@@ -608,4 +608,44 @@ describe('POST /reports and POST /v1/reports', () => {
     const stored = db.sqlite.query('SELECT COUNT(*) AS count FROM reports').get() as { count: number };
     expect(stored.count).toBe(2);
   });
+
+  test('returns 404 when optional guild_id or channel_id does not exist', async () => {
+    const { app, db } = createHarness();
+    try {
+      const reporter = await registerUser(app, 'reporter2', 'reporter2@example.com');
+      const target = await registerUser(app, 'target2', 'target2@example.com');
+
+      const badGuildRes = await app.request('/v1/reports', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${reporter.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          target_type: 'user',
+          target_id: target.userId,
+          guild_id: '999999999999999999',
+          reason: 'Invalid guild_id',
+        }),
+      });
+      expect(badGuildRes.status).toBe(404);
+
+      const badChannelRes = await app.request('/v1/reports', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${reporter.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          target_type: 'user',
+          target_id: target.userId,
+          channel_id: '999999999999999999',
+          reason: 'Invalid channel_id',
+        }),
+      });
+      expect(badChannelRes.status).toBe(404);
+    } finally {
+      db.close();
+    }
+  });
 });
