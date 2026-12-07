@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 PackageIdentifier: Nanofluxer.Nanofluxer
-PackageVersion: 0.3.3
+PackageVersion: 0.3.4
 PackageLocale: en-US
 Publisher: Nanofluxer Contributors
 PackageName: Nanofluxer
@@ -10,7 +10,7 @@ Moniker: nanofluxer
 Installers:
   - Architecture: x64
     InstallerType: portable
-    InstallerUrl: https://github.com/HomelessAvatar/Nanofluxer/releases/download/v0.3.3/nanofluxer-windows-x64.exe
+    InstallerUrl: https://github.com/HomelessAvatar/Nanofluxer/releases/download/v0.3.4/nanofluxer-windows-x64.exe
     InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
     Commands:
       - nanofluxer

@@ -929,6 +929,28 @@ describe('Local Auth & /users/@me', () => {
         headers: { Authorization: alice.token },
       });
       expect(((await sessionsAfter.json()) as unknown[]).length).toBe(1);
+
+      // Brand assets & discovery branding defaults
+      for (const [path, expectedType] of [
+        ['/brand/logo.png', 'image/png'],
+        ['/brand/icon.png', 'image/png'],
+        ['/brand/favicon.png', 'image/png'],
+        ['/brand/logo.svg', 'image/svg+xml'],
+        ['/favicon.ico', 'image/x-icon'],
+      ] as const) {
+        const assetRes = await app.request(path);
+        expect(assetRes.status).toBe(200);
+        expect(assetRes.headers.get('content-type')).toContain(expectedType);
+      }
+
+      const wkRes = await app.request('/.well-known/fluxer');
+      const wkJson = (await wkRes.json()) as {
+        app_public: { branding: { icon_url: string; logo_url: string; favicon_url: string; theme_color: string } };
+      };
+      expect(wkJson.app_public.branding.icon_url).toContain('/brand/icon.png');
+      expect(wkJson.app_public.branding.logo_url).toContain('/brand/logo.png');
+      expect(wkJson.app_public.branding.favicon_url).toContain('/brand/favicon.png');
+      expect(wkJson.app_public.branding.theme_color).toBe('#4641D9');
     } finally {
       db.close();
     }

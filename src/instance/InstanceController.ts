@@ -4,6 +4,11 @@ import type { Hono } from 'hono';
 import type { AppEnv } from '../auth/AuthMiddleware';
 import type { AppConfig } from '../config/Config';
 import type { AppDatabase } from '../db/Database';
+import faviconIcoPath from '../assets/brand/favicon.ico' with { type: 'file' };
+import faviconPngPath from '../assets/brand/favicon.png' with { type: 'file' };
+import iconPngPath from '../assets/brand/icon.png' with { type: 'file' };
+import logoPngPath from '../assets/brand/logo.png' with { type: 'file' };
+import logoSvgText from '../assets/brand/logo.svg' with { type: 'text' };
 
 export interface InstanceSettings {
   product_name: string;
@@ -162,6 +167,29 @@ export function InstanceController(app: Hono<AppEnv>, deps: InstanceControllerDe
 
   app.get('/_health', (ctx) => ctx.text('OK'));
 
+  const serveBinaryAsset = (filePath: string, contentType: string) => async () => {
+    const data = await Bun.file(filePath).arrayBuffer();
+    return new Response(data, {
+      status: 200,
+      headers: {
+        'Content-Type': contentType,
+        'Cache-Control': 'public, max-age=86400',
+      },
+    });
+  };
+
+  app.get('/brand/logo.png', serveBinaryAsset(logoPngPath, 'image/png'));
+  app.get('/brand/icon.png', serveBinaryAsset(iconPngPath, 'image/png'));
+  app.get('/brand/favicon.png', serveBinaryAsset(faviconPngPath, 'image/png'));
+  app.get('/brand/favicon.ico', serveBinaryAsset(faviconIcoPath, 'image/x-icon'));
+  app.get('/favicon.ico', serveBinaryAsset(faviconIcoPath, 'image/x-icon'));
+  app.get('/brand/logo.svg', (ctx) =>
+    ctx.body(logoSvgText as unknown as string, 200, {
+      'Content-Type': 'image/svg+xml; charset=utf-8',
+      'Cache-Control': 'public, max-age=86400',
+    }),
+  );
+
   app.get('/.well-known/fluxer', async (ctx) => {
     ctx.header('Access-Control-Allow-Origin', '*');
     const [sso, push] = await Promise.all([ssoProvider(), pushConfigProvider()]);
@@ -257,13 +285,13 @@ export function InstanceController(app: Hono<AppEnv>, deps: InstanceControllerDe
       app_public: {
         branding: {
           product_name: settings.product_name,
-          icon_url: settings.icon_url,
+          icon_url: settings.icon_url ?? `${publicUrl}/brand/icon.png`,
           symbol_url: null,
-          logo_url: settings.logo_url,
+          logo_url: settings.logo_url ?? `${publicUrl}/brand/logo.png`,
           wordmark_url: null,
-          favicon_url: settings.favicon_url,
-          favicon_dark_url: null,
-          theme_color: settings.theme_color,
+          favicon_url: settings.favicon_url ?? `${publicUrl}/brand/favicon.png`,
+          favicon_dark_url: settings.favicon_url ?? `${publicUrl}/brand/favicon.png`,
+          theme_color: settings.theme_color ?? '#4641D9',
           status_page_url: null,
           status_page_instatus: false,
           status_page_incident_history_url: null,
