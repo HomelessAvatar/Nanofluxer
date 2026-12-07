@@ -59,7 +59,7 @@ services:
       - FLUXER_SELF_HOSTED=true
       - DISCOVERY_UPSTREAM_URL=http://nanofluxer:18080/.well-known/fluxer
       - FLUXER_MEDIA_ENDPOINT=${NANOFLUXER_PUBLIC_URL:-https://chat.example.com}/media
-      - FLUXER_STATIC_CDN_ENDPOINT=${NANOFLUXER_PUBLIC_URL:-https://chat.example.com}
+      - FLUXER_STATIC_CDN_ENDPOINT=${FLUXER_STATIC_CDN_ENDPOINT:-https://fluxerstatic.com}
       - FLUXER_APP_PROXY_SAME_ORIGIN_HOSTS=${NANOFLUXER_DOMAIN:-chat.example.com}
     depends_on:
       - nanofluxer
