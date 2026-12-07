@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 set -eu
 
-VERSION="${NANOFLUXER_VERSION:-0.2.1}"
+VERSION="${NANOFLUXER_VERSION:-0.2.2}"
 INSTALL_DIR="${NANOFLUXER_INSTALL_DIR:-/usr/local/bin}"
 DATA_DIR="${NANOFLUXER_DATA_DIR:-/var/lib/nanofluxer}"
 CONFIG_DIR="${NANOFLUXER_CONFIG_DIR:-/etc/nanofluxer}"

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { randomBytes } from 'node:crypto';
+import * as zlib from 'node:zlib';
 import type { Server, ServerWebSocket, WebSocketHandler } from 'bun';
 import type { AuthService, UserPartialResponse, UserRecord } from '../auth/AuthService';
 import {
@@ -42,6 +43,80 @@ export interface GatewaySocketData {
   subscriptions: Map<string, Record<string, unknown>>;
   guildIds: Set<string>;
   apiVersion: number;
+  zstdCodec: ZstdStreamCodec | null;
+}
+
+class ZstdStreamCodec {
+  private readonly compressor = zlib.createZstdCompress();
+  private readonly decompressor = zlib.createZstdDecompress();
+  private readonly compChunks: Buffer[] = [];
+  private readonly decompChunks: Buffer[] = [];
+  private sendQueue: Promise<void> = Promise.resolve();
+  private recvQueue: Promise<void> = Promise.resolve();
+  private destroyed = false;
+
+  constructor() {
+    this.compressor.on('data', (chunk: Buffer) => this.compChunks.push(chunk));
+    this.decompressor.on('data', (chunk: Buffer) => this.decompChunks.push(chunk));
+  }
+
+  enqueueCompress(payload: string, onCompressed: (frame: Buffer) => void): void {
+    this.sendQueue = this.sendQueue.then(
+      () =>
+        new Promise<void>((resolve) => {
+          if (this.destroyed) {
+            resolve();
+            return;
+          }
+          this.compChunks.length = 0;
+          this.compressor.write(payload);
+          this.compressor.flush(() => {
+            if (!this.destroyed && this.compChunks.length > 0) {
+              onCompressed(Buffer.concat(this.compChunks));
+            }
+            this.compChunks.length = 0;
+            resolve();
+          });
+        }),
+    );
+  }
+
+  enqueueDecompress(data: Buffer, onText: (text: string) => void, onError: () => void): void {
+    this.recvQueue = this.recvQueue.then(
+      () =>
+        new Promise<void>((resolve) => {
+          if (this.destroyed) {
+            resolve();
+            return;
+          }
+          this.decompChunks.length = 0;
+          const handleErr = () => {
+            this.decompChunks.length = 0;
+            this.decompressor.off('error', handleErr);
+            onError();
+            resolve();
+          };
+          this.decompressor.once('error', handleErr);
+          this.decompressor.write(data);
+          this.decompressor.flush(() => {
+            this.decompressor.off('error', handleErr);
+            if (!this.destroyed) {
+              const out = Buffer.concat(this.decompChunks).toString('utf8');
+              this.decompChunks.length = 0;
+              onText(out);
+            }
+            resolve();
+          });
+        }),
+    );
+  }
+
+  destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.compressor.destroy();
+    this.decompressor.destroy();
+  }
 }
 
 export interface GatewayVoiceStateUpdateContext {
@@ -339,10 +414,16 @@ export class GatewayServer {
     const versionParam = url.searchParams.get('v');
     const apiVersion = versionParam === null ? 1 : Number(versionParam);
     const encodingParam = url.searchParams.get('encoding') ?? 'json';
+    const compressParam = url.searchParams.get('compress') ?? 'none';
 
     if (encodingParam !== 'json') {
       return false;
     }
+    if (compressParam !== 'none' && compressParam !== 'zstd-stream') {
+      return false;
+    }
+
+    const zstdCodec = compressParam === 'zstd-stream' ? new ZstdStreamCodec() : null;
 
     const upgraded = server.upgrade(req, {
       data: {
@@ -361,9 +442,13 @@ export class GatewayServer {
         subscriptions: new Map(),
         guildIds: new Set(),
         apiVersion: Number.isInteger(apiVersion) ? apiVersion : 0,
+        zstdCodec,
       },
     });
 
+    if (!upgraded && zstdCodec) {
+      zstdCodec.destroy();
+    }
     return upgraded;
   }
 
@@ -453,12 +538,20 @@ export class GatewayServer {
   }
 
   private handleMessage(ws: ServerWebSocket<GatewaySocketData>, rawMessage: string | Buffer): void {
-    let text: string;
-    if (typeof rawMessage === 'string') {
-      text = rawMessage;
-    } else {
-      text = Buffer.from(rawMessage).toString('utf8');
+    if (typeof rawMessage !== 'string' && ws.data.zstdCodec) {
+      const buf = Buffer.from(rawMessage);
+      ws.data.zstdCodec.enqueueDecompress(
+        buf,
+        (text) => this.processDecodedMessage(ws, text),
+        () => this.closeSocket(ws, GatewayCloseCodes.DECODE_ERROR, 'Invalid zstd-stream payload'),
+      );
+      return;
     }
+    const text = typeof rawMessage === 'string' ? rawMessage : Buffer.from(rawMessage).toString('utf8');
+    this.processDecodedMessage(ws, text);
+  }
+
+  private processDecodedMessage(ws: ServerWebSocket<GatewaySocketData>, text: string): void {
 
     let parsed: unknown;
     try {
@@ -524,6 +617,8 @@ export class GatewayServer {
   private handleClose(ws: ServerWebSocket<GatewaySocketData>, code: number, reason: string): void {
     this.connections.delete(ws);
     this.clearSocketTimers(ws);
+    ws.data.zstdCodec?.destroy();
+    ws.data.zstdCodec = null;
 
     const { authenticated, userId, sessionId } = ws.data;
 
@@ -1009,7 +1104,18 @@ export class GatewayServer {
 
   private sendRawFrame(ws: ServerWebSocket<GatewaySocketData>, frame: Record<string, unknown>): boolean {
     try {
-      ws.send(JSON.stringify(frame));
+      const json = JSON.stringify(frame);
+      if (ws.data.zstdCodec) {
+        ws.data.zstdCodec.enqueueCompress(json, (compressed) => {
+          try {
+            ws.send(compressed);
+          } catch {
+            // Ignore closed socket errors.
+          }
+        });
+        return true;
+      }
+      ws.send(json);
       return true;
     } catch {
       return false;

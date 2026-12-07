@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { afterEach, describe, expect, test } from 'bun:test';
+import * as zlib from 'node:zlib';
 import { createHttpApp } from '../../src/app';
 import { loadConfig } from '../../src/config/Config';
 import {
@@ -824,5 +825,93 @@ describe('Real-Time WebSocket Gateway (Bun.serve)', () => {
     harness.bus.emit('USER_DISABLED', { id: alice.userId });
     const disabledClose = await activeConn.client.waitForClose();
     expect(disabledClose.code).toBe(GatewayCloseCodes.AUTHENTICATION_FAILED);
+  });
+
+  test('supports compress=zstd-stream bidirectional streaming compression', async () => {
+    const harness = createGatewayHarness({ heartbeatIntervalMs: 5000 });
+    const alice = await registerUser(harness.baseUrl, 'zstd_alice');
+
+    const comp = zlib.createZstdCompress();
+    const decomp = zlib.createZstdDecompress();
+    const compChunks: Buffer[] = [];
+    const decompChunks: Buffer[] = [];
+    comp.on('data', (c: Buffer) => compChunks.push(c));
+    decomp.on('data', (c: Buffer) => decompChunks.push(c));
+
+    const ws = new WebSocket(`${harness.wsUrl}?v=1&encoding=json&compress=zstd-stream`);
+    ws.binaryType = 'arraybuffer';
+
+    const frames: Array<Record<string, unknown>> = [];
+    let recvQueue: Promise<void> = Promise.resolve();
+
+    const waitForFrame = (pred: (f: Record<string, unknown>) => boolean, timeoutMs = 4000): Promise<Record<string, unknown>> => {
+      const existing = frames.find(pred);
+      if (existing) return Promise.resolve(existing);
+      return new Promise((resolve, reject) => {
+        const start = Date.now();
+        const iv = setInterval(() => {
+          const match = frames.find(pred);
+          if (match) {
+            clearInterval(iv);
+            resolve(match);
+          } else if (Date.now() - start > timeoutMs) {
+            clearInterval(iv);
+            reject(new Error('Timed out waiting for zstd-stream gateway frame'));
+          }
+        }, 10);
+      });
+    };
+
+    const sendCompressed = (payload: Record<string, unknown>): Promise<void> =>
+      new Promise((resolve) => {
+        compChunks.length = 0;
+        comp.write(JSON.stringify(payload));
+        comp.flush(() => {
+          ws.send(Buffer.concat(compChunks));
+          compChunks.length = 0;
+          resolve();
+        });
+      });
+
+    ws.onmessage = (ev) => {
+      const buf = Buffer.from(ev.data as ArrayBuffer);
+      recvQueue = recvQueue.then(
+        () =>
+          new Promise<void>((resolve) => {
+            decompChunks.length = 0;
+            decomp.write(buf);
+            decomp.flush(() => {
+              const text = Buffer.concat(decompChunks).toString('utf8');
+              decompChunks.length = 0;
+              frames.push(JSON.parse(text) as Record<string, unknown>);
+              resolve();
+            });
+          }),
+      );
+    };
+
+    try {
+      const hello = await waitForFrame((f) => f.op === GatewayOpcodes.HELLO);
+      expect((hello.d as { heartbeat_interval: number }).heartbeat_interval).toBe(5000);
+
+      await sendCompressed({
+        op: GatewayOpcodes.IDENTIFY,
+        d: {
+          token: alice.token,
+          properties: { os: 'Linux', browser: 'Chrome', device: '' },
+        },
+      });
+
+      const ready = await waitForFrame((f) => f.op === GatewayOpcodes.DISPATCH && f.t === 'READY');
+      expect((ready.d as { user: { username: string } }).user.username).toBe('zstd_alice');
+
+      await sendCompressed({ op: GatewayOpcodes.HEARTBEAT, d: 1 });
+      const ack = await waitForFrame((f) => f.op === GatewayOpcodes.HEARTBEAT_ACK);
+      expect(ack.op).toBe(GatewayOpcodes.HEARTBEAT_ACK);
+    } finally {
+      ws.close();
+      comp.destroy();
+      decomp.destroy();
+    }
   });
 });
