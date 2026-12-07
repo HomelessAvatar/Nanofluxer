@@ -378,6 +378,12 @@ export class LiveKitService {
     return guildId ? `guild_${guildId}_channel_${channelId}` : `dm_channel_${channelId}`;
   }
 
+  /** Returns the current LiveKit participant identity (`user_<id>_<connectionId>`) if tracked, or `null`. */
+  getParticipantIdentity(userId: string): string | null {
+    const connectionId = this.connectionIdsByUser.get(userId);
+    return connectionId ? `user_${userId}_${connectionId}` : null;
+  }
+
   /** Returns the client-facing LiveKit WebSocket endpoint URL. */
   getEndpoint(): string {
     return resolveLiveKitEndpoint(this.config);

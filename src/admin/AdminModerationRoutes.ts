@@ -174,6 +174,7 @@ export function registerAdminModerationRoutes(
   app.delete('/admin/api/voice/users/:user_id', async (ctx) => {
     const userId = ctx.req.param('user_id');
 
+    const participantIdentity = deps.liveKitService?.getParticipantIdentity(userId) ?? `user_${userId}`;
     let removed = deps.liveKitService ? deps.liveKitService.cleanupUserVoiceState(userId) : null;
     if (!deps.liveKitService && deps.store) {
       removed = deps.store.clearUserVoiceState(userId);
@@ -204,7 +205,7 @@ export function registerAdminModerationRoutes(
 
     if (deps.liveKitService) {
       const room = deps.liveKitService.getRoomName(removed.guildId, removed.channelId);
-      await tryRemoveLiveKitParticipant(deps, room, `user_${userId}`);
+      await tryRemoveLiveKitParticipant(deps, room, participantIdentity);
     }
 
     return ctx.body(null, HttpStatus.NO_CONTENT);

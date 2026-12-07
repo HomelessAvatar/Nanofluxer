@@ -13,6 +13,7 @@ import { SnowflakeGenerator } from '../../src/core/Snowflake';
 import { openDatabase, type AppDatabase } from '../../src/db/Database';
 import { EphemeralStore } from '../../src/runtime/EphemeralStore';
 import { EventBus } from '../../src/runtime/EventBus';
+import { LiveKitService } from '../../src/voice/LiveKitService';
 
 interface TestHarness {
   db: AppDatabase;
@@ -33,7 +34,7 @@ function makeTempDir(prefix = 'nanofluxer-admin-v2-'): string {
 
 function createHarness(
   overrides: ConfigOverrides = {},
-  extraDeps: { oidcService?: OidcService } = {},
+  extraDeps: { oidcService?: OidcService; liveKitService?: LiveKitService } = {},
 ): TestHarness {
   const config = loadConfig({
     server: { publicUrl: 'https://chat.example.com' },
@@ -51,6 +52,7 @@ function createHarness(
     store,
     bus,
     oidcService: extraDeps.oidcService,
+    liveKitService: extraDeps.liveKitService,
   });
   const harness = { db, store, bus, snowflakes, app };
   harnesses.push(harness);
@@ -712,6 +714,105 @@ describe('Admin Panel v2 API — Part 2 (Voice, Messages, Bans, Reports, System 
       headers: { Authorization: `Bearer ${admin.token}` },
     });
     expect(kickMissing.status).toBe(404);
+  });
+
+  test('DELETE /admin/api/voice/users/:user_id sends full user_<id>_<connectionId> identity to LiveKit RemoveParticipant', async () => {
+    const voiceOverrides: ConfigOverrides = {
+      server: { publicUrl: 'https://chat.example.com' },
+      admin: { webEnabled: true, cliOnly: false },
+      voice: {
+        enabled: true,
+        livekitInternalUrl: 'http://127.0.0.1:17880',
+        livekitApiKey: 'devkey',
+        livekitApiSecret: 'secret_at_least_32_bytes_long_1234',
+      },
+    };
+    const config = loadConfig(voiceOverrides);
+    const db = openDatabase(':memory:');
+    const snowflakes = new SnowflakeGenerator({ workerId: 1 });
+    const store = new EphemeralStore({ cleanupIntervalMs: 0 });
+    const bus = new EventBus();
+    const liveKitService = new LiveKitService({ db, config, store, bus, snowflakes });
+    const app = createHttpApp({ config, db, snowflakes, store, bus, liveKitService });
+    harnesses.push({ db, store, bus, snowflakes, app });
+
+    const admin = await registerAdmin(app, db);
+    const alice = await registerUser(app, 'alicevk', 'alicevk@example.com');
+
+    const guildRes = await app.request('/v1/guilds', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'LK Guild' }),
+    });
+    const guild = (await guildRes.json()) as { id: string };
+    await app.request(`/v1/guilds/${guild.id}/members/${alice.userId}`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    db.sqlite
+      .query('INSERT OR IGNORE INTO guild_members (guild_id, user_id) VALUES (?, ?)')
+      .run(guild.id, alice.userId);
+
+    const chanRes = await app.request(`/v1/guilds/${guild.id}/channels`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'lk-voice', type: 2 }),
+    });
+    const voiceChannel = (await chanRes.json()) as { id: string };
+
+    let capturedConnectionId: string | null = null;
+    const unsubServer = bus.on('VOICE_SERVER_UPDATE', (payload) => {
+      if (payload.user_id === alice.userId && payload.connection_id) {
+        capturedConnectionId = payload.connection_id;
+      }
+    });
+    await liveKitService.handleGatewayVoiceStateUpdate({
+      userId: alice.userId,
+      sessionId: 'sess-lk-1',
+      guildId: guild.id,
+      channelId: voiceChannel.id,
+      ws: {} as never,
+      data: {
+        guild_id: guild.id,
+        channel_id: voiceChannel.id,
+        self_mute: false,
+        self_deaf: false,
+        self_video: false,
+        self_stream: false,
+      },
+    });
+    unsubServer();
+    expect(capturedConnectionId).not.toBeNull();
+
+    const removeCalls: Array<{ url: string; body: { room: string; identity: string } }> = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/twirp/livekit.RoomService/RemoveParticipant')) {
+        removeCalls.push({
+          url,
+          body: JSON.parse(String(init?.body ?? '{}')) as { room: string; identity: string },
+        });
+        return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      const kickRes = await app.request(`/admin/api/voice/users/${alice.userId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${admin.token}` },
+      });
+      expect(kickRes.status).toBe(204);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    expect(removeCalls).toHaveLength(1);
+    expect(removeCalls[0]?.body).toEqual({
+      room: liveKitService.getRoomName(guild.id, voiceChannel.id),
+      identity: `user_${alice.userId}_${capturedConnectionId}`,
+    });
   });
 
   test('GET /admin/api/messages supports FTS5 search and DELETE /admin/api/messages/:id deletes and emits MESSAGE_DELETE', async () => {
