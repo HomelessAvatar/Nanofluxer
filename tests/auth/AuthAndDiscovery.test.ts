@@ -950,7 +950,7 @@ describe('Local Auth & /users/@me', () => {
       expect(wkJson.app_public.branding.icon_url).toContain('/brand/icon.png');
       expect(wkJson.app_public.branding.logo_url).toContain('/brand/logo.png');
       expect(wkJson.app_public.branding.favicon_url).toContain('/brand/favicon.png');
-      expect(wkJson.app_public.branding.theme_color).toBe('#E11D48');
+      expect(wkJson.app_public.branding.theme_color).toBe('#B8324F');
     } finally {
       db.close();
     }

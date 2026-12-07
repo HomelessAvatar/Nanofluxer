@@ -10,20 +10,20 @@
     <style>
       :root {
         color-scheme: dark;
-        --bg: #0b0d12;
-        --surface: #121620;
-        --surface-2: #181d2a;
-        --surface-3: #1f2637;
-        --border: #232a3b;
-        --border-strong: #313b52;
-        --text: #e6e9ef;
-        --muted: #9aa3b2;
-        --accent: #5865f2;
-        --accent-hover: #4752c4;
-        --ok: #2ea043;
-        --warn: #d29922;
-        --danger: #e5484d;
-        --danger-hover: #c9373c;
+        --bg: #0d0d10;
+        --surface: #131418;
+        --surface-2: #191b21;
+        --surface-3: #21242c;
+        --border: #262830;
+        --border-strong: #353844;
+        --text: #e4e4e7;
+        --muted: #9ca0ab;
+        --accent: #b8324f;
+        --accent-hover: #9e2943;
+        --ok: #3c8c58;
+        --warn: #b8892d;
+        --danger: #b84047;
+        --danger-hover: #9d353b;
         --sidebar-w: 232px;
         --topbar-h: 52px;
         --radius: 8px;
@@ -37,7 +37,7 @@
       }
 
       ::selection {
-        background: rgba(88, 101, 242, 0.35);
+        background: rgba(184, 50, 79, 0.28);
         color: #ffffff;
       }
 
@@ -162,9 +162,9 @@
       }
 
       button.danger {
-        background: rgba(229, 72, 77, 0.16);
-        border-color: rgba(229, 72, 77, 0.4);
-        color: #ff8085;
+        background: rgba(184, 64, 71, 0.14);
+        border-color: rgba(184, 64, 71, 0.34);
+        color: #e08287;
       }
       button.danger:hover:not(:disabled) {
         background: var(--danger);
@@ -212,7 +212,7 @@
 
       input::placeholder,
       textarea::placeholder {
-        color: #7b8494;
+        color: #8e939f;
       }
 
       input:focus,
@@ -250,7 +250,7 @@
         display: grid;
         place-items: center;
         padding: 24px;
-        background: radial-gradient(circle at 50% 0%, rgba(88, 101, 242, 0.12), transparent 55%), var(--bg);
+        background: radial-gradient(circle at 50% 0%, rgba(184, 50, 79, 0.08), transparent 55%), var(--bg);
       }
 
       .login-card {
@@ -274,9 +274,9 @@
         width: 32px;
         height: 32px;
         border-radius: 8px;
-        background: rgba(88, 101, 242, 0.16);
-        border: 1px solid rgba(88, 101, 242, 0.35);
-        color: #8c96ff;
+        background: rgba(184, 50, 79, 0.12);
+        border: 1px solid rgba(184, 50, 79, 0.28);
+        color: #e58c9b;
         display: grid;
         place-items: center;
       }
@@ -400,9 +400,9 @@
       }
 
       .nav-item.active {
-        background: rgba(88, 101, 242, 0.16);
-        border-color: rgba(88, 101, 242, 0.35);
-        color: #ffffff;
+        background: rgba(184, 50, 79, 0.14);
+        border-color: rgba(184, 50, 79, 0.3);
+        color: #f4f4f5;
       }
 
       .nav-item svg {
@@ -410,7 +410,7 @@
         opacity: 0.85;
       }
       .nav-item.active svg {
-        color: #9ba5ff;
+        color: #e58c9b;
         opacity: 1;
       }
 
@@ -482,27 +482,27 @@
       }
 
       .badge.ok {
-        background: rgba(46, 160, 67, 0.14);
-        border-color: rgba(46, 160, 67, 0.35);
-        color: #56d364;
+        background: rgba(60, 140, 88, 0.13);
+        border-color: rgba(60, 140, 88, 0.3);
+        color: #7cc493;
       }
 
       .badge.warn {
-        background: rgba(210, 153, 34, 0.14);
-        border-color: rgba(210, 153, 34, 0.35);
-        color: #e3b341;
+        background: rgba(184, 137, 45, 0.13);
+        border-color: rgba(184, 137, 45, 0.3);
+        color: #d9b45b;
       }
 
       .badge.danger {
-        background: rgba(229, 72, 77, 0.14);
-        border-color: rgba(229, 72, 77, 0.35);
-        color: #ff8085;
+        background: rgba(184, 64, 71, 0.13);
+        border-color: rgba(184, 64, 71, 0.3);
+        color: #e08287;
       }
 
       .badge.accent {
-        background: rgba(88, 101, 242, 0.16);
-        border-color: rgba(88, 101, 242, 0.35);
-        color: #a3adff;
+        background: rgba(184, 50, 79, 0.14);
+        border-color: rgba(184, 50, 79, 0.3);
+        color: #e58c9b;
       }
 
       /* Panels & Grids */
@@ -721,18 +721,18 @@
         gap: 12px;
         padding: 10px 14px;
         border-radius: var(--radius-sm);
-        background: rgba(229, 72, 77, 0.14);
-        border: 1px solid rgba(229, 72, 77, 0.4);
-        color: #ff9498;
+        background: rgba(184, 64, 71, 0.13);
+        border: 1px solid rgba(184, 64, 71, 0.35);
+        color: #e58e93;
         font-size: 0.875rem;
       }
 
       .info-banner {
         padding: 10px 14px;
         border-radius: var(--radius-sm);
-        background: rgba(46, 160, 67, 0.12);
-        border: 1px solid rgba(46, 160, 67, 0.35);
-        color: #7ee787;
+        background: rgba(60, 140, 88, 0.12);
+        border: 1px solid rgba(60, 140, 88, 0.3);
+        color: #82ca99;
         font-size: 0.85rem;
       }
 
@@ -754,13 +754,13 @@
         gap: 6px;
         padding: 3px 6px;
         border-radius: var(--radius-sm);
-        background: rgba(229, 72, 77, 0.12);
-        border: 1px solid rgba(229, 72, 77, 0.35);
+        background: rgba(184, 64, 71, 0.12);
+        border: 1px solid rgba(184, 64, 71, 0.32);
       }
 
       .inline-confirm-label {
         font-size: 0.76rem;
-        color: #ff9498;
+        color: #e58e93;
         font-weight: 500;
       }
 
@@ -789,10 +789,10 @@
       }
 
       .toast.ok {
-        border-color: rgba(46, 160, 67, 0.5);
+        border-color: rgba(60, 140, 88, 0.45);
       }
       .toast.danger {
-        border-color: rgba(229, 72, 77, 0.5);
+        border-color: rgba(184, 64, 71, 0.45);
       }
 
       /* Slide-Over Detail Drawer */
@@ -1037,7 +1037,7 @@
             <h1 id="active-view-title" class="topbar-title">Overview</h1>
           </div>
           <div class="topbar-right">
-            <span id="version-badge" class="badge accent tabular">v0.3.8</span>
+            <span id="version-badge" class="badge accent tabular">v0.3.9</span>
             <button id="logout-btn" type="button" class="secondary sm hidden">Sign out</button>
           </div>
         </header>
@@ -1218,7 +1218,7 @@
                 </div>
                 <div class="field">
                   <label for="setting-theme-color">Theme Color (hex, optional)</label>
-                  <input id="setting-theme-color" type="text" placeholder="#5865F2" pattern="^#[0-9a-fA-F]{6}$" />
+                  <input id="setting-theme-color" type="text" placeholder="#B8324F" pattern="^#[0-9a-fA-F]{6}$" />
                 </div>
                 <div class="field">
                   <label class="checkbox-row">
