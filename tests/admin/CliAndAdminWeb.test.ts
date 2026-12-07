@@ -431,12 +431,40 @@ describe('Supervisor config generation', () => {
       const html = await htmlRes.text();
       expect(html).toContain('id="sso-login-section"');
       expect(html).toContain('id="sso-login-btn"');
+      for (const tab of [
+        'overview',
+        'system-dm',
+        'users',
+        'guilds',
+        'invites',
+        'reports',
+        'messages',
+        'voice',
+        'bans',
+        'audit',
+      ]) {
+        expect(html).toContain(`data-tab="${tab}"`);
+        expect(html).toContain(`id="view-${tab}"`);
+      }
+      expect(html).toContain('id="version-badge"');
+      expect(html).toContain('v0.2.0');
+      expect(html).toContain('id="detail-drawer"');
 
       const jsRes = await app.request('/admin/admin.js');
       expect(jsRes.status).toBe(200);
       const js = await jsRes.text();
       expect(js).toContain('/.well-known/fluxer');
       expect(js).toContain('/v1/auth/sso/start');
+      expect(js).toContain('/v1/auth/sso/complete');
+      expect(js).toContain('escapeHtml');
+      expect(js).toContain('/admin/api/system-dm');
+      expect(js).toContain('/admin/api/invites');
+      expect(js).toContain('/admin/api/reports');
+      expect(js).toContain('/admin/api/messages');
+      expect(js).toContain('/admin/api/voice');
+      expect(js).toContain('/admin/api/bans');
+      expect(js).not.toContain('window.confirm');
+      expect(js).not.toContain('window.alert');
 
       // Register admin + target user, create guild with attachment
       const adminReg = await app.request('/v1/auth/register', {
