@@ -214,6 +214,7 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
 
   InstanceController(routes, {
     config: deps.config,
+    db: deps.db,
     ssoProvider: deps.ssoProvider ?? (() => oidcService.getPublicStatus()),
     pushConfigProvider: deps.pushConfigProvider ?? (() => pushDispatcher.getPushDiscoveryConfig()),
   });

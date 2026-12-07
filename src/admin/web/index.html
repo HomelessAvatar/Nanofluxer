@@ -977,6 +977,10 @@
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 2L11 13"/><path d="M22 2L15 22L11 13L2 9L22 2Z"/></svg>
                 <span>System DM</span>
               </button>
+              <button type="button" class="nav-item" data-tab="settings">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+                <span>Settings</span>
+              </button>
             </div>
           </div>
 
@@ -1035,7 +1039,7 @@
             <h1 id="active-view-title" class="topbar-title">Overview</h1>
           </div>
           <div class="topbar-right">
-            <span id="version-badge" class="badge accent tabular">v0.3.1</span>
+            <span id="version-badge" class="badge accent tabular">v0.3.2</span>
             <button id="logout-btn" type="button" class="secondary sm hidden">Sign out</button>
           </div>
         </header>
@@ -1134,6 +1138,59 @@
                 </div>
               </form>
               <div id="dm-result" class="info-banner hidden" style="margin-top: 14px; max-width: 640px;"></div>
+            </div>
+          </section>
+
+          <!-- Instance Settings -->
+          <section id="view-settings" class="module-view hidden">
+            <div class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title">Instance Settings &amp; Media Limits</h2>
+              </div>
+              <form id="instance-settings-form" style="max-width: 640px;">
+                <div class="field">
+                  <label for="setting-product-name">Product Name</label>
+                  <input id="setting-product-name" type="text" maxlength="64" required />
+                </div>
+                <div class="field">
+                  <label for="setting-screen-res">Max Screen Share Resolution</label>
+                  <select id="setting-screen-res">
+                    <option value="720">720p</option>
+                    <option value="1080">1080p (Full HD)</option>
+                    <option value="1440">1440p (2K)</option>
+                    <option value="2160">2160p (4K)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="setting-screen-fps">Max Screen Share Frame Rate</label>
+                  <select id="setting-screen-fps">
+                    <option value="30">30 FPS</option>
+                    <option value="60">60 FPS</option>
+                    <option value="120">120 FPS</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="setting-camera-res">Max Camera Resolution</label>
+                  <select id="setting-camera-res">
+                    <option value="720">720p</option>
+                    <option value="1080">1080p</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="setting-screen-bitrate">Max Screen Share Bitrate (Mbps)</label>
+                  <input id="setting-screen-bitrate" type="number" min="1" max="50" step="1" required />
+                </div>
+                <div class="field">
+                  <label class="checkbox-row">
+                    <input id="setting-discovery-enabled" type="checkbox" />
+                    <span>Enable Guild Discovery</span>
+                  </label>
+                </div>
+                <div class="inline-row">
+                  <button type="submit">Save Instance Settings</button>
+                </div>
+              </form>
+              <div id="settings-result" class="info-banner hidden" style="margin-top: 14px; max-width: 640px;"></div>
             </div>
           </section>
 

@@ -3,6 +3,61 @@
 import type { Hono } from 'hono';
 import type { AppEnv } from '../auth/AuthMiddleware';
 import type { AppConfig } from '../config/Config';
+import type { AppDatabase } from '../db/Database';
+
+export interface InstanceSettings {
+  product_name: string;
+  discovery_enabled: boolean;
+  max_screen_share_resolution: number;
+  max_screen_share_frame_rate: number;
+  max_screen_share_bitrate: number;
+  max_camera_resolution: number;
+}
+
+export const DEFAULT_INSTANCE_SETTINGS: InstanceSettings = {
+  product_name: 'Nanofluxer',
+  discovery_enabled: true,
+  max_screen_share_resolution: 2160,
+  max_screen_share_frame_rate: 120,
+  max_screen_share_bitrate: 50_000_000,
+  max_camera_resolution: 1080,
+};
+
+export function getInstanceSettings(db?: AppDatabase): InstanceSettings {
+  if (!db) return { ...DEFAULT_INSTANCE_SETTINGS };
+  try {
+    const row = db.sqlite
+      .query("SELECT value FROM instance_config WHERE key = 'instance_settings'")
+      .get() as { value: string } | null;
+    if (!row) return { ...DEFAULT_INSTANCE_SETTINGS };
+    const parsed = JSON.parse(row.value) as Partial<InstanceSettings>;
+    return { ...DEFAULT_INSTANCE_SETTINGS, ...parsed };
+  } catch {
+    return { ...DEFAULT_INSTANCE_SETTINGS };
+  }
+}
+
+export function updateInstanceSettings(db: AppDatabase, patch: Partial<InstanceSettings>): InstanceSettings {
+  return db.writeTransaction(() => {
+    const current = getInstanceSettings(db);
+    const next: InstanceSettings = { ...current };
+    for (const [k, v] of Object.entries(patch)) {
+      if (v !== undefined) {
+        (next as unknown as Record<string, unknown>)[k] = v;
+      }
+    }
+    db.sqlite
+      .query(
+        `INSERT INTO instance_config (key, value, updated_at)
+         VALUES ('instance_settings', ?, datetime('now'))
+         ON CONFLICT(key) DO UPDATE SET
+           value = excluded.value,
+           updated_at = excluded.updated_at`,
+      )
+      .run(JSON.stringify(next));
+    return next;
+  });
+}
 
 export interface SsoPublicStatus {
   enabled: boolean;
@@ -23,6 +78,7 @@ export type PushConfigProviderHook = () => PushDiscoveryConfig | Promise<PushDis
 
 export interface InstanceControllerDeps {
   config: AppConfig;
+  db?: AppDatabase;
   ssoProvider?: SsoProviderHook;
   pushConfigProvider?: PushConfigProviderHook;
 }
@@ -74,6 +130,7 @@ export function InstanceController(app: Hono<AppEnv>, deps: InstanceControllerDe
     ctx.header('Access-Control-Allow-Origin', '*');
     const [sso, push] = await Promise.all([ssoProvider(), pushConfigProvider()]);
     const emailsEnabled = config.email.driver !== 'none';
+    const settings = getInstanceSettings(deps.db);
 
     return ctx.json({
       codename: 'tungsten',
@@ -105,7 +162,7 @@ export function InstanceController(app: Hono<AppEnv>, deps: InstanceControllerDe
         proxy_attachments_through_api: !config.media.publicCaddyServe,
         emails_enabled: emailsEnabled,
         phone_verification_enabled: false,
-        discovery_enabled: false,
+        discovery_enabled: settings.discovery_enabled,
         account_identity: 'email',
         tag_style: 'none',
         identifier_first: false,
@@ -145,13 +202,24 @@ export function InstanceController(app: Hono<AppEnv>, deps: InstanceControllerDe
       limits: {
         version: 2,
         traitDefinitions: [],
-        rules: [],
+        rules: [
+          {
+            id: 'default',
+            filters: [],
+            overrides: {
+              max_screen_share_resolution: settings.max_screen_share_resolution,
+              max_screen_share_frame_rate: settings.max_screen_share_frame_rate,
+              max_screen_share_bitrate: settings.max_screen_share_bitrate,
+              max_camera_resolution: settings.max_camera_resolution,
+            },
+          },
+        ],
         defaultsHash: '0',
       },
       push,
       app_public: {
         branding: {
-          product_name: 'Nanofluxer',
+          product_name: settings.product_name,
           icon_url: null,
           symbol_url: null,
           logo_url: null,

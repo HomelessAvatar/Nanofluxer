@@ -19,7 +19,7 @@ describe('Social, Guild Extensions & Ecosystem Modules', () => {
         events.push(e);
       });
       const app = createHttpApp({
-        config: loadConfig({ registration: { mode: 'open' } }),
+        config: loadConfig({ registration: { mode: 'open' }, admin: { webEnabled: true } }),
         db,
         snowflakes: new SnowflakeGenerator({ workerId: 1 }),
         store,
@@ -143,7 +143,7 @@ describe('Social, Guild Extensions & Ecosystem Modules', () => {
       const store = new EphemeralStore({ cleanupIntervalMs: 0 });
       const bus = new EventBus();
       const app = createHttpApp({
-        config: loadConfig({ registration: { mode: 'open' } }),
+        config: loadConfig({ registration: { mode: 'open' }, admin: { webEnabled: true } }),
         db,
         snowflakes: new SnowflakeGenerator({ workerId: 1 }),
         store,
@@ -246,6 +246,38 @@ describe('Social, Guild Extensions & Ecosystem Modules', () => {
           })
         ).status,
       ).toBe(200);
+
+      // Voice activity sharing toggle (fluxer_app sends { share_voice_activity })
+      const vasRes = await app.request('/v1/users/@me/settings/voice-activity-sharing', {
+        method: 'PUT',
+        headers: { Authorization: owner.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ share_voice_activity: true }),
+      });
+      expect(vasRes.status).toBe(200);
+      const vasBody = (await vasRes.json()) as { default_share_voice_activity: boolean; share_voice_activity: boolean };
+      expect(vasBody.default_share_voice_activity).toBe(true);
+      expect(vasBody.share_voice_activity).toBe(true);
+
+      // Discovery limits & Admin settings persistence
+      const wkBefore = (await (await app.request('/.well-known/fluxer')).json()) as {
+        limits: { rules: Array<{ overrides: Record<string, number> }> };
+      };
+      expect(wkBefore.limits.rules[0]?.overrides.max_screen_share_resolution).toBe(2160);
+      expect(wkBefore.limits.rules[0]?.overrides.max_screen_share_frame_rate).toBe(120);
+
+      db.sqlite.query('UPDATE users SET is_instance_admin = 1 WHERE id = ?').run(owner.user_id);
+      const patchSettings = await app.request('/admin/api/settings', {
+        method: 'PATCH',
+        headers: { Authorization: owner.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ max_screen_share_resolution: 1080, max_screen_share_frame_rate: 60 }),
+      });
+      expect(patchSettings.status).toBe(200);
+
+      const wkAfter = (await (await app.request('/.well-known/fluxer')).json()) as {
+        limits: { rules: Array<{ overrides: Record<string, number> }> };
+      };
+      expect(wkAfter.limits.rules[0]?.overrides.max_screen_share_resolution).toBe(1080);
+      expect(wkAfter.limits.rules[0]?.overrides.max_screen_share_frame_rate).toBe(60);
     } finally {
       db.close();
     }

@@ -9,6 +9,7 @@ import { z } from 'zod';
 import { type AppEnv, requireInstanceAdmin } from '../auth/AuthMiddleware';
 import type { OidcService } from '../auth/OidcService';
 import type { AppConfig } from '../config/Config';
+import { getInstanceSettings, updateInstanceSettings } from '../instance/InstanceController';
 import { APIErrorCodes, ChannelTypes, HttpStatus, InviteTypes } from '../core/Constants';
 import {
   ApiError,
@@ -253,6 +254,25 @@ export function AdminController(app: Hono<AppEnv>, deps: AdminControllerDeps): v
         .run('admin.setup_token_hash', tokenHash);
     });
     return ctx.json({ token, created_at: createdAt });
+  });
+
+  const UpdateInstanceSettingsSchema = z.object({
+    product_name: z.string().trim().min(1).max(64).optional(),
+    discovery_enabled: z.boolean().optional(),
+    max_screen_share_resolution: z.number().int().min(480).max(2160).optional(),
+    max_screen_share_frame_rate: z.number().int().min(15).max(120).optional(),
+    max_screen_share_bitrate: z.number().int().min(1_000_000).max(50_000_000).optional(),
+    max_camera_resolution: z.number().int().min(480).max(1080).optional(),
+  });
+
+  app.get('/admin/api/settings', (_ctx) => {
+    return _ctx.json(getInstanceSettings(db));
+  });
+
+  app.patch('/admin/api/settings', async (ctx) => {
+    const body = await parseJsonBody(ctx, UpdateInstanceSettingsSchema);
+    const updated = updateInstanceSettings(db, body);
+    return ctx.json(updated);
   });
 
   app.post('/admin/api/oidc/test', async (ctx) => {

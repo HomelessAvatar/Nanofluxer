@@ -9,6 +9,7 @@ const SSO_BINDING_KEY = 'nf_admin_sso_binding';
 type NavTab =
   | 'overview'
   | 'system-dm'
+  | 'settings'
   | 'users'
   | 'guilds'
   | 'invites'
@@ -21,6 +22,7 @@ type NavTab =
 const TAB_TITLES: Record<NavTab, string> = {
   overview: 'Overview',
   'system-dm': 'System DM',
+  settings: 'Instance Settings',
   users: 'Users',
   guilds: 'Guilds',
   invites: 'Invites',
@@ -470,6 +472,52 @@ async function loadOverview(): Promise<void> {
 }
 
 // ======================== SYSTEM DM ========================
+
+async function loadSettings(): Promise<void> {
+  const data = await apiFetch<{
+    product_name: string;
+    discovery_enabled: boolean;
+    max_screen_share_resolution: number;
+    max_screen_share_frame_rate: number;
+    max_screen_share_bitrate: number;
+    max_camera_resolution: number;
+  }>('/admin/api/settings');
+  byId<HTMLInputElement>('setting-product-name').value = data.product_name;
+  byId<HTMLSelectElement>('setting-screen-res').value = String(data.max_screen_share_resolution);
+  byId<HTMLSelectElement>('setting-screen-fps').value = String(data.max_screen_share_frame_rate);
+  byId<HTMLSelectElement>('setting-camera-res').value = String(data.max_camera_resolution);
+  byId<HTMLInputElement>('setting-screen-bitrate').value = String(Math.round(data.max_screen_share_bitrate / 1_000_000));
+  byId<HTMLInputElement>('setting-discovery-enabled').checked = Boolean(data.discovery_enabled);
+}
+
+function bindSettingsForm(): void {
+  const form = byId<HTMLFormElement>('instance-settings-form');
+  const resultEl = byId('settings-result');
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    setDashboardError(null);
+    resultEl.classList.add('hidden');
+    try {
+      const bitrateMbps = Number(byId<HTMLInputElement>('setting-screen-bitrate').value || '50');
+      await apiFetch('/admin/api/settings', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          product_name: byId<HTMLInputElement>('setting-product-name').value.trim(),
+          max_screen_share_resolution: Number(byId<HTMLSelectElement>('setting-screen-res').value),
+          max_screen_share_frame_rate: Number(byId<HTMLSelectElement>('setting-screen-fps').value),
+          max_camera_resolution: Number(byId<HTMLSelectElement>('setting-camera-res').value),
+          max_screen_share_bitrate: Math.min(50, Math.max(1, bitrateMbps)) * 1_000_000,
+          discovery_enabled: byId<HTMLInputElement>('setting-discovery-enabled').checked,
+        }),
+      });
+      resultEl.textContent = 'Instance settings saved. Clients will pick up updated limits on next discovery refresh.';
+      resultEl.classList.remove('hidden');
+      showToast('Instance settings saved', 'ok');
+    } catch (err) {
+      setDashboardError(err instanceof Error ? err.message : 'Failed to save settings');
+    }
+  };
+}
 
 function initSystemDm(): void {
   const form = byId<HTMLFormElement>('system-dm-form');
@@ -1284,6 +1332,7 @@ async function activateTab(tab: NavTab): Promise<void> {
 
   try {
     if (tab === 'overview') await loadOverview();
+    if (tab === 'settings') await loadSettings();
     if (tab === 'users') await loadUsers();
     if (tab === 'guilds') await loadGuilds();
     if (tab === 'invites') await loadInvites();
@@ -1325,6 +1374,7 @@ function wireDashboardEvents(): void {
   };
 
   // Overview actions
+  bindSettingsForm();
   byId<HTMLButtonElement>('refresh-status-btn').onclick = () => void activateTab('overview');
 
   byId<HTMLButtonElement>('download-backup-btn').onclick = async () => {

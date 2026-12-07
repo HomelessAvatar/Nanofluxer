@@ -40,6 +40,7 @@ const DateOfBirthSchema = z.object({
 });
 
 const VoiceActivitySharingSchema = z.object({
+  share_voice_activity: z.boolean().optional(),
   default_share_voice_activity: z.boolean().optional(),
 });
 
@@ -266,11 +267,14 @@ export function SocialController(app: Hono<AppEnv>, deps: SocialControllerDeps):
   app.put('/users/@me/settings/voice-activity-sharing', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const body = await parseJson(ctx.req.text(), VoiceActivitySharingSchema, true);
-    return ctx.json(
-      authService.updateUserSettings(user.id, {
-        default_share_voice_activity: Boolean(body.default_share_voice_activity),
-      }),
-    );
+    const enabled = Boolean(body.share_voice_activity ?? body.default_share_voice_activity);
+    const updated = authService.updateUserSettings(user.id, {
+      default_share_voice_activity: enabled,
+    });
+    return ctx.json({
+      ...updated,
+      share_voice_activity: enabled,
+    });
   });
 
   app.get('/users/@me/themes', requireAuth, (ctx) => ctx.json([]));
