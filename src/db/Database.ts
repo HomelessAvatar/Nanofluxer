@@ -4,6 +4,7 @@ import { Database } from 'bun:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import initSql from './migrations/0001_init.sql' with { type: 'text' };
+import adminReportsSql from './migrations/0002_admin_reports.sql' with { type: 'text' };
 
 export interface MigrationDefinition {
   version: string;
@@ -39,6 +40,11 @@ const DEFAULT_MIGRATIONS: ReadonlyArray<MigrationDefinition> = [
     version: '0001',
     name: '0001_init.sql',
     sql: initSql,
+  },
+  {
+    version: '0002',
+    name: '0002_admin_reports.sql',
+    sql: adminReportsSql,
   },
 ];
 
@@ -91,7 +97,7 @@ function applyMigrations(
 /** Opens a SQLite database with WAL, FTS5, foreign keys, and forward-only migrations. */
 export function openDatabase(dbPath: string, options: OpenDatabaseOptions = {}): AppDatabase {
   const busyTimeoutMs = options.busyTimeoutMs ?? 5000;
-  const appVersion = options.appVersion ?? '0.1.0';
+  const appVersion = options.appVersion ?? '0.2.0';
 
   ensureParentDirectory(dbPath);
 

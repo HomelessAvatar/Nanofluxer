@@ -160,7 +160,7 @@ describe('Optional /admin Web Panel', () => {
       counts: { users: number; guilds: number };
       server: { webEnabled: boolean };
     };
-    expect(statusJson.version).toBe('0.1.0');
+    expect(statusJson.version).toBe('0.2.0');
     expect(statusJson.counts.users).toBe(2);
     expect(statusJson.counts.guilds).toBe(1);
     expect(statusJson.server.webEnabled).toBe(true);
@@ -197,10 +197,10 @@ describe('Optional /admin Web Panel', () => {
 });
 
 describe('Admin CLI (nanofluxer ctl & --version)', () => {
-  test('--version prints 0.1.0 and exits 0', async () => {
+  test('--version prints 0.2.0 and exits 0', async () => {
     const result = await runCli(['--version']);
     expect(result.exitCode).toBe(0);
-    expect(result.stdout.trim()).toBe('0.1.0');
+    expect(result.stdout.trim()).toBe('0.2.0');
   });
 
   test('ctl init, setup-token, users, status, and backup create valid SQLite backup', async () => {
@@ -250,7 +250,7 @@ describe('Admin CLI (nanofluxer ctl & --version)', () => {
       version: string;
       counts: { users: number };
     };
-    expect(statusPayload.version).toBe('0.1.0');
+    expect(statusPayload.version).toBe('0.2.0');
     expect(statusPayload.counts.users).toBe(1);
 
     const backupResult = await runCli(['ctl', 'backup', backupPath, '--config', configPath], {
@@ -496,5 +496,116 @@ describe('Supervisor config generation', () => {
     } finally {
       db.close();
     }
+  });
+});
+
+describe('POST /reports and POST /v1/reports', () => {
+  test('requires authentication, validates target existence, deduplicates open reports, and creates report', async () => {
+    const { app, db } = createHarness();
+    const reporter = await registerUser(app, 'reporter', 'reporter@example.com');
+    const target = await registerUser(app, 'targetuser', 'target@example.com');
+
+    // Unauthenticated request -> 401
+    const unauthRes = await app.request('/v1/reports', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        target_type: 'user',
+        target_id: target.userId,
+        reason: 'Spamming',
+      }),
+    });
+    expect(unauthRes.status).toBe(401);
+
+    // Missing target -> 404
+    const missingRes = await app.request('/v1/reports', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${reporter.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        target_type: 'user',
+        target_id: '999999999999999999',
+        reason: 'Does not exist',
+      }),
+    });
+    expect(missingRes.status).toBe(404);
+
+    // Valid user report on /v1/reports -> 201
+    const createRes = await app.request('/v1/reports', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${reporter.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        target_type: 'user',
+        target_id: target.userId,
+        reason: '  Abusive behavior  ',
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as {
+      id: string;
+      reporter_id: string;
+      target_type: string;
+      target_id: string;
+      reason: string;
+      status: string;
+    };
+    expect(created.id).toBeTruthy();
+    expect(created.reporter_id).toBe(reporter.userId);
+    expect(created.target_type).toBe('user');
+    expect(created.target_id).toBe(target.userId);
+    expect(created.reason).toBe('Abusive behavior');
+    expect(created.status).toBe('open');
+
+    // Duplicate open report -> 409 REPORT_ALREADY_OPEN
+    const dupRes = await app.request('/v1/reports', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${reporter.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        target_type: 'user',
+        target_id: target.userId,
+        reason: 'Duplicate report',
+      }),
+    });
+    expect(dupRes.status).toBe(409);
+    const dupBody = (await dupRes.json()) as { code: string };
+    expect(dupBody.code).toBe('REPORT_ALREADY_OPEN');
+
+    // Also works on root /reports for a guild target
+    const guildRes = await app.request('/v1/guilds', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${target.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ name: 'Reported Guild' }),
+    });
+    expect(guildRes.status).toBe(200);
+    const guild = (await guildRes.json()) as { id: string };
+
+    const guildReportRes = await app.request('/reports', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${reporter.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        target_type: 'guild',
+        target_id: guild.id,
+        guild_id: guild.id,
+        reason: 'Policy violation',
+      }),
+    });
+    expect(guildReportRes.status).toBe(201);
+
+    const stored = db.sqlite.query('SELECT COUNT(*) AS count FROM reports').get() as { count: number };
+    expect(stored.count).toBe(2);
   });
 });

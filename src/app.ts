@@ -2,13 +2,22 @@
 
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
+import { z } from 'zod';
 import { AdminController } from './admin/AdminController';
 import { AuthController } from './auth/AuthController';
-import { type AppEnv, createAuthMiddleware } from './auth/AuthMiddleware';
+import { type AppEnv, createAuthMiddleware, requireAuth } from './auth/AuthMiddleware';
 import { AuthService } from './auth/AuthService';
 import { OidcService } from './auth/OidcService';
 import type { AppConfig } from './config/Config';
-import { errorHandler, notFoundHandler } from './core/Errors';
+import { APIErrorCodes } from './core/Constants';
+import {
+  BadRequestError,
+  ConflictError,
+  errorHandler,
+  notFoundHandler,
+  NotFoundError,
+  ValidationError,
+} from './core/Errors';
 import type { SnowflakeGenerator } from './core/Snowflake';
 import type { AppDatabase } from './db/Database';
 import { createEmailDriver, type EmailDriver } from './email/EmailDriver';
@@ -221,6 +230,72 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
       guildService,
     });
   }
+
+  const CreateReportSchema = z.object({
+    target_type: z.enum(['user', 'guild', 'message']),
+    target_id: z.string().min(1),
+    guild_id: z.string().min(1).optional(),
+    channel_id: z.string().min(1).optional(),
+    reason: z.string().trim().min(1).max(1000),
+  });
+
+  const TARGET_TABLE_BY_TYPE: Record<'user' | 'guild' | 'message', string> = {
+    user: 'users',
+    guild: 'guilds',
+    message: 'messages',
+  };
+
+  routes.post('/reports', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    let raw: unknown;
+    try {
+      raw = await ctx.req.json();
+    } catch {
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_FORM_BODY,
+        message: 'Invalid JSON request body',
+      });
+    }
+    const parsed = CreateReportSchema.safeParse(raw);
+    if (!parsed.success) {
+      throw ValidationError.fromZodError(parsed.error);
+    }
+
+    const { target_type, target_id, guild_id, channel_id, reason } = parsed.data;
+    const targetTable = TARGET_TABLE_BY_TYPE[target_type];
+    const targetRow = deps.db.sqlite
+      .query(`SELECT id FROM ${targetTable} WHERE id = ?`)
+      .get(target_id) as { id: string } | null;
+    if (!targetRow) {
+      throw new NotFoundError({ message: `Target ${target_type} not found` });
+    }
+
+    const report = deps.db.writeTransaction(() => {
+      const existingOpen = deps.db.sqlite
+        .query(
+          "SELECT id FROM reports WHERE reporter_id = ? AND target_type = ? AND target_id = ? AND status = 'open'",
+        )
+        .get(user.id, target_type, target_id) as { id: string } | null;
+      if (existingOpen) {
+        throw new ConflictError({
+          code: 'REPORT_ALREADY_OPEN',
+          message: 'An open report for this target already exists',
+        });
+      }
+
+      const id = deps.snowflakes.generateString();
+      deps.db.sqlite
+        .query(
+          `INSERT INTO reports (id, reporter_id, target_type, target_id, guild_id, channel_id, reason)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(id, user.id, target_type, target_id, guild_id ?? null, channel_id ?? null, reason);
+
+      return deps.db.sqlite.query('SELECT * FROM reports WHERE id = ?').get(id);
+    });
+
+    return ctx.json(report, 201);
+  });
   deps.registerRoutes?.(routes, {
     authService,
     emailDriver,
