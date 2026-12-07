@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Example Docker Compose stack: Nanofluxer + LiveKit SFU + automatic fluxer_app SPA sync
+# Example Docker Compose stack: Nanofluxer + LiveKit SFU + official fluxer-app-proxy
 services:
   nanofluxer:
     image: ghcr.io/homelessavatar/nanofluxer:0.1.0
@@ -28,9 +28,12 @@ services:
       - ./data:/var/lib/nanofluxer
     depends_on:
       - livekit
+    labels:
+      - "wud.tag.include=^v?\\d+\\.\\d+\\.\\d+$"
+      - "wud.link.template=https://github.com/HomelessAvatar/Nanofluxer/releases/tag/v$${original}"
 
   livekit:
-    image: livekit/livekit-server:latest
+    image: livekit/livekit-server:v1.13.11
     container_name: nanofluxer-livekit
     restart: unless-stopped
     command: --config /etc/livekit.yaml
@@ -40,12 +43,26 @@ services:
       - "7882:7882/udp"
     volumes:
       - ./livekit.yaml:/etc/livekit.yaml:ro
+    labels:
+      - "wud.tag.include=^v?\\d+\\.\\d+\\.\\d+$"
+      - "wud.link.template=https://github.com/livekit/livekit/releases/tag/$${original}"
 
-  fluxer-app-sync:
-    image: ghcr.io/fluxerapp/fluxer-app-proxy:latest
-    container_name: nanofluxer-spa-sync
-    user: "0:0"
-    restart: "no"
-    entrypoint: ["sh", "-c", "rm -rf /target/* && cp -a /srv/app/static/. /target/"]
-    volumes:
-      - ./fluxer_app:/target
+  fluxer-app:
+    image: ghcr.io/fluxerapp/fluxer-app-proxy:2026.1207.50524
+    container_name: nanofluxer-app
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:18081:8080"
+    environment:
+      - FLUXER_APP_PROXY_HOST=0.0.0.0
+      - FLUXER_APP_PROXY_PORT=8080
+      - FLUXER_SELF_HOSTED=true
+      - DISCOVERY_UPSTREAM_URL=http://nanofluxer:18080/.well-known/fluxer
+      - FLUXER_MEDIA_ENDPOINT=${NANOFLUXER_PUBLIC_URL:-https://chat.example.com}/media
+      - FLUXER_STATIC_CDN_ENDPOINT=${NANOFLUXER_PUBLIC_URL:-https://chat.example.com}
+      - FLUXER_APP_PROXY_SAME_ORIGIN_HOSTS=${NANOFLUXER_DOMAIN:-chat.example.com}
+    depends_on:
+      - nanofluxer
+    labels:
+      - "wud.tag.include=^\\d+\\.\\d+\\.\\d+$"
+      - "wud.link.template=https://github.com/fluxerapp/fluxer/releases/tag/fluxer-app-proxy@$${original}"
