@@ -261,6 +261,29 @@ export interface DomainEventMap {
     id: string;
     note: string | null;
   };
+  RELATIONSHIP_ADD: {
+    user_id: string;
+    relationship: Record<string, unknown>;
+  };
+  RELATIONSHIP_UPDATE: {
+    user_id: string;
+    relationship: Record<string, unknown>;
+  };
+  RELATIONSHIP_REMOVE: {
+    user_id: string;
+    id: string;
+    type: number;
+  };
+  SAVED_MESSAGE_CREATE: {
+    user_id: string;
+    channel_id: string;
+    message_id: string;
+    saved_at: string;
+  };
+  SAVED_MESSAGE_DELETE: {
+    user_id: string;
+    message_id: string;
+  };
   USER_DISABLED: {
     id: string;
     [key: string]: unknown;

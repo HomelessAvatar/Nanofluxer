@@ -1,0 +1,444 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+import { randomBytes } from 'node:crypto';
+import type { Hono } from 'hono';
+import { z } from 'zod';
+import { type AppEnv, requireAuth } from '../auth/AuthMiddleware';
+import { APIErrorCodes } from '../core/Constants';
+import { BadRequestError, ForbiddenError, NotFoundError, ValidationError } from '../core/Errors';
+import type { SnowflakeGenerator } from '../core/Snowflake';
+import type { AppDatabase } from '../db/Database';
+
+export interface EcosystemControllerDeps {
+  db: AppDatabase;
+  snowflakes: SnowflakeGenerator;
+}
+
+const DISCOVERY_CATEGORIES = [
+  { id: 1, name: 'Gaming', is_primary: true },
+  { id: 2, name: 'Music', is_primary: true },
+  { id: 3, name: 'Education', is_primary: true },
+  { id: 4, name: 'Science & Tech', is_primary: true },
+  { id: 5, name: 'Entertainment', is_primary: true },
+  { id: 6, name: 'Community', is_primary: true },
+];
+
+async function parseJson<T extends z.ZodTypeAny>(
+  textPromise: Promise<string>,
+  schema: T,
+  allowEmpty = false,
+): Promise<z.infer<T>> {
+  const text = await textPromise;
+  let raw: unknown;
+  if (!text.trim()) {
+    if (!allowEmpty) {
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_FORM_BODY,
+        message: 'Request body is required',
+      });
+    }
+    raw = {};
+  } else {
+    try {
+      raw = JSON.parse(text);
+    } catch {
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_FORM_BODY,
+        message: 'Invalid JSON request body',
+      });
+    }
+  }
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) {
+    throw ValidationError.fromZodError(parsed.error);
+  }
+  return parsed.data;
+}
+
+/** Registers instance badges, guild discovery, GIFs, unfurl, OAuth2 apps, memes, connections, and entrance sounds. */
+export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemControllerDeps): void {
+  const { db, snowflakes } = deps;
+
+  // --- Instance & Discovery ---
+  app.get('/instance/badges', (ctx) => ctx.json([]));
+
+  app.get('/discovery/categories', (ctx) => ctx.json(DISCOVERY_CATEGORIES));
+
+  app.get('/discovery/guilds', (ctx) => {
+    const q = `%${(ctx.req.query('query') ?? '').trim()}%`;
+    const rows = db.sqlite
+      .query(
+        `SELECT g.id, g.name, g.icon_hash AS icon, g.banner_hash AS banner,
+                COALESCE(gd.description, g.description) AS description,
+                gd.category_id, gd.keywords_json,
+                (SELECT COUNT(*) FROM guild_members gm WHERE gm.guild_id = g.id) AS approximate_member_count
+         FROM guild_discovery gd
+         JOIN guilds g ON g.id = gd.guild_id
+         WHERE gd.listed = 1 AND (g.name LIKE ? OR COALESCE(gd.description, '') LIKE ?)
+         ORDER BY approximate_member_count DESC
+         LIMIT 50`,
+      )
+      .all(q, q) as Array<{
+      id: string;
+      name: string;
+      icon: string | null;
+      banner: string | null;
+      description: string | null;
+      category_id: number;
+      keywords_json: string;
+      approximate_member_count: number;
+    }>;
+
+    return ctx.json({
+      guilds: rows.map((r) => ({
+        ...r,
+        keywords: JSON.parse(r.keywords_json || '[]'),
+      })),
+      total: rows.length,
+    });
+  });
+
+  app.post('/discovery/guilds/:guild_id/join', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const guildId = ctx.req.param('guild_id');
+    const row = db.sqlite
+      .query('SELECT guild_id FROM guild_discovery WHERE guild_id = ? AND listed = 1')
+      .get(guildId) as { guild_id: string } | null;
+    if (!row) throw new NotFoundError({ message: 'Discoverable guild not found' });
+    db.sqlite
+      .query(
+        `INSERT INTO guild_members (guild_id, user_id)
+         VALUES (?, ?)
+         ON CONFLICT(guild_id, user_id) DO NOTHING`,
+      )
+      .run(guildId, user.id);
+    return ctx.json(db.sqlite.query('SELECT * FROM guilds WHERE id = ?').get(guildId));
+  });
+
+  app.post('/discovery/guilds/:guild_id/visit', requireAuth, (ctx) => {
+    return ctx.json({ guild_id: ctx.req.param('guild_id'), visited: true });
+  });
+
+  app.get('/guilds/:guild_id/discovery', requireAuth, (ctx) => {
+    const guildId = ctx.req.param('guild_id');
+    const row = db.sqlite
+      .query('SELECT guild_id, listed, category_id, description, keywords_json FROM guild_discovery WHERE guild_id = ?')
+      .get(guildId) as {
+      guild_id: string;
+      listed: number;
+      category_id: number;
+      description: string | null;
+      keywords_json: string;
+    } | null;
+    if (!row) {
+      return ctx.json({ guild_id: guildId, listed: false, category_id: 0, description: null, keywords: [] });
+    }
+    return ctx.json({
+      guild_id: row.guild_id,
+      listed: Boolean(row.listed),
+      category_id: row.category_id,
+      description: row.description,
+      keywords: JSON.parse(row.keywords_json || '[]'),
+    });
+  });
+
+  app.patch('/guilds/:guild_id/discovery', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const guildId = ctx.req.param('guild_id');
+    const guild = db.sqlite.query('SELECT owner_id FROM guilds WHERE id = ?').get(guildId) as { owner_id: string } | null;
+    if (!guild) throw new NotFoundError({ message: 'Guild not found' });
+    if (guild.owner_id !== user.id) throw new ForbiddenError({ message: 'Only the guild owner can update discovery settings' });
+    const body = await parseJson(
+      ctx.req.text(),
+      z.object({
+        listed: z.boolean().optional(),
+        category_id: z.number().int().min(0).optional(),
+        description: z.string().max(500).nullable().optional(),
+        keywords: z.array(z.string().max(32)).max(10).optional(),
+      }),
+      true,
+    );
+    const existing = db.sqlite
+      .query('SELECT listed, category_id, description, keywords_json FROM guild_discovery WHERE guild_id = ?')
+      .get(guildId) as {
+      listed: number;
+      category_id: number;
+      description: string | null;
+      keywords_json: string;
+    } | null;
+
+    const listed = body.listed !== undefined ? (body.listed ? 1 : 0) : (existing?.listed ?? 0);
+    const categoryId = body.category_id ?? existing?.category_id ?? 0;
+    const description = body.description !== undefined ? body.description : (existing?.description ?? null);
+    const keywords = body.keywords ?? JSON.parse(existing?.keywords_json || '[]');
+
+    db.sqlite
+      .query(
+        `INSERT INTO guild_discovery (guild_id, listed, category_id, description, keywords_json, updated_at)
+         VALUES (?, ?, ?, ?, ?, datetime('now'))
+         ON CONFLICT(guild_id) DO UPDATE SET
+           listed = excluded.listed,
+           category_id = excluded.category_id,
+           description = excluded.description,
+           keywords_json = excluded.keywords_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(guildId, listed, categoryId, description, JSON.stringify(keywords));
+
+    return ctx.json({
+      guild_id: guildId,
+      listed: Boolean(listed),
+      category_id: categoryId,
+      description,
+      keywords,
+    });
+  });
+
+  // --- GIFs & Unfurl ---
+  app.get('/gifs/featured', (ctx) => ctx.json({ categories: [], gifs: [] }));
+  app.get('/gifs/trending', (ctx) => ctx.json({ gifs: [] }));
+  app.get('/gifs/search', (ctx) => ctx.json({ gifs: [] }));
+  app.get('/gifs/suggest', (ctx) => ctx.json({ suggestions: [] }));
+  app.post('/gifs/register-share', requireAuth, (ctx) => ctx.body(null, 204));
+
+  app.get('/unfurl', requireAuth, (ctx) => {
+    const url = ctx.req.query('url') ?? '';
+    return ctx.json({ url, embeds: [] });
+  });
+  app.post('/unfurl', requireAuth, async (ctx) => {
+    const body = await parseJson(ctx.req.text(), z.object({ urls: z.array(z.string()).max(10).optional(), url: z.string().optional() }), true);
+    const urls = body.urls ?? (body.url ? [body.url] : []);
+    return ctx.json(urls.map((url) => ({ url, embeds: [] })));
+  });
+
+  // --- OAuth2 Applications & Authorizations ---
+  app.get('/oauth2/applications/@me', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    return ctx.json(
+      db.sqlite
+        .query('SELECT id, owner_id, bot_user_id, name, description, icon_hash AS icon, public_key, flags, intents, created_at FROM bot_applications WHERE owner_id = ?')
+        .all(user.id),
+    );
+  });
+
+  app.post('/oauth2/applications', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseBodySchema(ctx.req.text(), z.object({ name: z.string().trim().min(1).max(80), description: z.string().max(400).optional() }));
+    const id = snowflakes.generateString();
+    const publicKey = randomBytes(32).toString('hex');
+    db.sqlite
+      .query('INSERT INTO bot_applications (id, owner_id, name, description, public_key) VALUES (?, ?, ?, ?, ?)')
+      .run(id, user.id, body.name, body.description ?? null, publicKey);
+    return ctx.json(
+      { id, owner_id: user.id, bot_user_id: null, name: body.name, description: body.description ?? null, icon: null, public_key: publicKey, flags: 0, intents: 0 },
+      201,
+    );
+  });
+
+  app.get('/oauth2/applications/:application_id', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const row = db.sqlite
+      .query('SELECT id, owner_id, bot_user_id, name, description, icon_hash AS icon, public_key, flags, intents FROM bot_applications WHERE id = ? AND owner_id = ?')
+      .get(ctx.req.param('application_id'), user.id);
+    if (!row) throw new NotFoundError({ message: 'Application not found' });
+    return ctx.json(row);
+  });
+
+  app.patch('/oauth2/applications/:application_id', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const appId = ctx.req.param('application_id');
+    const row = db.sqlite
+      .query('SELECT id, name, description FROM bot_applications WHERE id = ? AND owner_id = ?')
+      .get(appId, user.id) as { id: string; name: string; description: string | null } | null;
+    if (!row) throw new NotFoundError({ message: 'Application not found' });
+    const body = await parseBodySchema(
+      ctx.req.text(),
+      z.object({ name: z.string().trim().min(1).max(80).optional(), description: z.string().max(400).nullable().optional() }),
+      true,
+    );
+    const nextName = body.name ?? row.name;
+    const nextDesc = body.description !== undefined ? body.description : row.description;
+    db.sqlite.query('UPDATE bot_applications SET name = ?, description = ? WHERE id = ?').run(nextName, nextDesc, appId);
+    return ctx.json(
+      db.sqlite
+        .query('SELECT id, owner_id, bot_user_id, name, description, icon_hash AS icon, public_key, flags, intents FROM bot_applications WHERE id = ?')
+        .get(appId),
+    );
+  });
+
+  app.delete('/oauth2/applications/:application_id', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const res = db.sqlite
+      .query('DELETE FROM bot_applications WHERE id = ? AND owner_id = ?')
+      .run(ctx.req.param('application_id'), user.id);
+    if (res.changes === 0) throw new NotFoundError({ message: 'Application not found' });
+    return ctx.body(null, 204);
+  });
+
+  app.post('/oauth2/applications/:application_id/bot/reset-token', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const appId = ctx.req.param('application_id');
+    const row = db.sqlite.query('SELECT id FROM bot_applications WHERE id = ? AND owner_id = ?').get(appId, user.id);
+    if (!row) throw new NotFoundError({ message: 'Application not found' });
+    return ctx.json({ token: `bot_${randomBytes(32).toString('hex')}` });
+  });
+
+  app.post('/oauth2/applications/:application_id/client-secret/reset', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const appId = ctx.req.param('application_id');
+    const row = db.sqlite.query('SELECT id FROM bot_applications WHERE id = ? AND owner_id = ?').get(appId, user.id);
+    if (!row) throw new NotFoundError({ message: 'Application not found' });
+    return ctx.json({ client_secret: `sec_${randomBytes(32).toString('hex')}` });
+  });
+
+  app.patch('/oauth2/applications/:application_id/bot', requireAuth, (ctx) => {
+    return ctx.json({ ok: true });
+  });
+
+  app.get('/oauth2/applications/:application_id/public', (ctx) => {
+    const row = db.sqlite
+      .query('SELECT id, name, description, icon_hash AS icon, flags FROM bot_applications WHERE id = ?')
+      .get(ctx.req.param('application_id'));
+    if (!row) throw new NotFoundError({ message: 'Application not found' });
+    return ctx.json(row);
+  });
+
+  app.get('/oauth2/@me/authorizations', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const rows = db.sqlite
+      .query('SELECT id, application_id, scopes_json, created_at FROM oauth2_authorizations WHERE user_id = ?')
+      .all(user.id) as Array<{ id: string; application_id: string; scopes_json: string; created_at: string }>;
+    return ctx.json(rows.map((r) => ({ id: r.id, application_id: r.application_id, scopes: JSON.parse(r.scopes_json || '[]'), created_at: r.created_at })));
+  });
+
+  app.post('/oauth2/@me/authorizations/revoke', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseBodySchema(ctx.req.text(), z.object({ authorization_id: z.string().min(1) }));
+    db.sqlite.query('DELETE FROM oauth2_authorizations WHERE id = ? AND user_id = ?').run(body.authorization_id, user.id);
+    return ctx.body(null, 204);
+  });
+
+  // --- Favorite Memes ---
+  app.get('/users/@me/memes', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    return ctx.json(
+      db.sqlite
+        .query('SELECT id, name, url, width, height, created_at FROM user_favorite_memes WHERE user_id = ? ORDER BY created_at DESC')
+        .all(user.id),
+    );
+  });
+
+  app.post('/users/@me/memes', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseBodySchema(
+      ctx.req.text(),
+      z.object({
+        name: z.string().trim().min(1).max(64),
+        url: z.string().url().max(2048),
+        width: z.number().int().positive().optional(),
+        height: z.number().int().positive().optional(),
+      }),
+    );
+    const id = snowflakes.generateString();
+    db.sqlite
+      .query('INSERT INTO user_favorite_memes (id, user_id, name, url, width, height) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(id, user.id, body.name, body.url, body.width ?? null, body.height ?? null);
+    return ctx.json({ id, name: body.name, url: body.url, width: body.width ?? null, height: body.height ?? null }, 201);
+  });
+
+  app.patch('/users/@me/memes/:meme_id', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const memeId = ctx.req.param('meme_id');
+    const row = db.sqlite
+      .query('SELECT id, name, url, width, height FROM user_favorite_memes WHERE id = ? AND user_id = ?')
+      .get(memeId, user.id) as { id: string; name: string; url: string; width: number | null; height: number | null } | null;
+    if (!row) throw new NotFoundError({ message: 'Meme not found' });
+    const body = await parseBodySchema(ctx.req.text(), z.object({ name: z.string().trim().min(1).max(64).optional() }), true);
+    const nextName = body.name ?? row.name;
+    db.sqlite.query('UPDATE user_favorite_memes SET name = ? WHERE id = ?').run(nextName, memeId);
+    return ctx.json({ ...row, name: nextName });
+  });
+
+  app.delete('/users/@me/memes/:meme_id', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    db.sqlite.query('DELETE FROM user_favorite_memes WHERE id = ? AND user_id = ?').run(ctx.req.param('meme_id'), user.id);
+    return ctx.body(null, 204);
+  });
+
+  app.post('/users/@me/favorite-gifs/resolve', requireAuth, async (ctx) => {
+    const body = await parseBodySchema(ctx.req.text(), z.object({ urls: z.array(z.string()).max(50).optional() }), true);
+    return ctx.json({ gifs: (body.urls ?? []).map((url) => ({ url, resolved: url })) });
+  });
+
+  // --- Connections ---
+  app.get('/users/@me/connections', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const rows = db.sqlite
+      .query('SELECT id, type, name, verified, visibility FROM user_connections WHERE user_id = ? ORDER BY sort_order ASC, created_at ASC')
+      .all(user.id) as Array<{ id: string; type: string; name: string; verified: number; visibility: number }>;
+    return ctx.json(rows.map((r) => ({ ...r, verified: Boolean(r.verified) })));
+  });
+
+  app.post('/users/@me/connections/reorder', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseBodySchema(ctx.req.text(), z.object({ connection_ids: z.array(z.string()) }), true);
+    db.writeTransaction(() => {
+      (body.connection_ids ?? []).forEach((id, idx) => {
+        db.sqlite.query('UPDATE user_connections SET sort_order = ? WHERE id = ? AND user_id = ?').run(idx, id, user.id);
+      });
+    });
+    return ctx.body(null, 204);
+  });
+
+  app.delete('/users/@me/connections/:type/:connection_id', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    db.sqlite
+      .query('DELETE FROM user_connections WHERE id = ? AND type = ? AND user_id = ?')
+      .run(ctx.req.param('connection_id'), ctx.req.param('type'), user.id);
+    return ctx.body(null, 204);
+  });
+
+  // --- Entrance Sounds & Voice P2P ---
+  app.get('/users/@me/entrance-sounds', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    return ctx.json(
+      db.sqlite
+        .query('SELECT id, name, emoji_name, emoji_id, volume, url FROM user_entrance_sounds WHERE user_id = ? ORDER BY created_at DESC')
+        .all(user.id),
+    );
+  });
+
+  app.post('/users/@me/entrance-sounds', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseBodySchema(
+      ctx.req.text(),
+      z.object({
+        name: z.string().trim().min(1).max(64),
+        url: z.string().max(2048),
+        volume: z.number().min(0).max(1).optional(),
+        emoji_name: z.string().nullable().optional(),
+        emoji_id: z.string().nullable().optional(),
+      }),
+    );
+    const id = snowflakes.generateString();
+    const volume = body.volume ?? 1.0;
+    db.sqlite
+      .query('INSERT INTO user_entrance_sounds (id, user_id, name, emoji_name, emoji_id, volume, url) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(id, user.id, body.name, body.emoji_name ?? null, body.emoji_id ?? null, volume, body.url);
+    return ctx.json({ id, name: body.name, emoji_name: body.emoji_name ?? null, emoji_id: body.emoji_id ?? null, volume, url: body.url }, 201);
+  });
+
+  app.delete('/users/@me/entrance-sounds/:sound_id', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    db.sqlite
+      .query('DELETE FROM user_entrance_sounds WHERE id = ? AND user_id = ?')
+      .run(ctx.req.param('sound_id'), user.id);
+    return ctx.body(null, 204);
+  });
+
+  app.put('/users/@me/entrance-sound-selections', requireAuth, (ctx) => ctx.json({ ok: true }));
+  app.put('/voice/channels/:channel_id/entrance-sound', requireAuth, (ctx) => ctx.json({ ok: true }));
+  app.post('/voice/p2p/connection-reports', requireAuth, (ctx) => ctx.body(null, 204));
+}
+
+const parseBodySchema = parseJson;

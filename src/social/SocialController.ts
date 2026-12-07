@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+import { createHmac } from 'node:crypto';
+import type { Hono } from 'hono';
+import { z } from 'zod';
+import { type AppEnv, requireAuth } from '../auth/AuthMiddleware';
+import type { AuthService } from '../auth/AuthService';
+import type { AppConfig } from '../config/Config';
+import { APIErrorCodes } from '../core/Constants';
+import { BadRequestError, ValidationError } from '../core/Errors';
+import type { SocialService } from './SocialService';
+import { RelationshipTypes } from './SocialService';
+
+const SendFriendRequestSchema = z.object({
+  username: z.string().trim().min(1).max(32).optional(),
+  discriminator: z.string().trim().max(4).optional(),
+  target_user_id: z.string().min(1).optional(),
+});
+
+const PutRelationshipSchema = z.object({
+  type: z.number().int().min(1).max(4).optional(),
+});
+
+const PatchRelationshipSchema = z.object({
+  nickname: z.string().max(64).nullable().optional(),
+});
+
+const SaveMessageSchema = z.object({
+  channel_id: z.string().min(1),
+  message_id: z.string().min(1),
+});
+
+const SetPasswordSchema = z.object({
+  password: z.string().min(1).max(256).optional(),
+  new_password: z.string().min(8).max(256),
+});
+
+const DateOfBirthSchema = z.object({
+  date_of_birth: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Invalid date format'),
+});
+
+const VoiceActivitySharingSchema = z.object({
+  default_share_voice_activity: z.boolean().optional(),
+});
+
+async function parseJson<T extends z.ZodTypeAny>(
+  rawTextPromise: Promise<string>,
+  schema: T,
+  allowEmpty = false,
+): Promise<z.infer<T>> {
+  const text = await rawTextPromise;
+  let raw: unknown;
+  if (!text.trim()) {
+    if (!allowEmpty) {
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_FORM_BODY,
+        message: 'Request body is required',
+      });
+    }
+    raw = {};
+  } else {
+    try {
+      raw = JSON.parse(text);
+    } catch {
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_FORM_BODY,
+        message: 'Invalid JSON request body',
+      });
+    }
+  }
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) {
+    throw ValidationError.fromZodError(parsed.error);
+  }
+  return parsed.data;
+}
+
+export interface SocialControllerDeps {
+  socialService: SocialService;
+  authService: AuthService;
+  config: AppConfig;
+}
+
+/** Registers relationships, pinned DMs, saved messages, mentions, and account-management routes. */
+export function SocialController(app: Hono<AppEnv>, deps: SocialControllerDeps): void {
+  const { socialService, authService, config } = deps;
+
+  // Relationships
+  app.get('/users/@me/relationships', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    return ctx.json(socialService.listRelationships(user.id));
+  });
+
+  app.post('/users/@me/relationships', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJson(ctx.req.text(), SendFriendRequestSchema);
+    if (body.target_user_id) {
+      return ctx.json(socialService.upsertRelationship(user.id, body.target_user_id));
+    }
+    if (!body.username) {
+      throw ValidationError.fromPath('username', APIErrorCodes.INVALID_FORM_BODY, 'Username is required');
+    }
+    return ctx.json(socialService.sendFriendRequestByTag(user.id, body.username, body.discriminator));
+  });
+
+  app.post('/users/@me/relationships/:user_id', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const targetUserId = ctx.req.param('user_id');
+    const body = await parseJson(ctx.req.text(), PutRelationshipSchema, true);
+    return ctx.json(socialService.upsertRelationship(user.id, targetUserId, body.type));
+  });
+
+  app.put('/users/@me/relationships/:user_id', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const targetUserId = ctx.req.param('user_id');
+    const body = await parseJson(ctx.req.text(), PutRelationshipSchema, true);
+    return ctx.json(
+      socialService.upsertRelationship(
+        user.id,
+        targetUserId,
+        body.type ?? RelationshipTypes.FRIEND,
+      ),
+    );
+  });
+
+  app.patch('/users/@me/relationships/:user_id', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const targetUserId = ctx.req.param('user_id');
+    const body = await parseJson(ctx.req.text(), PatchRelationshipSchema);
+    return ctx.json(socialService.updateRelationshipNickname(user.id, targetUserId, body.nickname ?? null));
+  });
+
+  app.delete('/users/@me/relationships/:user_id', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const targetUserId = ctx.req.param('user_id');
+    socialService.removeRelationship(user.id, targetUserId);
+    return ctx.body(null, 204);
+  });
+
+  // Pinned DMs
+  app.put('/users/@me/channels/:channel_id/pin', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    socialService.pinDmChannel(user.id, ctx.req.param('channel_id'));
+    return ctx.body(null, 204);
+  });
+
+  app.delete('/users/@me/channels/:channel_id/pin', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    socialService.unpinDmChannel(user.id, ctx.req.param('channel_id'));
+    return ctx.body(null, 204);
+  });
+
+  // Saved Messages
+  app.get('/users/@me/saved-messages', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    return ctx.json(socialService.listSavedMessages(user.id));
+  });
+
+  app.post('/users/@me/saved-messages', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJson(ctx.req.text(), SaveMessageSchema);
+    return ctx.json(socialService.saveMessage(user.id, body.channel_id, body.message_id));
+  });
+
+  app.delete('/users/@me/saved-messages/:message_id', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    socialService.unsaveMessage(user.id, ctx.req.param('message_id'));
+    return ctx.body(null, 204);
+  });
+
+  // Mentions & Preload
+  app.get('/users/@me/mentions', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const limit = Number(ctx.req.query('limit') ?? '25');
+    return ctx.json(socialService.listMentions(user.id, Number.isFinite(limit) ? limit : 25));
+  });
+
+  app.delete('/users/@me/mentions/:message_id', requireAuth, (_ctx) => {
+    return _ctx.body(null, 204);
+  });
+
+  app.post('/users/@me/mentions/read', requireAuth, (ctx) => {
+    return ctx.body(null, 204);
+  });
+
+  app.get('/users/@me/preload-messages', requireAuth, (ctx) => {
+    return ctx.json({ messages: {} });
+  });
+
+  // Username & tag checks
+  app.get('/auth/username-availability', (ctx) => {
+    const username = ctx.req.query('username') ?? '';
+    return ctx.json({ available: socialService.checkUsernameAvailability(username) });
+  });
+
+  app.post('/auth/username-availability', async (ctx) => {
+    const body = await parseJson(ctx.req.text(), z.object({ username: z.string() }), true);
+    return ctx.json({ available: socialService.checkUsernameAvailability(body.username ?? '') });
+  });
+
+  app.get('/auth/username-suggestions', (ctx) => {
+    return ctx.json({ suggestions: socialService.suggestUsernames(ctx.req.query('seed')) });
+  });
+
+  app.get('/users/check-tag', requireAuth, (ctx) => {
+    const username = ctx.req.query('username') ?? '';
+    const discriminator = ctx.req.query('discriminator') ?? '';
+    return ctx.json({ taken: socialService.checkTagAvailability(username, discriminator) });
+  });
+
+  // Account self-management
+  app.post('/users/@me/password', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJson(ctx.req.text(), SetPasswordSchema);
+    const updated = await authService.updateCurrentUser(user.id, {
+      password: body.password,
+      new_password: body.new_password,
+    });
+    return ctx.json(updated);
+  });
+
+  app.post('/users/@me/disable', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    socialService.disableOrDeleteAccount(user.id, 'disable');
+    return ctx.body(null, 204);
+  });
+
+  app.post('/users/@me/delete', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    socialService.disableOrDeleteAccount(user.id, 'delete');
+    return ctx.body(null, 204);
+  });
+
+  app.post('/users/@me/terms-acceptance', requireAuth, (ctx) => ctx.body(null, 204));
+
+  app.put('/users/@me/date-of-birth', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJson(ctx.req.text(), DateOfBirthSchema);
+    const updated = authService.getUserById(user.id)!;
+    return ctx.json(authService.toPrivateUser({ ...updated, date_of_birth: body.date_of_birth }));
+  });
+
+  app.post('/users/@me/age-range', requireAuth, (ctx) => ctx.json({ ok: true }));
+  app.delete('/users/@me/age-range', requireAuth, (ctx) => ctx.body(null, 204));
+
+  app.post('/users/@me/email-verification/send', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    await authService.resendVerification(user.id);
+    return ctx.body(null, 204);
+  });
+
+  app.post('/users/@me/email-verification/confirm', requireAuth, async (ctx) => {
+    const body = await parseJson(ctx.req.text(), z.object({ token: z.string().min(1) }));
+    return ctx.json(authService.verifyEmail(body.token));
+  });
+
+  app.get('/users/@me/attachment-token', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const exp = Math.floor(Date.now() / 1000) + 3600;
+    const sig = createHmac('sha256', config.security.jwtSecret)
+      .update(`${user.id}:${exp}`)
+      .digest('hex');
+    return ctx.json({ token: `${user.id}.${exp}.${sig}`, expires_at: new Date(exp * 1000).toISOString() });
+  });
+
+  app.put('/users/@me/settings/voice-activity-sharing', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJson(ctx.req.text(), VoiceActivitySharingSchema, true);
+    return ctx.json(
+      authService.updateUserSettings(user.id, {
+        default_share_voice_activity: Boolean(body.default_share_voice_activity),
+      }),
+    );
+  });
+
+  app.get('/users/@me/themes', requireAuth, (ctx) => ctx.json([]));
+  app.post('/users/@me/themes', requireAuth, async (ctx) => ctx.json({ ok: true }));
+
+  app.post('/users/@me/messages/bulk-delete-mine', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    return ctx.json(socialService.bulkDeleteMyMessages(user.id, {}));
+  });
+
+  app.post('/users/@me/guilds/:guild_id/messages/bulk-delete-mine', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    return ctx.json(socialService.bulkDeleteMyMessages(user.id, { guildId: ctx.req.param('guild_id') }));
+  });
+
+  app.post('/channels/:channel_id/messages/bulk-delete-mine', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    return ctx.json(socialService.bulkDeleteMyMessages(user.id, { channelId: ctx.req.param('channel_id') }));
+  });
+
+  app.get('/users/@me/harvest/latest', requireAuth, (ctx) => ctx.json(null));
+  app.post('/users/@me/harvest', requireAuth, (ctx) =>
+    ctx.json({ id: 'harvest_unavailable', status: 'completed', created_at: new Date().toISOString() }),
+  );
+  app.post('/users/@me/harvest/filtered', requireAuth, (ctx) =>
+    ctx.json({ id: 'harvest_unavailable', status: 'completed', created_at: new Date().toISOString() }),
+  );
+}

@@ -1,0 +1,251 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+import { describe, expect, test } from 'bun:test';
+import { createHttpApp } from '../../src/app';
+import { loadConfig } from '../../src/config/Config';
+import { SnowflakeGenerator } from '../../src/core/Snowflake';
+import { openDatabase } from '../../src/db/Database';
+import { EphemeralStore } from '../../src/runtime/EphemeralStore';
+import { type DomainEvent, EventBus } from '../../src/runtime/EventBus';
+
+describe('Social, Guild Extensions & Ecosystem Modules', () => {
+  test('Relationships, Pinned DMs, Saved Messages, Mentions, and Username Checks', async () => {
+    const db = openDatabase(':memory:');
+    try {
+      const store = new EphemeralStore({ cleanupIntervalMs: 0 });
+      const bus = new EventBus();
+      const events: DomainEvent[] = [];
+      bus.subscribe((e) => events.push(e));
+      const app = createHttpApp({
+        config: loadConfig({ registration: { mode: 'open' } }),
+        db,
+        snowflakes: new SnowflakeGenerator({ workerId: 1 }),
+        store,
+        bus,
+      });
+
+      const aliceReg = await app.request('/v1/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'a@soc.test', username: 'soc_alice', password: 'password1234' }),
+      });
+      const alice = (await aliceReg.json()) as { token: string; user_id: string };
+
+      const bobReg = await app.request('/v1/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'b@soc.test', username: 'soc_bob', password: 'password1234' }),
+      });
+      const bob = (await bobReg.json()) as { token: string; user_id: string };
+
+      // Username availability & suggestions
+      const availTaken = await app.request('/v1/auth/username-availability?username=soc_alice');
+      expect(((await availTaken.json()) as { available: boolean }).available).toBe(false);
+      const availFree = await app.request('/v1/auth/username-availability?username=brand_new_name');
+      expect(((await availFree.json()) as { available: boolean }).available).toBe(true);
+      const sugg = await app.request('/v1/auth/username-suggestions?seed=nano');
+      expect(((await sugg.json()) as { suggestions: string[] }).suggestions.length).toBeGreaterThan(0);
+
+      // Send friend request Alice -> Bob
+      const reqRes = await app.request('/v1/users/@me/relationships', {
+        method: 'POST',
+        headers: { Authorization: alice.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'soc_bob' }),
+      });
+      expect(reqRes.status).toBe(200);
+      expect(((await reqRes.json()) as { type: number }).type).toBe(4); // OUTGOING_REQUEST
+
+      // Bob sees INCOMING_REQUEST (type 3) and accepts
+      const bobList = await app.request('/v1/users/@me/relationships', {
+        headers: { Authorization: bob.token },
+      });
+      expect(((await bobList.json()) as Array<{ type: number }>)[0]?.type).toBe(3);
+
+      const acceptRes = await app.request(`/v1/users/@me/relationships/${alice.user_id}`, {
+        method: 'PUT',
+        headers: { Authorization: bob.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 1 }),
+      });
+      expect(acceptRes.status).toBe(200);
+      expect(((await acceptRes.json()) as { type: number }).type).toBe(1); // FRIEND
+
+      // Nickname update
+      const nickRes = await app.request(`/v1/users/@me/relationships/${bob.user_id}`, {
+        method: 'PATCH',
+        headers: { Authorization: alice.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nickname: 'Bobby' }),
+      });
+      expect(nickRes.status).toBe(200);
+      expect(((await nickRes.json()) as { nickname: string }).nickname).toBe('Bobby');
+
+      // Remove friend & block
+      const delRes = await app.request(`/v1/users/@me/relationships/${bob.user_id}`, {
+        method: 'DELETE',
+        headers: { Authorization: alice.token },
+      });
+      expect(delRes.status).toBe(204);
+
+      const blockRes = await app.request(`/v1/users/@me/relationships/${bob.user_id}`, {
+        method: 'PUT',
+        headers: { Authorization: alice.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 2 }),
+      });
+      expect(blockRes.status).toBe(200);
+      expect(((await blockRes.json()) as { type: number }).type).toBe(2);
+
+      // DM channel + Pin DM + Message + Saved Message
+      const dmRes = await app.request('/v1/users/@me/channels', {
+        method: 'POST',
+        headers: { Authorization: alice.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ recipient_id: bob.user_id }),
+      });
+      const dm = (await dmRes.json()) as { id: string };
+
+      const pinDm = await app.request(`/v1/users/@me/channels/${dm.id}/pin`, {
+        method: 'PUT',
+        headers: { Authorization: alice.token },
+      });
+      expect(pinDm.status).toBe(204);
+
+      const msgRes = await app.request(`/v1/channels/${dm.id}/messages`, {
+        method: 'POST',
+        headers: { Authorization: alice.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: `Hello <@${bob.user_id}>` }),
+      });
+      const msg = (await msgRes.json()) as { id: string };
+
+      const saveRes = await app.request('/v1/users/@me/saved-messages', {
+        method: 'POST',
+        headers: { Authorization: alice.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ channel_id: dm.id, message_id: msg.id }),
+      });
+      expect(saveRes.status).toBe(200);
+
+      const savedList = await app.request('/v1/users/@me/saved-messages', {
+        headers: { Authorization: alice.token },
+      });
+      expect(((await savedList.json()) as unknown[]).length).toBe(1);
+
+      const mentions = await app.request('/v1/users/@me/mentions', {
+        headers: { Authorization: bob.token },
+      });
+      expect(((await mentions.json()) as unknown[]).length).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('Guild Emojis, Stickers, Webhooks, Discovery, GIFs, OAuth2 Apps, Memes, and Entrance Sounds', async () => {
+    const db = openDatabase(':memory:');
+    try {
+      const store = new EphemeralStore({ cleanupIntervalMs: 0 });
+      const bus = new EventBus();
+      const app = createHttpApp({
+        config: loadConfig({ registration: { mode: 'open' } }),
+        db,
+        snowflakes: new SnowflakeGenerator({ workerId: 1 }),
+        store,
+        bus,
+      });
+
+      const ownerReg = await app.request('/v1/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'owner@ext.test', username: 'ext_owner', password: 'password1234' }),
+      });
+      const owner = (await ownerReg.json()) as { token: string; user_id: string };
+
+      const guildRes = await app.request('/v1/guilds', {
+        method: 'POST',
+        headers: { Authorization: owner.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Ext Guild' }),
+      });
+      const guild = (await guildRes.json()) as { id: string; system_channel_id: string };
+
+      // Emojis
+      const emojiRes = await app.request(`/v1/guilds/${guild.id}/emojis`, {
+        method: 'POST',
+        headers: { Authorization: owner.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'nanowave', animated: true }),
+      });
+      expect(emojiRes.status).toBe(201);
+      const emoji = (await emojiRes.json()) as { id: string };
+      expect((await app.request(`/v1/guilds/${guild.id}/emojis`, { headers: { Authorization: owner.token } })).status).toBe(200);
+      expect((await app.request(`/v1/emojis/${emoji.id}/metadata`, { headers: { Authorization: owner.token } })).status).toBe(200);
+
+      // Stickers
+      const stickerRes = await app.request(`/v1/guilds/${guild.id}/stickers`, {
+        method: 'POST',
+        headers: { Authorization: owner.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'hi_sticker', tags: 'wave' }),
+      });
+      expect(stickerRes.status).toBe(201);
+
+      // Webhooks + Execute
+      const whRes = await app.request(`/v1/channels/${guild.system_channel_id}/webhooks`, {
+        method: 'POST',
+        headers: { Authorization: owner.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'CI Hook' }),
+      });
+      expect(whRes.status).toBe(201);
+      const wh = (await whRes.json()) as { id: string; token: string };
+
+      const execWh = await app.request(`/v1/webhooks/${wh.id}/${wh.token}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: 'Deploy succeeded!' }),
+      });
+      expect(execWh.status).toBe(200);
+      expect(((await execWh.json()) as { content: string }).content).toBe('Deploy succeeded!');
+
+      // Discovery
+      const patchDisc = await app.request(`/v1/guilds/${guild.id}/discovery`, {
+        method: 'PATCH',
+        headers: { Authorization: owner.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ listed: true, category_id: 4, description: 'Tech community' }),
+      });
+      expect(patchDisc.status).toBe(200);
+      const discList = await app.request('/v1/discovery/guilds');
+      expect(((await discList.json()) as { total: number }).total).toBe(1);
+
+      // OAuth2 Apps
+      const appRes = await app.request('/v1/oauth2/applications', {
+        method: 'POST',
+        headers: { Authorization: owner.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'My Bot App' }),
+      });
+      expect(appRes.status).toBe(201);
+      const oauthApp = (await appRes.json()) as { id: string };
+      expect((await app.request(`/v1/oauth2/applications/${oauthApp.id}/bot/reset-token`, { method: 'POST', headers: { Authorization: owner.token } })).status).toBe(200);
+
+      // Memes & Entrance Sounds & GIFs & Unfurl
+      const memeRes = await app.request('/v1/users/@me/memes', {
+        method: 'POST',
+        headers: { Authorization: owner.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'party', url: 'https://example.com/party.gif' }),
+      });
+      expect(memeRes.status).toBe(201);
+
+      const soundRes = await app.request('/v1/users/@me/entrance-sounds', {
+        method: 'POST',
+        headers: { Authorization: owner.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'chime', url: 'https://example.com/chime.mp3' }),
+      });
+      expect(soundRes.status).toBe(201);
+
+      expect((await app.request('/v1/gifs/trending')).status).toBe(200);
+      expect((await app.request('/v1/instance/badges')).status).toBe(200);
+      expect(
+        (
+          await app.request('/v1/unfurl', {
+            method: 'POST',
+            headers: { Authorization: owner.token, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ urls: ['https://example.com'] }),
+          })
+        ).status,
+      ).toBe(200);
+    } finally {
+      db.close();
+    }
+  });
+});

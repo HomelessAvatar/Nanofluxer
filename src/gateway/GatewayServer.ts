@@ -1369,6 +1369,35 @@ export class GatewayServer {
         });
         return;
 
+      case 'RELATIONSHIP_ADD':
+        this.sendToUser(event.payload.user_id, 'RELATIONSHIP_ADD', event.payload.relationship);
+        return;
+
+      case 'RELATIONSHIP_UPDATE':
+        this.sendToUser(event.payload.user_id, 'RELATIONSHIP_UPDATE', event.payload.relationship);
+        return;
+
+      case 'RELATIONSHIP_REMOVE':
+        this.sendToUser(event.payload.user_id, 'RELATIONSHIP_REMOVE', {
+          id: event.payload.id,
+          type: event.payload.type,
+        });
+        return;
+
+      case 'SAVED_MESSAGE_CREATE':
+        this.sendToUser(event.payload.user_id, 'SAVED_MESSAGE_CREATE', {
+          channel_id: event.payload.channel_id,
+          message_id: event.payload.message_id,
+          saved_at: event.payload.saved_at,
+        });
+        return;
+
+      case 'SAVED_MESSAGE_DELETE':
+        this.sendToUser(event.payload.user_id, 'SAVED_MESSAGE_DELETE', {
+          message_id: event.payload.message_id,
+        });
+        return;
+
       case 'USER_DISABLED':
         this.disconnectUser(event.payload.id);
         return;
@@ -1666,11 +1695,66 @@ export class GatewayServer {
       read_states: readStates,
       users: Array.from(userCache.values()),
       presences: Array.from(presenceMap.values()),
-      relationships: [],
+      relationships: this.listReadyRelationships(user.id),
       sessions: [],
       notes: this.authService.getUserNotes(user.id),
-      pinned_dms: [],
+      pinned_dms: this.listReadyPinnedDms(user.id),
     };
+  }
+
+  private listReadyRelationships(userId: string): Array<Record<string, unknown>> {
+    const rows = this.db.sqlite
+      .query(
+        `SELECT r.target_user_id, r.type, r.nickname, r.share_voice_activity, r.since,
+                u.username, u.discriminator, u.global_name, u.avatar_hash, u.flags, u.is_bot,
+                COALESCE(rev.share_voice_activity, 0) AS friend_shares_voice
+         FROM relationships r
+         JOIN users u ON u.id = r.target_user_id
+         LEFT JOIN relationships rev
+           ON rev.user_id = r.target_user_id AND rev.target_user_id = r.user_id
+         WHERE r.user_id = ? AND u.disabled = 0
+         ORDER BY r.since DESC`,
+      )
+      .all(userId) as Array<{
+      target_user_id: string;
+      type: number;
+      nickname: string | null;
+      share_voice_activity: number;
+      since: string;
+      username: string;
+      discriminator: string;
+      global_name: string | null;
+      avatar_hash: string | null;
+      flags: number;
+      is_bot: number;
+      friend_shares_voice: number;
+    }>;
+
+    return rows.map((row) => ({
+      id: row.target_user_id,
+      type: row.type,
+      user: {
+        id: row.target_user_id,
+        username: row.username,
+        discriminator: row.discriminator,
+        global_name: row.global_name,
+        avatar: row.avatar_hash,
+        avatar_color: null,
+        ...(row.is_bot ? { bot: true } : {}),
+        flags: row.flags,
+      },
+      since: row.since,
+      nickname: row.nickname,
+      share_voice_activity: Boolean(row.share_voice_activity),
+      friend_shares_voice_activity: row.type === 1 ? Boolean(row.friend_shares_voice) : true,
+    }));
+  }
+
+  private listReadyPinnedDms(userId: string): string[] {
+    const rows = this.db.sqlite
+      .query('SELECT channel_id FROM pinned_dms WHERE user_id = ? ORDER BY pinned_at DESC')
+      .all(userId) as Array<{ channel_id: string }>;
+    return rows.map((r) => r.channel_id);
   }
 
   private buildGuildReadyData(guildId: string, userId: string): Record<string, unknown> | null {

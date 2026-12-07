@@ -22,7 +22,11 @@ import type { SnowflakeGenerator } from './core/Snowflake';
 import type { AppDatabase } from './db/Database';
 import { createEmailDriver, type EmailDriver } from './email/EmailDriver';
 import { GuildController } from './guild/GuildController';
+import { GuildExtensionsController } from './guild/GuildExtensionsController';
 import { GuildService } from './guild/GuildService';
+import { EcosystemController } from './ecosystem/EcosystemController';
+import { SocialController } from './social/SocialController';
+import { SocialService } from './social/SocialService';
 import { GatewayController } from './gateway/GatewayController';
 import {
   InstanceController,
@@ -214,8 +218,18 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
     pushConfigProvider: deps.pushConfigProvider ?? (() => pushDispatcher.getPushDiscoveryConfig()),
   });
   AuthController(routes, { authService, oidcService, config: deps.config });
+  const socialService = new SocialService({
+    db: deps.db,
+    config: deps.config,
+    authService,
+    snowflakes: deps.snowflakes,
+    bus: deps.bus,
+  });
+  SocialController(routes, { socialService, authService, config: deps.config });
   GatewayController(routes, { config: deps.config, db: deps.db });
   GuildController(routes, { guildService });
+  GuildExtensionsController(routes, { db: deps.db, snowflakes: deps.snowflakes, bus: deps.bus });
+  EcosystemController(routes, { db: deps.db, snowflakes: deps.snowflakes });
   ModerationController(routes, { moderationService, auditLogService });
   AttachmentController(routes, { attachmentService, config: deps.config });
   MessageController(routes, { messageService });
