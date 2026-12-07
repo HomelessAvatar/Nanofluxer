@@ -1037,7 +1037,7 @@
             <h1 id="active-view-title" class="topbar-title">Overview</h1>
           </div>
           <div class="topbar-right">
-            <span id="version-badge" class="badge accent tabular">v0.3.7</span>
+            <span id="version-badge" class="badge accent tabular">v0.3.8</span>
             <button id="logout-btn" type="button" class="secondary sm hidden">Sign out</button>
           </div>
         </header>
@@ -1098,6 +1098,14 @@
                     <input id="test-email-to" type="email" required placeholder="recipient@example.com" style="flex: 1; min-width: 140px;" />
                     <button type="submit" class="secondary sm">Send</button>
                   </form>
+                </div>
+
+                <div class="action-box">
+                  <div class="action-box-title">Sessions Cleanup</div>
+                  <div class="action-box-desc">Revoke all other active sessions across the instance while keeping your current session signed in.</div>
+                  <div>
+                    <button id="revoke-other-sessions-btn" type="button" class="danger sm">Revoke Other Sessions</button>
+                  </div>
                 </div>
               </div>
             </div>

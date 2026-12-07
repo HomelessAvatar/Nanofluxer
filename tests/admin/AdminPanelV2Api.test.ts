@@ -631,6 +631,68 @@ describe('Admin Panel v2 API — Part 1 (System, Backup, Users, Guilds, Invites)
     });
     expect(delMissing.status).toBe(404);
   });
+
+  test('Sessions get sliding 30-day expires_at and POST /admin/api/.../revoke-others keeps current session', async () => {
+    const { app, db } = createHarness();
+    const admin = await registerAdmin(app, db);
+    const alice = await registerUser(app, 'alice_sess', 'alice_sess@example.com');
+
+    // Second login for admin
+    const adminLogin2 = await app.request('/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ login: 'admin@example.com', password: 'CorrectHorseBatteryStaple123!' }),
+    });
+    expect(adminLogin2.status).toBe(200);
+    const { token: adminToken2 } = (await adminLogin2.json()) as { token: string };
+
+    // Verify new sessions have ~30d expires_at
+    const detailBefore = (await (
+      await app.request(`/admin/api/users/${admin.userId}`, {
+        headers: { Authorization: `Bearer ${adminToken2}` },
+      })
+    ).json()) as { sessions: Array<{ id: string; expires_at: string | null }> };
+    expect(detailBefore.sessions).toHaveLength(2);
+    for (const s of detailBefore.sessions) {
+      expect(s.expires_at).not.toBeNull();
+      const msAhead = Date.parse(s.expires_at!) - Date.now();
+      expect(msAhead).toBeGreaterThan(29 * 24 * 60 * 60 * 1000);
+      expect(msAhead).toBeLessThanOrEqual(30 * 24 * 60 * 60 * 1000 + 60_000);
+    }
+
+    // Revoke other sessions for admin (keeps adminToken2)
+    const revokeUserOthers = await app.request(`/admin/api/users/${admin.userId}/sessions/revoke-others`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken2}` },
+    });
+    expect(revokeUserOthers.status).toBe(200);
+    expect(((await revokeUserOthers.json()) as { revoked: number }).revoked).toBe(1);
+
+    // Original admin.token should now be rejected, while adminToken2 still works
+    const oldMe = await app.request('/v1/users/@me', {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(oldMe.status).toBe(401);
+
+    // Revoke all other sessions across the instance (revokes alice, keeps adminToken2)
+    const revokeGlobalOthers = await app.request('/admin/api/sessions/revoke-others', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken2}` },
+    });
+    expect(revokeGlobalOthers.status).toBe(200);
+    expect(((await revokeGlobalOthers.json()) as { revoked: number }).revoked).toBe(1);
+
+    const aliceMe = await app.request('/v1/users/@me', {
+      headers: { Authorization: `Bearer ${alice.token}` },
+    });
+    expect(aliceMe.status).toBe(401);
+
+    const statusRes = await app.request('/admin/api/status', {
+      headers: { Authorization: `Bearer ${adminToken2}` },
+    });
+    expect(statusRes.status).toBe(200);
+    expect(((await statusRes.json()) as { counts: { active_sessions: number } }).counts.active_sessions).toBe(1);
+  });
 });
 
 describe('Admin Panel v2 API — Part 2 (Voice, Messages, Bans, Reports, System DM)', () => {

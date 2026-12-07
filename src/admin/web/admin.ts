@@ -725,7 +725,10 @@ async function openUserDrawer(userId: string): Promise<void> {
     </div>
 
     <div class="drawer-section">
-      <div class="drawer-section-title">Active Sessions (${detail.sessions.length})</div>
+      <div class="inline-row" style="justify-content: space-between; margin-bottom: 8px;">
+        <div class="drawer-section-title" style="margin-bottom: 0;">Active Sessions (${detail.sessions.length})</div>
+        ${detail.sessions.length > 0 ? '<button id="drawer-revoke-other-sessions" type="button" class="danger sm">Revoke Other Sessions</button>' : ''}
+      </div>
       <div class="drawer-list" id="drawer-sessions-list">${sessionsHtml}</div>
     </div>
 
@@ -770,6 +773,24 @@ async function openUserDrawer(userId: string): Promise<void> {
     const pwd = byId<HTMLInputElement>('drawer-new-password').value;
     await patchAndRefresh({ password: pwd }, 'Password updated');
   };
+
+  const revokeOthersBtn = document.getElementById('drawer-revoke-other-sessions') as HTMLButtonElement | null;
+  if (revokeOthersBtn) {
+    revokeOthersBtn.onclick = async () => {
+      setDashboardError(null);
+      try {
+        const res = await apiFetch<{ revoked: number }>(
+          `/admin/api/users/${encodeURIComponent(u.id)}/sessions/revoke-others`,
+          { method: 'POST' },
+        );
+        showToast(`Revoked ${res.revoked} session(s)`);
+        await openUserDrawer(u.id);
+        await loadOverview();
+      } catch (err) {
+        setDashboardError(err instanceof Error ? err.message : 'Failed to revoke sessions');
+      }
+    };
+  }
 
   byId('drawer-sessions-list')
     .querySelectorAll<HTMLButtonElement>('[data-revoke-session]')
@@ -1513,6 +1534,19 @@ function wireDashboardEvents(): void {
       showToast('Setup token generated');
     } catch (err) {
       setDashboardError(err instanceof Error ? err.message : 'Failed to generate setup token');
+    }
+  };
+
+  byId<HTMLButtonElement>('revoke-other-sessions-btn').onclick = async () => {
+    setDashboardError(null);
+    try {
+      const res = await apiFetch<{ revoked: number }>('/admin/api/sessions/revoke-others', {
+        method: 'POST',
+      });
+      showToast(`Revoked ${res.revoked} other session(s)`);
+      await loadOverview();
+    } catch (err) {
+      setDashboardError(err instanceof Error ? err.message : 'Failed to revoke other sessions');
     }
   };
 

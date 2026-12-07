@@ -763,13 +763,15 @@ export class AuthService {
   createSessionForUser(user: UserRecord, origin: SessionOrigin = {}): AuthTokenResult {
     const token = generateSessionToken();
     const sessionId = this.snowflakes.generateString();
-    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresAtIso = new Date(nowMs + 30 * 24 * 60 * 60 * 1000).toISOString();
 
     this.db.writeTransaction(() => {
       this.db.sqlite
         .query(
-          `INSERT INTO sessions (id, user_id, token_hash, user_agent, ip_address, intents, created_at, last_used_at)
-           VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
+          `INSERT INTO sessions (id, user_id, token_hash, user_agent, ip_address, intents, created_at, last_used_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)`,
         )
         .run(
           sessionId,
@@ -779,6 +781,7 @@ export class AuthService {
           origin.ipAddress ?? null,
           nowIso,
           nowIso,
+          expiresAtIso,
         );
     });
 
@@ -804,11 +807,14 @@ export class AuthService {
       return null;
     }
 
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const nextExpiresAt = new Date(nowMs + 30 * 24 * 60 * 60 * 1000).toISOString();
     this.db.sqlite
-      .query('UPDATE sessions SET last_used_at = ? WHERE id = ?')
-      .run(new Date().toISOString(), session.id);
+      .query('UPDATE sessions SET last_used_at = ?, expires_at = ? WHERE id = ?')
+      .run(nowIso, nextExpiresAt, session.id);
 
-    return { session, user };
+    return { session: { ...session, last_used_at: nowIso, expires_at: nextExpiresAt }, user };
   }
 
   logout(token: string): void {

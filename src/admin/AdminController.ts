@@ -231,10 +231,13 @@ export function AdminController(app: Hono<AppEnv>, deps: AdminControllerDeps): v
         guilds: queryCount(db, 'SELECT COUNT(*) AS count FROM guilds'),
         channels: queryCount(db, 'SELECT COUNT(*) AS count FROM channels'),
         messages: queryCount(db, 'SELECT COUNT(*) AS count FROM messages'),
-        active_sessions: queryCount(
-          db,
-          "SELECT COUNT(*) AS count FROM sessions WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > datetime('now'))",
-        ),
+        active_sessions: (
+          db.sqlite
+            .query(
+              'SELECT COUNT(*) AS count FROM sessions WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)',
+            )
+            .get(new Date().toISOString()) as { count: number } | null
+        )?.count ?? 0,
         open_reports: queryCount(db, "SELECT COUNT(*) AS count FROM reports WHERE status = 'open'"),
         active_voice_users: deps.store ? deps.store.getAllVoiceStates().length : 0,
       },
@@ -523,9 +526,11 @@ export function AdminController(app: Hono<AppEnv>, deps: AdminControllerDeps): v
     const sessions = db.sqlite
       .query(
         `SELECT id, user_agent, ip_address, expires_at, created_at, last_used_at
-         FROM sessions WHERE user_id = ? AND revoked_at IS NULL ORDER BY created_at DESC`,
+         FROM sessions
+         WHERE user_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
+         ORDER BY created_at DESC`,
       )
-      .all(userId);
+      .all(userId, new Date().toISOString());
     const guilds = db.sqlite
       .query(
         `SELECT g.id, g.name, g.owner_id, gm.nick, gm.joined_at
@@ -619,6 +624,33 @@ export function AdminController(app: Hono<AppEnv>, deps: AdminControllerDeps): v
       disabled: Boolean(nextDisabled),
       email_verified: Boolean(nextEmailVerified),
     });
+  });
+
+  app.post('/admin/api/sessions/revoke-others', (ctx) => {
+    const currentSessionId = ctx.get('authSession')?.id ?? null;
+    const nowIso = new Date().toISOString();
+    const result = currentSessionId
+      ? db.sqlite
+          .query('UPDATE sessions SET revoked_at = ? WHERE revoked_at IS NULL AND id != ?')
+          .run(nowIso, currentSessionId)
+      : db.sqlite.query('UPDATE sessions SET revoked_at = ? WHERE revoked_at IS NULL').run(nowIso);
+    return ctx.json({ revoked: result.changes });
+  });
+
+  app.post('/admin/api/users/:id/sessions/revoke-others', (ctx) => {
+    const userId = ctx.req.param('id');
+    const actor = ctx.get('user')!;
+    const currentSessionId = ctx.get('authSession')?.id ?? null;
+    const nowIso = new Date().toISOString();
+    const result =
+      userId === actor.id && currentSessionId
+        ? db.sqlite
+            .query('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL AND id != ?')
+            .run(nowIso, userId, currentSessionId)
+        : db.sqlite
+            .query('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL')
+            .run(nowIso, userId);
+    return ctx.json({ revoked: result.changes });
   });
 
   app.delete('/admin/api/users/:id/sessions/:session_id', (ctx) => {
