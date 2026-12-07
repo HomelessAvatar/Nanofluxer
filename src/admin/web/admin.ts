@@ -477,17 +477,37 @@ async function loadSettings(): Promise<void> {
   const data = await apiFetch<{
     product_name: string;
     discovery_enabled: boolean;
+    registration_mode: string;
+    require_email_verification: boolean;
+    direct_messages_disabled: boolean;
+    friends_disabled: boolean;
+    guild_create_access: boolean;
     max_screen_share_resolution: number;
     max_screen_share_frame_rate: number;
     max_screen_share_bitrate: number;
     max_camera_resolution: number;
+    max_attachment_size_mb: number;
+    icon_url: string | null;
+    logo_url: string | null;
+    favicon_url: string | null;
+    theme_color: string | null;
   }>('/admin/api/settings');
   byId<HTMLInputElement>('setting-product-name').value = data.product_name;
+  byId<HTMLSelectElement>('setting-registration-mode').value = data.registration_mode;
+  byId<HTMLInputElement>('setting-require-email-verification').checked = Boolean(data.require_email_verification);
   byId<HTMLSelectElement>('setting-screen-res').value = String(data.max_screen_share_resolution);
   byId<HTMLSelectElement>('setting-screen-fps').value = String(data.max_screen_share_frame_rate);
   byId<HTMLSelectElement>('setting-camera-res').value = String(data.max_camera_resolution);
   byId<HTMLInputElement>('setting-screen-bitrate').value = String(Math.round(data.max_screen_share_bitrate / 1_000_000));
+  byId<HTMLInputElement>('setting-attachment-mb').value = String(data.max_attachment_size_mb);
+  byId<HTMLInputElement>('setting-icon-url').value = data.icon_url ?? '';
+  byId<HTMLInputElement>('setting-logo-url').value = data.logo_url ?? '';
+  byId<HTMLInputElement>('setting-favicon-url').value = data.favicon_url ?? '';
+  byId<HTMLInputElement>('setting-theme-color').value = data.theme_color ?? '';
   byId<HTMLInputElement>('setting-discovery-enabled').checked = Boolean(data.discovery_enabled);
+  byId<HTMLInputElement>('setting-guild-create-access').checked = Boolean(data.guild_create_access);
+  byId<HTMLInputElement>('setting-dm-disabled').checked = Boolean(data.direct_messages_disabled);
+  byId<HTMLInputElement>('setting-friends-disabled').checked = Boolean(data.friends_disabled);
 }
 
 function bindSettingsForm(): void {
@@ -499,15 +519,30 @@ function bindSettingsForm(): void {
     resultEl.classList.add('hidden');
     try {
       const bitrateMbps = Number(byId<HTMLInputElement>('setting-screen-bitrate').value || '50');
+      const attachmentMb = Number(byId<HTMLInputElement>('setting-attachment-mb').value || '25');
+      const iconUrl = byId<HTMLInputElement>('setting-icon-url').value.trim();
+      const logoUrl = byId<HTMLInputElement>('setting-logo-url').value.trim();
+      const faviconUrl = byId<HTMLInputElement>('setting-favicon-url').value.trim();
+      const themeColor = byId<HTMLInputElement>('setting-theme-color').value.trim();
       await apiFetch('/admin/api/settings', {
         method: 'PATCH',
         body: JSON.stringify({
           product_name: byId<HTMLInputElement>('setting-product-name').value.trim(),
+          registration_mode: byId<HTMLSelectElement>('setting-registration-mode').value,
+          require_email_verification: byId<HTMLInputElement>('setting-require-email-verification').checked,
           max_screen_share_resolution: Number(byId<HTMLSelectElement>('setting-screen-res').value),
           max_screen_share_frame_rate: Number(byId<HTMLSelectElement>('setting-screen-fps').value),
           max_camera_resolution: Number(byId<HTMLSelectElement>('setting-camera-res').value),
           max_screen_share_bitrate: Math.min(50, Math.max(1, bitrateMbps)) * 1_000_000,
+          max_attachment_size_mb: Math.min(500, Math.max(1, attachmentMb)),
+          icon_url: iconUrl || null,
+          logo_url: logoUrl || null,
+          favicon_url: faviconUrl || null,
+          theme_color: themeColor || null,
           discovery_enabled: byId<HTMLInputElement>('setting-discovery-enabled').checked,
+          guild_create_access: byId<HTMLInputElement>('setting-guild-create-access').checked,
+          direct_messages_disabled: byId<HTMLInputElement>('setting-dm-disabled').checked,
+          friends_disabled: byId<HTMLInputElement>('setting-friends-disabled').checked,
         }),
       });
       resultEl.textContent = 'Instance settings saved. Clients will pick up updated limits on next discovery refresh.';
@@ -877,6 +912,20 @@ async function openGuildDrawer(guildId: string): Promise<void> {
         <div class="kv-key">Messages</div><div class="kv-val tabular">${detail.message_count}</div>
         <div class="kv-key">Invites / Bans</div><div class="kv-val tabular">${detail.invites.length} invites · ${detail.bans.length} bans</div>
         <div class="kv-key">Created</div><div class="kv-val tabular">${escapeHtml(formatTime(g.created_at))}</div>
+        <div class="kv-key">Discovery</div><div class="kv-val">${(detail as unknown as { discovery_listed?: boolean }).discovery_listed ? 'Listed' : 'Unlisted'}</div>
+      </div>
+    </div>
+
+    <div class="drawer-section">
+      <div class="drawer-section-title">Admin Actions</div>
+      <div class="inline-row" style="margin-bottom: 10px;">
+        <button type="button" class="secondary sm" id="drawer-toggle-discovery">
+          ${(detail as unknown as { discovery_listed?: boolean }).discovery_listed ? 'Unlist from Discovery' : 'List in Discovery'}
+        </button>
+      </div>
+      <div class="inline-row">
+        <input id="drawer-transfer-owner-id" type="text" placeholder="New Owner User ID" style="max-width: 220px;" />
+        <button type="button" class="secondary sm" id="drawer-transfer-owner-btn">Transfer Ownership</button>
       </div>
     </div>
 
@@ -903,6 +952,42 @@ async function openGuildDrawer(guildId: string): Promise<void> {
     </div>
     `,
   );
+
+  const toggleDiscoveryBtn = document.getElementById('drawer-toggle-discovery');
+  if (toggleDiscoveryBtn) {
+    toggleDiscoveryBtn.onclick = async () => {
+      try {
+        const nextListed = !Boolean((detail as unknown as { discovery_listed?: boolean }).discovery_listed);
+        await apiFetch(`/admin/api/guilds/${encodeURIComponent(g.id)}/discovery`, {
+          method: 'PATCH',
+          body: JSON.stringify({ listed: nextListed }),
+        });
+        showToast(nextListed ? 'Guild listed in Discovery' : 'Guild unlisted from Discovery');
+        await openGuildDrawer(g.id);
+      } catch (err) {
+        setDashboardError(err instanceof Error ? err.message : 'Failed to update discovery');
+      }
+    };
+  }
+
+  const transferOwnerBtn = document.getElementById('drawer-transfer-owner-btn');
+  if (transferOwnerBtn) {
+    transferOwnerBtn.onclick = async () => {
+      const ownerInput = document.getElementById('drawer-transfer-owner-id') as HTMLInputElement | null;
+      const ownerId = ownerInput?.value.trim() ?? '';
+      if (!ownerId) return;
+      try {
+        await apiFetch(`/admin/api/guilds/${encodeURIComponent(g.id)}/transfer-ownership`, {
+          method: 'POST',
+          body: JSON.stringify({ owner_id: ownerId }),
+        });
+        showToast('Guild ownership transferred');
+        await openGuildDrawer(g.id);
+      } catch (err) {
+        setDashboardError(err instanceof Error ? err.message : 'Failed to transfer ownership');
+      }
+    };
+  }
 
   attachInlineConfirm(byId('drawer-body'), '[data-delete-guild]', 'Confirm Delete', async () => {
     try {

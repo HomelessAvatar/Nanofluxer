@@ -259,19 +259,29 @@ export function AdminController(app: Hono<AppEnv>, deps: AdminControllerDeps): v
   const UpdateInstanceSettingsSchema = z.object({
     product_name: z.string().trim().min(1).max(64).optional(),
     discovery_enabled: z.boolean().optional(),
+    registration_mode: z.enum(['open', 'invite_only', 'sso_only']).optional(),
+    require_email_verification: z.boolean().optional(),
+    direct_messages_disabled: z.boolean().optional(),
+    friends_disabled: z.boolean().optional(),
+    guild_create_access: z.boolean().optional(),
     max_screen_share_resolution: z.number().int().min(480).max(2160).optional(),
     max_screen_share_frame_rate: z.number().int().min(15).max(120).optional(),
     max_screen_share_bitrate: z.number().int().min(1_000_000).max(50_000_000).optional(),
     max_camera_resolution: z.number().int().min(480).max(1080).optional(),
+    max_attachment_size_mb: z.number().int().min(1).max(500).optional(),
+    icon_url: z.string().url().max(2048).nullable().optional(),
+    logo_url: z.string().url().max(2048).nullable().optional(),
+    favicon_url: z.string().url().max(2048).nullable().optional(),
+    theme_color: z.string().regex(/^#[0-9a-fA-F]{6}$/).nullable().optional(),
   });
 
   app.get('/admin/api/settings', (_ctx) => {
-    return _ctx.json(getInstanceSettings(db));
+    return _ctx.json(getInstanceSettings(db, config));
   });
 
   app.patch('/admin/api/settings', async (ctx) => {
     const body = await parseJsonBody(ctx, UpdateInstanceSettingsSchema);
-    const updated = updateInstanceSettings(db, body);
+    const updated = updateInstanceSettings(db, body, config);
     return ctx.json(updated);
   });
 
@@ -743,6 +753,9 @@ export function AdminController(app: Hono<AppEnv>, deps: AdminControllerDeps): v
     const messageCountRow = db.sqlite
       .query('SELECT COUNT(*) AS count FROM messages WHERE guild_id = ?')
       .get(guildId) as { count: number } | null;
+    const discoveryRow = db.sqlite
+      .query('SELECT listed FROM guild_discovery WHERE guild_id = ?')
+      .get(guildId) as { listed: number } | null;
 
     return ctx.json({
       guild,
@@ -752,7 +765,55 @@ export function AdminController(app: Hono<AppEnv>, deps: AdminControllerDeps): v
       invites,
       bans,
       message_count: messageCountRow?.count ?? 0,
+      discovery_listed: Boolean(discoveryRow?.listed),
     });
+  });
+
+  app.patch('/admin/api/guilds/:id/discovery', async (ctx) => {
+    const guildId = ctx.req.param('id');
+    const guild = db.sqlite.query('SELECT id FROM guilds WHERE id = ?').get(guildId);
+    if (!guild) {
+      throw new NotFoundError({ code: APIErrorCodes.NOT_FOUND, message: 'Guild not found' });
+    }
+    const body = await parseJsonBody(ctx, z.object({ listed: z.boolean() }));
+    db.sqlite
+      .query(
+        `INSERT INTO guild_discovery (guild_id, listed, updated_at)
+         VALUES (?, ?, datetime('now'))
+         ON CONFLICT(guild_id) DO UPDATE SET
+           listed = excluded.listed,
+           updated_at = excluded.updated_at`,
+      )
+      .run(guildId, body.listed ? 1 : 0);
+    return ctx.json({ guild_id: guildId, listed: body.listed });
+  });
+
+  app.post('/admin/api/guilds/:id/transfer-ownership', async (ctx) => {
+    const guildId = ctx.req.param('id');
+    const guild = db.sqlite.query('SELECT id FROM guilds WHERE id = ?').get(guildId);
+    if (!guild) {
+      throw new NotFoundError({ code: APIErrorCodes.NOT_FOUND, message: 'Guild not found' });
+    }
+    const body = await parseJsonBody(ctx, z.object({ owner_id: z.string().min(1) }));
+    const targetUser = db.sqlite.query('SELECT id FROM users WHERE id = ?').get(body.owner_id);
+    if (!targetUser) {
+      throw new NotFoundError({ code: APIErrorCodes.NOT_FOUND, message: 'Target user not found' });
+    }
+    db.writeTransaction(() => {
+      db.sqlite
+        .query(
+          `INSERT INTO guild_members (guild_id, user_id)
+           VALUES (?, ?)
+           ON CONFLICT(guild_id, user_id) DO NOTHING`,
+        )
+        .run(guildId, body.owner_id);
+      db.sqlite
+        .query('UPDATE guilds SET owner_id = ? WHERE id = ?')
+        .run(body.owner_id, guildId);
+    });
+    const updated = db.sqlite.query('SELECT * FROM guilds WHERE id = ?').get(guildId) as Record<string, unknown>;
+    deps.bus?.emit('GUILD_UPDATE', { id: guildId, ...updated });
+    return ctx.json(updated);
   });
 
   app.delete('/admin/api/guilds/:id', async (ctx) => {

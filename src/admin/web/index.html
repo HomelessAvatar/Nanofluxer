@@ -1039,7 +1039,7 @@
             <h1 id="active-view-title" class="topbar-title">Overview</h1>
           </div>
           <div class="topbar-right">
-            <span id="version-badge" class="badge accent tabular">v0.3.2</span>
+            <span id="version-badge" class="badge accent tabular">v0.3.3</span>
             <button id="logout-btn" type="button" class="secondary sm hidden">Sign out</button>
           </div>
         </header>
@@ -1153,6 +1153,20 @@
                   <input id="setting-product-name" type="text" maxlength="64" required />
                 </div>
                 <div class="field">
+                  <label for="setting-registration-mode">Registration Mode</label>
+                  <select id="setting-registration-mode">
+                    <option value="open">Open</option>
+                    <option value="invite_only">Invite Only</option>
+                    <option value="sso_only">SSO Only</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label class="checkbox-row">
+                    <input id="setting-require-email-verification" type="checkbox" />
+                    <span>Require Email Verification</span>
+                  </label>
+                </div>
+                <div class="field">
                   <label for="setting-screen-res">Max Screen Share Resolution</label>
                   <select id="setting-screen-res">
                     <option value="720">720p</option>
@@ -1181,9 +1195,47 @@
                   <input id="setting-screen-bitrate" type="number" min="1" max="50" step="1" required />
                 </div>
                 <div class="field">
+                  <label for="setting-attachment-mb">Max File Upload Size (MB)</label>
+                  <input id="setting-attachment-mb" type="number" min="1" max="500" step="1" required />
+                </div>
+                <div class="field">
+                  <label for="setting-icon-url">Icon URL (optional)</label>
+                  <input id="setting-icon-url" type="url" placeholder="https://..." />
+                </div>
+                <div class="field">
+                  <label for="setting-logo-url">Logo URL (optional)</label>
+                  <input id="setting-logo-url" type="url" placeholder="https://..." />
+                </div>
+                <div class="field">
+                  <label for="setting-favicon-url">Favicon URL (optional)</label>
+                  <input id="setting-favicon-url" type="url" placeholder="https://..." />
+                </div>
+                <div class="field">
+                  <label for="setting-theme-color">Theme Color (hex, optional)</label>
+                  <input id="setting-theme-color" type="text" placeholder="#5865F2" pattern="^#[0-9a-fA-F]{6}$" />
+                </div>
+                <div class="field">
                   <label class="checkbox-row">
                     <input id="setting-discovery-enabled" type="checkbox" />
                     <span>Enable Guild Discovery</span>
+                  </label>
+                </div>
+                <div class="field">
+                  <label class="checkbox-row">
+                    <input id="setting-guild-create-access" type="checkbox" />
+                    <span>Allow Users to Create Guilds</span>
+                  </label>
+                </div>
+                <div class="field">
+                  <label class="checkbox-row">
+                    <input id="setting-dm-disabled" type="checkbox" />
+                    <span>Disable Direct Messages</span>
+                  </label>
+                </div>
+                <div class="field">
+                  <label class="checkbox-row">
+                    <input id="setting-friends-disabled" type="checkbox" />
+                    <span>Disable Friend Requests</span>
                   </label>
                 </div>
                 <div class="inline-row">

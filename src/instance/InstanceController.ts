@@ -8,38 +8,71 @@ import type { AppDatabase } from '../db/Database';
 export interface InstanceSettings {
   product_name: string;
   discovery_enabled: boolean;
+  registration_mode: AppConfig['registration']['mode'];
+  require_email_verification: boolean;
+  direct_messages_disabled: boolean;
+  friends_disabled: boolean;
+  guild_create_access: boolean;
   max_screen_share_resolution: number;
   max_screen_share_frame_rate: number;
   max_screen_share_bitrate: number;
   max_camera_resolution: number;
+  max_attachment_size_mb: number;
+  icon_url: string | null;
+  logo_url: string | null;
+  favicon_url: string | null;
+  theme_color: string | null;
 }
 
 export const DEFAULT_INSTANCE_SETTINGS: InstanceSettings = {
   product_name: 'Nanofluxer',
   discovery_enabled: true,
+  registration_mode: 'open',
+  require_email_verification: false,
+  direct_messages_disabled: false,
+  friends_disabled: false,
+  guild_create_access: true,
   max_screen_share_resolution: 2160,
   max_screen_share_frame_rate: 120,
   max_screen_share_bitrate: 50_000_000,
   max_camera_resolution: 1080,
+  max_attachment_size_mb: 25,
+  icon_url: null,
+  logo_url: null,
+  favicon_url: null,
+  theme_color: null,
 };
 
-export function getInstanceSettings(db?: AppDatabase): InstanceSettings {
-  if (!db) return { ...DEFAULT_INSTANCE_SETTINGS };
+export function getInstanceSettings(db?: AppDatabase, config?: AppConfig): InstanceSettings {
+  const base: InstanceSettings = {
+    ...DEFAULT_INSTANCE_SETTINGS,
+    ...(config
+      ? {
+          registration_mode: config.registration.mode,
+          require_email_verification: config.registration.requireEmailVerification,
+        }
+      : {}),
+  };
+  if (!db) return base;
   try {
     const row = db.sqlite
       .query("SELECT value FROM instance_config WHERE key = 'instance_settings'")
       .get() as { value: string } | null;
-    if (!row) return { ...DEFAULT_INSTANCE_SETTINGS };
+    if (!row) return base;
     const parsed = JSON.parse(row.value) as Partial<InstanceSettings>;
-    return { ...DEFAULT_INSTANCE_SETTINGS, ...parsed };
+    return { ...base, ...parsed };
   } catch {
-    return { ...DEFAULT_INSTANCE_SETTINGS };
+    return base;
   }
 }
 
-export function updateInstanceSettings(db: AppDatabase, patch: Partial<InstanceSettings>): InstanceSettings {
+export function updateInstanceSettings(
+  db: AppDatabase,
+  patch: Partial<InstanceSettings>,
+  config?: AppConfig,
+): InstanceSettings {
   return db.writeTransaction(() => {
-    const current = getInstanceSettings(db);
+    const current = getInstanceSettings(db, config);
     const next: InstanceSettings = { ...current };
     for (const [k, v] of Object.entries(patch)) {
       if (v !== undefined) {
@@ -108,14 +141,17 @@ export function InstanceController(app: Hono<AppEnv>, deps: InstanceControllerDe
     config.oidc.issuerUrl.trim().length > 0 &&
     config.oidc.clientId.trim().length > 0;
 
-  const defaultSsoProvider: SsoProviderHook = () => ({
-    enabled: oidcReady,
-    enforced: oidcReady && config.registration.mode === 'sso_only',
-    username_from_provider: false,
-    display_name: oidcReady ? config.oidc.providerName : null,
-    button_label: null,
-    redirect_uri: `${publicUrl}/auth/sso/callback`,
-  });
+  const defaultSsoProvider: SsoProviderHook = () => {
+    const settings = getInstanceSettings(deps.db, config);
+    return {
+      enabled: oidcReady,
+      enforced: oidcReady && settings.registration_mode === 'sso_only',
+      username_from_provider: false,
+      display_name: oidcReady ? config.oidc.providerName : null,
+      button_label: null,
+      redirect_uri: `${publicUrl}/auth/sso/callback`,
+    };
+  };
 
   const defaultPushProvider: PushConfigProviderHook = () => ({
     public_vapid_key: config.push.vapidPublicKey ?? null,
@@ -130,7 +166,7 @@ export function InstanceController(app: Hono<AppEnv>, deps: InstanceControllerDe
     ctx.header('Access-Control-Allow-Origin', '*');
     const [sso, push] = await Promise.all([ssoProvider(), pushConfigProvider()]);
     const emailsEnabled = config.email.driver !== 'none';
-    const settings = getInstanceSettings(deps.db);
+    const settings = getInstanceSettings(deps.db, config);
 
     return ctx.json({
       codename: 'tungsten',
@@ -171,7 +207,7 @@ export function InstanceController(app: Hono<AppEnv>, deps: InstanceControllerDe
         date_of_birth_step: false,
         email_delivery_state: emailsEnabled ? 'on' : 'off_disabled',
         verification_basis:
-          emailsEnabled && config.registration.requireEmailVerification
+          emailsEnabled && settings.require_email_verification
             ? 'confirmed_email'
             : 'local_credential',
       },
@@ -182,16 +218,16 @@ export function InstanceController(app: Hono<AppEnv>, deps: InstanceControllerDe
       },
       sso,
       registration: {
-        mode: mapRegistrationMode(config.registration.mode),
+        mode: mapRegistrationMode(settings.registration_mode),
         admin_registration_urls_enabled: false,
       },
       community: {
         single_community: false,
         single_community_guild_id: null,
-        direct_messages_disabled: false,
-        friends_disabled: false,
+        direct_messages_disabled: settings.direct_messages_disabled,
+        friends_disabled: settings.friends_disabled,
         personal_notes_enabled: true,
-        guild_create_access: true,
+        guild_create_access: settings.guild_create_access,
       },
       services: {
         gif_enabled: false,
@@ -211,6 +247,7 @@ export function InstanceController(app: Hono<AppEnv>, deps: InstanceControllerDe
               max_screen_share_frame_rate: settings.max_screen_share_frame_rate,
               max_screen_share_bitrate: settings.max_screen_share_bitrate,
               max_camera_resolution: settings.max_camera_resolution,
+              max_attachment_size: settings.max_attachment_size_mb * 1024 * 1024,
             },
           },
         ],
@@ -220,13 +257,13 @@ export function InstanceController(app: Hono<AppEnv>, deps: InstanceControllerDe
       app_public: {
         branding: {
           product_name: settings.product_name,
-          icon_url: null,
+          icon_url: settings.icon_url,
           symbol_url: null,
-          logo_url: null,
+          logo_url: settings.logo_url,
           wordmark_url: null,
-          favicon_url: null,
+          favicon_url: settings.favicon_url,
           favicon_dark_url: null,
-          theme_color: null,
+          theme_color: settings.theme_color,
           status_page_url: null,
           status_page_instatus: false,
           status_page_incident_history_url: null,

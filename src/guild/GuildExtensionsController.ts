@@ -487,7 +487,7 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
     }
     const body = await parseBody(ctx.req.text(), z.object({ owner_id: z.string().min(1) }));
     assertGuildMember(db, guildId, body.owner_id);
-    db.sqlite.query('UPDATE guilds SET owner_id = ?, updated_at = datetime(\'now\') WHERE id = ?').run(body.owner_id, guildId);
+    db.sqlite.query('UPDATE guilds SET owner_id = ? WHERE id = ?').run(body.owner_id, guildId);
     const updated = db.sqlite.query('SELECT * FROM guilds WHERE id = ?').get(guildId) as Record<string, unknown>;
     bus?.emit('GUILD_UPDATE', { id: guildId, ...updated });
     return ctx.json(updated);

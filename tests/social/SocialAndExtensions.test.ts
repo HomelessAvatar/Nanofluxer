@@ -278,6 +278,70 @@ describe('Social, Guild Extensions & Ecosystem Modules', () => {
       };
       expect(wkAfter.limits.rules[0]?.overrides.max_screen_share_resolution).toBe(1080);
       expect(wkAfter.limits.rules[0]?.overrides.max_screen_share_frame_rate).toBe(60);
+
+      // Admin settings: registration_mode, community policies, branding, attachment limit, guild discovery & transfer
+      const patchPolicy = await app.request('/admin/api/settings', {
+        method: 'PATCH',
+        headers: { Authorization: owner.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          registration_mode: 'invite_only',
+          direct_messages_disabled: true,
+          friends_disabled: true,
+          guild_create_access: false,
+          max_attachment_size_mb: 100,
+          theme_color: '#5865F2',
+        }),
+      });
+      expect(patchPolicy.status).toBe(200);
+
+      const blockedReg = await app.request('/v1/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'noinvite@ext.test', username: 'noinv', password: 'password1234' }),
+      });
+      expect(blockedReg.status).toBe(403);
+
+      const wkPolicy = (await (await app.request('/.well-known/fluxer')).json()) as {
+        registration: { mode: string };
+        community: { direct_messages_disabled: boolean; friends_disabled: boolean; guild_create_access: boolean };
+        limits: { rules: Array<{ overrides: Record<string, number> }> };
+        app_public: { branding: { theme_color: string | null } };
+      };
+      expect(wkPolicy.registration.mode).toBe('closed');
+      expect(wkPolicy.community.direct_messages_disabled).toBe(true);
+      expect(wkPolicy.community.friends_disabled).toBe(true);
+      expect(wkPolicy.community.guild_create_access).toBe(false);
+      expect(wkPolicy.limits.rules[0]?.overrides.max_attachment_size).toBe(100 * 1024 * 1024);
+      expect(wkPolicy.app_public.branding.theme_color).toBe('#5865F2');
+
+      // Reset registration_mode to open to register a target user and test admin guild discovery/ownership transfer
+      await app.request('/admin/api/settings', {
+        method: 'PATCH',
+        headers: { Authorization: owner.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ registration_mode: 'open' }),
+      });
+      const newOwnerReg = await app.request('/v1/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'newowner@ext.test', username: 'new_owner', password: 'password1234' }),
+      });
+      const newOwner = (await newOwnerReg.json()) as { user_id: string };
+
+      const adminDisc = await app.request(`/admin/api/guilds/${guild.id}/discovery`, {
+        method: 'PATCH',
+        headers: { Authorization: owner.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ listed: false }),
+      });
+      expect(adminDisc.status).toBe(200);
+      expect(((await adminDisc.json()) as { listed: boolean }).listed).toBe(false);
+
+      const adminTransfer = await app.request(`/admin/api/guilds/${guild.id}/transfer-ownership`, {
+        method: 'POST',
+        headers: { Authorization: owner.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ owner_id: newOwner.user_id }),
+      });
+      expect(adminTransfer.status).toBe(200);
+      expect(((await adminTransfer.json()) as { owner_id: string }).owner_id).toBe(newOwner.user_id);
     } finally {
       db.close();
     }

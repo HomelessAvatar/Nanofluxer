@@ -13,6 +13,7 @@ import {
 import type { SnowflakeGenerator } from '../core/Snowflake';
 import type { AppDatabase } from '../db/Database';
 import type { EmailDriver } from '../email/EmailDriver';
+import { getInstanceSettings } from '../instance/InstanceController';
 import type { EphemeralStore } from '../runtime/EphemeralStore';
 import type { EventBus } from '../runtime/EventBus';
 
@@ -541,14 +542,15 @@ export class AuthService {
   }
 
   async register(input: RegisterInput, origin: SessionOrigin = {}): Promise<AuthTokenResult> {
-    if (this.config.registration.mode === 'sso_only') {
+    const regMode = getInstanceSettings(this.db, this.config).registration_mode;
+    if (regMode === 'sso_only') {
       throw new ForbiddenError({
         code: APIErrorCodes.SSO_REQUIRED,
         message: 'Local registration is disabled; please sign in with SSO',
       });
     }
 
-    if (this.config.registration.mode === 'invite_only' && !input.invite_code?.trim()) {
+    if (regMode === 'invite_only' && !input.invite_code?.trim()) {
       throw new ForbiddenError({
         code: APIErrorCodes.REGISTRATION_CLOSED,
         message: 'Registration requires an invite code',
@@ -594,7 +596,7 @@ export class AuthService {
 
       let inviteGuildId: string | null = null;
       const inviteCode = input.invite_code?.trim();
-      if (this.config.registration.mode === 'invite_only' || inviteCode) {
+      if (regMode === 'invite_only' || inviteCode) {
         const invite = this.db.sqlite
           .query('SELECT code, type, guild_id, channel_id, max_uses, uses, expires_at FROM invites WHERE code = ?')
           .get(inviteCode ?? '') as {
@@ -683,7 +685,7 @@ export class AuthService {
   }
 
   async login(input: LoginInput, origin: SessionOrigin = {}): Promise<AuthTokenResult> {
-    if (this.config.registration.mode === 'sso_only') {
+    if (getInstanceSettings(this.db, this.config).registration_mode === 'sso_only') {
       throw new ForbiddenError({
         code: APIErrorCodes.SSO_REQUIRED,
         message: 'Local sign-in is disabled; please sign in with SSO',
@@ -736,7 +738,7 @@ export class AuthService {
     }
 
     if (
-      this.config.registration.requireEmailVerification &&
+      getInstanceSettings(this.db, this.config).require_email_verification &&
       this.config.email.driver !== 'none' &&
       !user.email_verified
     ) {
