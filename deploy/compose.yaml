@@ -44,6 +44,7 @@ services:
   fluxer-app-sync:
     image: ghcr.io/fluxerapp/fluxer-app-proxy:latest
     container_name: nanofluxer-spa-sync
+    user: "0:0"
     restart: "no"
     entrypoint: ["sh", "-c", "rm -rf /target/* && cp -a /srv/app/static/. /target/"]
     volumes:
