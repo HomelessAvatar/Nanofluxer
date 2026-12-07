@@ -2,7 +2,7 @@
 
 Nanofluxer loads configuration in the following precedence order (later sources override earlier ones):
 
-1. Built-in defaults (`0.3.5`)
+1. Built-in defaults (`0.3.10`)
 2. Config file (`--config <path>`, `NANOFLUXER_CONFIG`, or auto-detected `./nanofluxer.toml` / `./nanofluxer.json`)
 3. Environment variables (`NANOFLUXER_*`)
 4. CLI flags (`--host`, `--port`, `--db`, `--cli-only`, `--web-admin`)
@@ -13,7 +13,7 @@ Nanofluxer loads configuration in the following precedence order (later sources 
 ## Example `nanofluxer.toml`
 
 ```toml
-version = "0.3.5"
+version = "0.3.10"
 
 [server]
 host = "127.0.0.1"
@@ -96,7 +96,7 @@ cliOnly = true
 | `NANOFLUXER_DB_BUSY_TIMEOUT_MS` | `db.busyTimeoutMs` | `5000` |
 | `NANOFLUXER_EMAIL_DRIVER` | `email.driver` | `none` |
 | `NANOFLUXER_EMAIL_FROM` | `email.from` | `noreply@localhost` |
-| `NANOFLUXER_RESEND_API_KEY` | `email.resendApiKey` | — |
+| `NANOFLUXER_RESEND_API_KEY` | `email.resendApiKey` | `""` |
 | `NANOFLUXER_REGISTRATION_MODE` | `registration.mode` | `open` |
 | `NANOFLUXER_REQUIRE_EMAIL_VERIFICATION` | `registration.requireEmailVerification` | `false` |
 | `NANOFLUXER_OIDC_ENABLED` | `oidc.enabled` | `false` |
@@ -121,12 +121,13 @@ cliOnly = true
 | `NANOFLUXER_PUSH_ENABLED` | `push.enabled` | `true` |
 | `NANOFLUXER_VAPID_SUBJECT` | `push.vapidSubject` | `mailto:admin@localhost` |
 | `NANOFLUXER_ADMIN_WEB` | `admin.webEnabled` (`cliOnly = !webEnabled`) | `false` |
-| `NANOFLUXER_SETUP_TOKEN` | `admin.setupToken` | — |
+| `NANOFLUXER_SETUP_TOKEN` | `admin.setupToken` | `""` |
 
 ---
 
 ## Security Notes
 
 - **OIDC Account Linking:** `oidc.allowVerifiedEmailLinking` defaults to `false`. Even when enabled, Nanofluxer strictly refuses to link an OIDC login to an existing local account unless both the IdP `email_verified` claim and the local account's `email_verified` status are `true`.
+- **Sliding 30-Day Sessions:** Newly issued session tokens expire after 30 days of inactivity (`expires_at`) and automatically extend by 30 days whenever used on authenticated REST or Gateway requests.
 - **SQLite Storage:** Always place `db.path` on a local filesystem (not NFS/SMB) so SQLite `WAL` mode and `busy_timeout` operate reliably.
 - **VAPID & LiveKit Secrets:** If `push.vapidPublicKey`/`vapidPrivateKey` or `voice.livekitApiSecret` are omitted, Nanofluxer generates and persists them in the `instance_config` SQLite table so restarts and `supervisor` remain consistent.
