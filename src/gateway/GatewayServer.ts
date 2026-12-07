@@ -1354,6 +1354,10 @@ export class GatewayServer {
         this.sendToUser(event.payload.id, 'USER_UPDATE', event.payload);
         return;
 
+      case 'USER_SETTINGS_UPDATE':
+        this.sendToUser(event.payload.user_id, 'USER_SETTINGS_UPDATE', event.payload.settings);
+        return;
+
       case 'USER_DISABLED':
         this.disconnectUser(event.payload.id);
         return;
@@ -1644,6 +1648,7 @@ export class GatewayServer {
       version: 1,
       session_id: sessionId,
       user: this.authService.toPrivateUser(user),
+      user_settings: this.authService.getUserSettings(user.id),
       guilds,
       private_channels: privateChannels,
       read_states: readStates,

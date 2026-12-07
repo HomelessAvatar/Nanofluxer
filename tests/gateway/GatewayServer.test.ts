@@ -192,6 +192,7 @@ function createGatewayHarness(options: { heartbeatIntervalMs?: number; identifyT
     snowflakes,
     store,
     email: createEmailDriver(config),
+    bus,
   });
   const wiredApp = createHttpApp({
     config,
@@ -912,6 +913,83 @@ describe('Real-Time WebSocket Gateway (Bun.serve)', () => {
       ws.close();
       comp.destroy();
       decomp.destroy();
+    }
+  });
+
+  test('READY includes user_settings and PATCH /users/@me/settings dispatches USER_SETTINGS_UPDATE', async () => {
+    const h = createGatewayHarness();
+
+    const alice = await registerUser(h.baseUrl, 'gw_settings_alice');
+    await h.app.request('/v1/users/@me/settings', {
+      method: 'PATCH',
+      headers: {
+        Authorization: alice.token,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ regional_format: 'tr-TR', time_format: 2 }),
+    });
+
+    const ws = new WebSocket(`${h.wsUrl}?v=1&encoding=json`);
+    const frames: Array<Record<string, unknown>> = [];
+    ws.onmessage = (evt) => {
+      frames.push(JSON.parse(String(evt.data)) as Record<string, unknown>);
+    };
+
+    const waitForFrame = (pred: (f: Record<string, unknown>) => boolean, timeoutMs = 4000): Promise<Record<string, unknown>> => {
+      const existing = frames.find(pred);
+      if (existing) return Promise.resolve(existing);
+      return new Promise((resolve, reject) => {
+        const start = Date.now();
+        const iv = setInterval(() => {
+          const match = frames.find(pred);
+          if (match) {
+            clearInterval(iv);
+            resolve(match);
+          } else if (Date.now() - start > timeoutMs) {
+            clearInterval(iv);
+            reject(new Error('Timed out waiting for gateway frame'));
+          }
+        }, 10);
+      });
+    };
+
+    try {
+      await waitForFrame((f) => f.op === GatewayOpcodes.HELLO);
+      ws.send(
+        JSON.stringify({
+          op: GatewayOpcodes.IDENTIFY,
+          d: {
+            token: alice.token,
+            properties: { os: 'Linux', browser: 'Chrome', device: '' },
+          },
+        }),
+      );
+
+      const ready = await waitForFrame((f) => f.op === GatewayOpcodes.DISPATCH && f.t === 'READY');
+      const readySettings = (ready.d as { user_settings: Record<string, unknown> }).user_settings;
+      expect(readySettings).toBeDefined();
+      expect(readySettings.regional_format).toBe('tr-TR');
+      expect(readySettings.time_format).toBe(2);
+
+      const patchRes = await h.app.request('/v1/users/@me/settings', {
+        method: 'PATCH',
+        headers: {
+          Authorization: alice.token,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ timestamp_format: 1 }),
+      });
+      expect(patchRes.status).toBe(200);
+
+      const updateEvent = await waitForFrame(
+        (f) => f.op === GatewayOpcodes.DISPATCH && f.t === 'USER_SETTINGS_UPDATE',
+      );
+      const updated = updateEvent.d as Record<string, unknown>;
+      expect(updated.regional_format).toBe('tr-TR');
+      expect(updated.time_format).toBe(2);
+      expect(updated.timestamp_format).toBe(1);
+    } finally {
+      ws.close();
     }
   });
 });

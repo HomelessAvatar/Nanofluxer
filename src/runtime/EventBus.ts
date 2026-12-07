@@ -248,6 +248,10 @@ export interface DomainEventMap {
     id: string;
     [key: string]: unknown;
   };
+  USER_SETTINGS_UPDATE: {
+    user_id: string;
+    settings: Record<string, unknown>;
+  };
   USER_DISABLED: {
     id: string;
     [key: string]: unknown;

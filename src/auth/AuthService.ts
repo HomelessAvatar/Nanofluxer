@@ -110,6 +110,52 @@ export interface UserPrivateResponse extends UserPartialResponse {
   is_instance_admin: boolean;
 }
 
+export interface UserSettingsResponse {
+  status: string;
+  status_resets_at: string | null;
+  status_resets_to: string | null;
+  theme: string;
+  locale: string;
+  regional_format: string | null;
+  restricted_guilds: string[];
+  bot_restricted_guilds: string[];
+  default_guilds_restricted: boolean;
+  bot_default_guilds_restricted: boolean;
+  inline_attachment_media: boolean;
+  inline_embed_media: boolean;
+  gif_auto_play: boolean;
+  render_embeds: boolean;
+  render_reactions: boolean;
+  animate_emoji: boolean;
+  animate_stickers: number;
+  render_spoilers: number;
+  message_display_compact: boolean;
+  friend_source_flags: number;
+  incoming_call_flags: number;
+  group_dm_add_permission_flags: number;
+  guild_folders: unknown[];
+  custom_status: unknown | null;
+  afk_timeout: number;
+  time_format: number;
+  timestamp_format: number;
+  developer_mode: boolean;
+  trusted_domains: string[];
+  default_hide_muted_channels: boolean;
+  sensitive_content_friend_dm_filter: number;
+  sensitive_content_non_friend_dm_filter: number;
+  sensitive_content_guild_filter: number;
+  allow_mature_content_on_ios: boolean;
+  suppress_unprivileged_self_mentions: boolean;
+  suppress_unprivileged_self_mentions_bypass_user_ids: string[];
+  staff_dm_access_user_ids: string[];
+  synced_preferences: string;
+  profile_privacy: number;
+  default_share_voice_activity: boolean;
+  privacy_setup_version: number;
+  privacy_setup_completed_at: string | null;
+  [key: string]: unknown;
+}
+
 export interface AuthTokenResult {
   token: string;
   user_id: string;
@@ -154,6 +200,53 @@ const EMAIL_VERIFY_TTL_MS = 24 * 60 * 60 * 1000;
 const PASSWORD_RESET_TTL_MS = 60 * 60 * 1000;
 const LOGIN_FAILURE_LIMIT = 30;
 const LOGIN_FAILURE_WINDOW_MS = 15 * 60 * 1000;
+
+function createDefaultUserSettings(): UserSettingsResponse {
+  return {
+    status: 'online',
+    status_resets_at: null,
+    status_resets_to: null,
+    theme: 'dark',
+    locale: 'en-US',
+    regional_format: null,
+    restricted_guilds: [],
+    bot_restricted_guilds: [],
+    default_guilds_restricted: false,
+    bot_default_guilds_restricted: false,
+    inline_attachment_media: true,
+    inline_embed_media: true,
+    gif_auto_play: true,
+    render_embeds: true,
+    render_reactions: true,
+    animate_emoji: true,
+    animate_stickers: 0,
+    render_spoilers: 0,
+    message_display_compact: false,
+    friend_source_flags: 14,
+    incoming_call_flags: 0,
+    group_dm_add_permission_flags: 0,
+    guild_folders: [],
+    custom_status: null,
+    afk_timeout: 300,
+    time_format: 0,
+    timestamp_format: 0,
+    developer_mode: false,
+    trusted_domains: [],
+    default_hide_muted_channels: false,
+    sensitive_content_friend_dm_filter: 1,
+    sensitive_content_non_friend_dm_filter: 1,
+    sensitive_content_guild_filter: 1,
+    allow_mature_content_on_ios: false,
+    suppress_unprivileged_self_mentions: false,
+    suppress_unprivileged_self_mentions_bypass_user_ids: [],
+    staff_dm_access_user_ids: [],
+    synced_preferences: '',
+    profile_privacy: 0,
+    default_share_voice_activity: false,
+    privacy_setup_version: 0,
+    privacy_setup_completed_at: null,
+  };
+}
 
 function sha256Hex(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
@@ -771,6 +864,66 @@ export class AuthService {
     });
 
     return this.createSessionForUser(user, origin);
+  }
+
+  getUserSettings(userId: string): UserSettingsResponse {
+    const defaults = createDefaultUserSettings();
+    const row = this.db.sqlite
+      .query('SELECT settings_json FROM user_settings WHERE user_id = ?')
+      .get(userId) as { settings_json: string } | null;
+
+    if (!row) {
+      return defaults;
+    }
+
+    try {
+      const parsed = JSON.parse(row.settings_json) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return { ...defaults, ...parsed };
+      }
+    } catch {
+      // Fall back to defaults if stored JSON is corrupted
+    }
+    return defaults;
+  }
+
+  updateUserSettings(userId: string, patch: Record<string, unknown>): UserSettingsResponse {
+    const nowIso = new Date().toISOString();
+    const updated = this.db.writeTransaction(() => {
+      const current = this.getUserSettings(userId);
+      const next: UserSettingsResponse = { ...current };
+
+      for (const [key, value] of Object.entries(patch)) {
+        if (
+          value === undefined ||
+          key === '__proto__' ||
+          key === 'constructor' ||
+          key === 'prototype'
+        ) {
+          continue;
+        }
+        next[key] = value;
+      }
+
+      this.db.sqlite
+        .query(
+          `INSERT INTO user_settings (user_id, settings_json, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(user_id) DO UPDATE SET
+             settings_json = excluded.settings_json,
+             updated_at = excluded.updated_at`,
+        )
+        .run(userId, JSON.stringify(next), nowIso);
+
+      return next;
+    });
+
+    this.bus?.emit('USER_SETTINGS_UPDATE', {
+      user_id: userId,
+      settings: updated,
+    });
+
+    return updated;
   }
 
   private assertEmailDriverEnabled(): void {

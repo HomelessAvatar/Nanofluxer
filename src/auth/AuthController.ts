@@ -70,6 +70,56 @@ const SsoCompleteBodySchema = z.object({
   client_binding: z.string().min(1).max(128).nullish(),
 });
 
+const REGIONAL_FORMAT_REGEX = /^(?:system|[a-z]{2,3}-(?:[A-Z]{2}|\d{3}))$/;
+
+const UserSettingsPatchSchema = z
+  .object({
+    flags: z.number().int().optional(),
+    status: z.enum(['online', 'idle', 'dnd', 'invisible', 'offline']).optional(),
+    status_resets_at: z.string().nullable().optional(),
+    status_resets_to: z.enum(['online', 'idle', 'dnd', 'invisible', 'offline']).nullable().optional(),
+    theme: z.string().min(1).max(32).optional(),
+    guild_positions: z.array(z.string()).max(500).optional(),
+    locale: z.string().min(2).max(16).optional(),
+    regional_format: z.string().regex(REGIONAL_FORMAT_REGEX, 'Invalid regional format').nullable().optional(),
+    restricted_guilds: z.array(z.string()).max(500).optional(),
+    bot_restricted_guilds: z.array(z.string()).max(500).optional(),
+    default_guilds_restricted: z.boolean().optional(),
+    bot_default_guilds_restricted: z.boolean().optional(),
+    inline_attachment_media: z.boolean().optional(),
+    inline_embed_media: z.boolean().optional(),
+    gif_auto_play: z.boolean().optional(),
+    render_embeds: z.boolean().optional(),
+    render_reactions: z.boolean().optional(),
+    animate_emoji: z.boolean().optional(),
+    animate_stickers: z.number().int().min(0).max(2).optional(),
+    render_spoilers: z.number().int().min(0).max(2).optional(),
+    message_display_compact: z.boolean().optional(),
+    friend_source_flags: z.number().int().optional(),
+    incoming_call_flags: z.number().int().optional(),
+    group_dm_add_permission_flags: z.number().int().optional(),
+    guild_folders: z.array(z.unknown()).max(100).optional(),
+    custom_status: z.unknown().nullable().optional(),
+    afk_timeout: z.number().int().min(60).max(600).optional(),
+    time_format: z.number().int().min(0).max(2).optional(),
+    timestamp_format: z.number().int().min(0).max(3).optional(),
+    developer_mode: z.boolean().optional(),
+    trusted_domains: z.array(z.string().min(1).max(253)).max(1000).optional(),
+    default_hide_muted_channels: z.boolean().optional(),
+    sensitive_content_friend_dm_filter: z.number().int().min(0).max(2).optional(),
+    sensitive_content_non_friend_dm_filter: z.number().int().min(0).max(2).optional(),
+    sensitive_content_guild_filter: z.number().int().min(0).max(1).optional(),
+    allow_mature_content_on_ios: z.boolean().optional(),
+    suppress_unprivileged_self_mentions: z.boolean().optional(),
+    suppress_unprivileged_self_mentions_bypass_user_ids: z.array(z.string()).max(1000).nullable().optional(),
+    staff_dm_access_user_ids: z.array(z.string()).max(1000).optional(),
+    synced_preferences: z.string().max(65536).optional(),
+    profile_privacy: z.number().int().min(0).max(2).optional(),
+    privacy_setup_version: z.number().int().min(0).optional(),
+    privacy_setup_completed_at: z.string().nullable().optional(),
+  })
+  .passthrough();
+
 async function parseJsonBody<T extends z.ZodTypeAny>(
   ctx: Context<AppEnv>,
   schema: T,
@@ -223,5 +273,16 @@ export function AuthController(app: Hono<AppEnv>, deps: AuthControllerDeps): voi
   app.get('/users/@me', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
     return ctx.json(authService.toPrivateUser(user));
+  });
+
+  app.get('/users/@me/settings', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    return ctx.json(authService.getUserSettings(user.id));
+  });
+
+  app.patch('/users/@me/settings', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJsonBody(ctx, UserSettingsPatchSchema, { allowEmpty: true });
+    return ctx.json(authService.updateUserSettings(user.id, body));
   });
 }

@@ -5,6 +5,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import initSql from './migrations/0001_init.sql' with { type: 'text' };
 import adminReportsSql from './migrations/0002_admin_reports.sql' with { type: 'text' };
+import userSettingsSql from './migrations/0003_user_settings.sql' with { type: 'text' };
 
 export interface MigrationDefinition {
   version: string;
@@ -45,6 +46,11 @@ const DEFAULT_MIGRATIONS: ReadonlyArray<MigrationDefinition> = [
     version: '0002',
     name: '0002_admin_reports.sql',
     sql: adminReportsSql,
+  },
+  {
+    version: '0003',
+    name: '0003_user_settings.sql',
+    sql: userSettingsSql,
   },
 ];
 

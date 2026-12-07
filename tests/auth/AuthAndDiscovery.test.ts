@@ -696,4 +696,92 @@ describe('Local Auth & /users/@me', () => {
       db.close();
     }
   });
+
+  test('GET and PATCH /v1/users/@me/settings persist regional_format, time_format, timestamp_format, and emit USER_SETTINGS_UPDATE', async () => {
+    const db = openDatabase(':memory:');
+    try {
+      const store = new EphemeralStore({ cleanupIntervalMs: 0 });
+      const bus = new EventBus();
+      const events: DomainEvent[] = [];
+      bus.subscribe((event) => {
+        events.push(event);
+      });
+      const config = loadConfig({ registration: { mode: 'open' } });
+      const snowflakes = new SnowflakeGenerator({ workerId: 1 });
+      const app = createHttpApp({ config, db, snowflakes, store, bus });
+
+      const reg = await app.request('/v1/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'settings@example.com',
+          username: 'settings_user',
+          password: 'password1234',
+        }),
+      });
+      expect(reg.status).toBe(200);
+      const { token, user_id } = (await reg.json()) as { token: string; user_id: string };
+
+      const getInitial = await app.request('/v1/users/@me/settings', {
+        headers: { Authorization: token },
+      });
+      expect(getInitial.status).toBe(200);
+      const initialBody = (await getInitial.json()) as Record<string, unknown>;
+      expect(initialBody.regional_format).toBeNull();
+      expect(initialBody.time_format).toBe(0);
+      expect(initialBody.timestamp_format).toBe(0);
+      expect(initialBody.locale).toBe('en-US');
+      expect(initialBody.theme).toBe('dark');
+
+      const patchRes = await app.request('/v1/users/@me/settings', {
+        method: 'PATCH',
+        headers: {
+          Authorization: token,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          regional_format: 'tr-TR',
+          time_format: 2,
+          timestamp_format: 2,
+          locale: 'tr',
+          theme: 'light',
+        }),
+      });
+      expect(patchRes.status).toBe(200);
+      const patchedBody = (await patchRes.json()) as Record<string, unknown>;
+      expect(patchedBody.regional_format).toBe('tr-TR');
+      expect(patchedBody.time_format).toBe(2);
+      expect(patchedBody.timestamp_format).toBe(2);
+      expect(patchedBody.locale).toBe('tr');
+      expect(patchedBody.theme).toBe('light');
+
+      const getAfter = await app.request('/v1/users/@me/settings', {
+        headers: { Authorization: token },
+      });
+      expect(getAfter.status).toBe(200);
+      const afterBody = (await getAfter.json()) as Record<string, unknown>;
+      expect(afterBody.regional_format).toBe('tr-TR');
+      expect(afterBody.time_format).toBe(2);
+      expect(afterBody.timestamp_format).toBe(2);
+
+      const settingsEvent = events.find((e) => e.type === 'USER_SETTINGS_UPDATE');
+      expect(settingsEvent).toBeDefined();
+      expect((settingsEvent!.payload as { user_id: string }).user_id).toBe(user_id);
+      expect((settingsEvent!.payload as { settings: Record<string, unknown> }).settings.regional_format).toBe('tr-TR');
+
+      const invalidPatch = await app.request('/v1/users/@me/settings', {
+        method: 'PATCH',
+        headers: {
+          Authorization: token,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          regional_format: 'invalid-locale-format',
+        }),
+      });
+      expect(invalidPatch.status).toBe(400);
+    } finally {
+      db.close();
+    }
+  });
 });
