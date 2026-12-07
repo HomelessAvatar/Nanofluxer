@@ -73,8 +73,8 @@ describe('Instance Discovery (/.well-known/fluxer)', () => {
     const res = await app.request('/.well-known/fluxer');
     expect(res.status).toBe(200);
     expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*');
-
     const body = (await res.json()) as Record<string, any>;
+    expect(body.codename).toBe('tungsten');
     expect(body.api_code_version).toBe(1);
     expect(body.endpoints).toMatchObject({
       api: 'https://chat.example.com/v1',

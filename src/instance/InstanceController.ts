@@ -76,7 +76,7 @@ export function InstanceController(app: Hono<AppEnv>, deps: InstanceControllerDe
     const emailsEnabled = config.email.driver !== 'none';
 
     return ctx.json({
-      codename: 'nanofluxer',
+      codename: 'tungsten',
       api_code_version: 1,
       endpoints: {
         api: `${publicUrl}/v1`,
