@@ -6,6 +6,7 @@ import { dirname } from 'node:path';
 import initSql from './migrations/0001_init.sql' with { type: 'text' };
 import adminReportsSql from './migrations/0002_admin_reports.sql' with { type: 'text' };
 import userSettingsSql from './migrations/0003_user_settings.sql' with { type: 'text' };
+import userGuildSettingsAndNotesSql from './migrations/0004_user_guild_settings_and_notes.sql' with { type: 'text' };
 
 export interface MigrationDefinition {
   version: string;
@@ -51,6 +52,11 @@ const DEFAULT_MIGRATIONS: ReadonlyArray<MigrationDefinition> = [
     version: '0003',
     name: '0003_user_settings.sql',
     sql: userSettingsSql,
+  },
+  {
+    version: '0004',
+    name: '0004_user_guild_settings_and_notes.sql',
+    sql: userGuildSettingsAndNotesSql,
   },
 ];
 

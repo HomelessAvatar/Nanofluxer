@@ -784,4 +784,153 @@ describe('Local Auth & /users/@me', () => {
       db.close();
     }
   });
+
+  test('PATCH /v1/users/@me, GET /v1/users/:id/profile, guild settings, notes, and auth sessions work end-to-end', async () => {
+    const db = openDatabase(':memory:');
+    try {
+      const store = new EphemeralStore({ cleanupIntervalMs: 0 });
+      const bus = new EventBus();
+      const events: DomainEvent[] = [];
+      bus.subscribe((event) => {
+        events.push(event);
+      });
+      const config = loadConfig({ registration: { mode: 'open' } });
+      const snowflakes = new SnowflakeGenerator({ workerId: 1 });
+      const app = createHttpApp({ config, db, snowflakes, store, bus });
+
+      const regAlice = await app.request('/v1/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'alice_profile@example.com',
+          username: 'alice_prof',
+          password: 'password1234',
+        }),
+      });
+      const alice = (await regAlice.json()) as { token: string; user_id: string };
+
+      const regBob = await app.request('/v1/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'bob_profile@example.com',
+          username: 'bob_prof',
+          password: 'password1234',
+        }),
+      });
+      const bob = (await regBob.json()) as { token: string; user_id: string };
+
+      // 1. PATCH /v1/users/@me updates profile fields and emits USER_UPDATE
+      const patchMe = await app.request('/v1/users/@me', {
+        method: 'PATCH',
+        headers: { Authorization: alice.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          global_name: 'Alice Display',
+          bio: 'Hello from Nanofluxer',
+          pronouns: 'she/her',
+          accent_color: 0x5865f2,
+        }),
+      });
+      expect(patchMe.status).toBe(200);
+      const updatedMe = (await patchMe.json()) as Record<string, unknown>;
+      expect(updatedMe.global_name).toBe('Alice Display');
+      expect(updatedMe.bio).toBe('Hello from Nanofluxer');
+      expect(updatedMe.pronouns).toBe('she/her');
+      expect(updatedMe.accent_color).toBe(0x5865f2);
+      expect(events.some((e) => e.type === 'USER_UPDATE' && e.payload.id === alice.user_id)).toBe(true);
+
+      // 2. GET /v1/users/:id/profile returns profile + mutual guilds
+      const createGuildRes = await app.request('/v1/guilds', {
+        method: 'POST',
+        headers: { Authorization: alice.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Shared Guild' }),
+      });
+      expect(createGuildRes.status).toBe(200);
+      const guild = (await createGuildRes.json()) as { id: string; system_channel_id: string | null };
+      db.sqlite
+        .query('INSERT INTO guild_members (guild_id, user_id) VALUES (?, ?)')
+        .run(guild.id, bob.user_id);
+
+      const getProfile = await app.request(`/v1/users/${alice.user_id}/profile?guild_id=${guild.id}`, {
+        headers: { Authorization: bob.token },
+      });
+      expect(getProfile.status).toBe(200);
+      const profileBody = (await getProfile.json()) as {
+        user: { id: string; global_name: string };
+        user_profile: { bio: string; pronouns: string; accent_color: number };
+        mutual_guilds: Array<{ id: string }>;
+        guild_member?: { user: { id: string } };
+      };
+      expect(profileBody.user.id).toBe(alice.user_id);
+      expect(profileBody.user.global_name).toBe('Alice Display');
+      expect(profileBody.user_profile.bio).toBe('Hello from Nanofluxer');
+      expect(profileBody.mutual_guilds.some((g) => g.id === guild.id)).toBe(true);
+      expect(profileBody.guild_member?.user.id).toBe(alice.user_id);
+
+      // 3. PATCH /v1/users/@me/guilds/:guild_id/settings & @me/settings
+      const patchGuildSettings = await app.request(`/v1/users/@me/guilds/${guild.id}/settings`, {
+        method: 'PATCH',
+        headers: { Authorization: alice.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          muted: true,
+          suppress_everyone: true,
+          message_notifications: 1,
+        }),
+      });
+      expect(patchGuildSettings.status).toBe(200);
+      const gsBody = (await patchGuildSettings.json()) as Record<string, unknown>;
+      expect(gsBody.guild_id).toBe(guild.id);
+      expect(gsBody.muted).toBe(true);
+      expect(gsBody.suppress_everyone).toBe(true);
+      expect(gsBody.version).toBe(1);
+
+      const patchMeGuildSettings = await app.request('/v1/users/@me/guilds/@me/settings', {
+        method: 'PATCH',
+        headers: { Authorization: alice.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ hide_muted_channels: true }),
+      });
+      expect(patchMeGuildSettings.status).toBe(200);
+      expect(((await patchMeGuildSettings.json()) as Record<string, unknown>).guild_id).toBeNull();
+
+      // 4. PUT /v1/users/@me/notes/:user_id
+      const putNote = await app.request(`/v1/users/@me/notes/${bob.user_id}`, {
+        method: 'PUT',
+        headers: { Authorization: alice.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ note: 'Teammate' }),
+      });
+      expect(putNote.status).toBe(204);
+      expect(events.some((e) => e.type === 'USER_NOTE_UPDATE')).toBe(true);
+
+      // 5. GET /v1/auth/sessions and POST /v1/auth/sessions/logout
+      const login2 = await app.request('/v1/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'User-Agent': 'NanoTestBrowser/1.0' },
+        body: JSON.stringify({ email: 'alice_profile@example.com', password: 'password1234' }),
+      });
+      expect(login2.status).toBe(200);
+
+      const sessionsRes = await app.request('/v1/auth/sessions', {
+        headers: { Authorization: alice.token },
+      });
+      expect(sessionsRes.status).toBe(200);
+      const sessions = (await sessionsRes.json()) as Array<{ id_hash: string; current: boolean }>;
+      expect(sessions.length).toBe(2);
+      const otherSession = sessions.find((s) => !s.current);
+      expect(otherSession).toBeDefined();
+
+      const revokeRes = await app.request('/v1/auth/sessions/logout', {
+        method: 'POST',
+        headers: { Authorization: alice.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id_hashes: [otherSession!.id_hash] }),
+      });
+      expect(revokeRes.status).toBe(204);
+
+      const sessionsAfter = await app.request('/v1/auth/sessions', {
+        headers: { Authorization: alice.token },
+      });
+      expect(((await sessionsAfter.json()) as unknown[]).length).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
 });

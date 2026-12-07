@@ -1358,6 +1358,17 @@ export class GatewayServer {
         this.sendToUser(event.payload.user_id, 'USER_SETTINGS_UPDATE', event.payload.settings);
         return;
 
+      case 'USER_GUILD_SETTINGS_UPDATE':
+        this.sendToUser(event.payload.user_id, 'USER_GUILD_SETTINGS_UPDATE', event.payload.settings);
+        return;
+
+      case 'USER_NOTE_UPDATE':
+        this.sendToUser(event.payload.user_id, 'USER_NOTE_UPDATE', {
+          id: event.payload.id,
+          note: event.payload.note,
+        });
+        return;
+
       case 'USER_DISABLED':
         this.disconnectUser(event.payload.id);
         return;
@@ -1649,6 +1660,7 @@ export class GatewayServer {
       session_id: sessionId,
       user: this.authService.toPrivateUser(user),
       user_settings: this.authService.getUserSettings(user.id),
+      user_guild_settings: this.authService.listUserGuildSettings(user.id),
       guilds,
       private_channels: privateChannels,
       read_states: readStates,
@@ -1656,7 +1668,7 @@ export class GatewayServer {
       presences: Array.from(presenceMap.values()),
       relationships: [],
       sessions: [],
-      notes: {},
+      notes: this.authService.getUserNotes(user.id),
       pinned_dms: [],
     };
   }

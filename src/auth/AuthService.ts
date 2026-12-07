@@ -6,6 +6,7 @@ import { APIErrorCodes, InviteTypes } from '../core/Constants';
 import {
   BadRequestError,
   ForbiddenError,
+  NotFoundError,
   RateLimitError,
   ValidationError,
 } from '../core/Errors';
@@ -156,6 +157,73 @@ export interface UserSettingsResponse {
   [key: string]: unknown;
 }
 
+export interface UserGuildSettingsResponse {
+  guild_id: string | null;
+  message_notifications: number;
+  muted: boolean;
+  mute_config: { end_time: string | null; selected_time_window: number } | null;
+  mobile_push: boolean;
+  suppress_everyone: boolean;
+  suppress_roles: boolean;
+  hide_muted_channels: boolean;
+  channel_overrides: Record<string, unknown> | null;
+  unread_badges: number | null;
+  version: number;
+}
+
+export interface UserProfileWireResponse {
+  user: UserPartialResponse;
+  user_profile: {
+    bio: string | null;
+    pronouns: string | null;
+    banner: string | null;
+    banner_color: number | null;
+    accent_color: number | null;
+  };
+  guild_member_profile: null;
+  timezone_offset: number | null;
+  guild_member?: {
+    user: UserPartialResponse;
+    nick: string | null;
+    avatar: string | null;
+    banner: string | null;
+    roles: string[];
+    joined_at: string;
+    mute: boolean;
+    deaf: boolean;
+  };
+  profile_badges: unknown[];
+  hidden_profile_badge_count: number;
+  mutual_friends: UserPartialResponse[];
+  mutual_guilds: Array<{ id: string; nick: string | null }>;
+  connected_accounts: unknown[];
+}
+
+export interface AuthSessionSummary {
+  id_hash: string;
+  client_info: {
+    os: string | null;
+    browser: string | null;
+    device: string | null;
+  } | null;
+  masked_ip: string | null;
+  approx_last_used_at: string | null;
+  current: boolean;
+}
+
+export interface UpdateCurrentUserInput {
+  username?: string;
+  discriminator?: string;
+  global_name?: string | null;
+  bio?: string | null;
+  pronouns?: string | null;
+  accent_color?: number | null;
+  avatar?: string | null;
+  banner?: string | null;
+  password?: string;
+  new_password?: string;
+}
+
 export interface AuthTokenResult {
   token: string;
   user_id: string;
@@ -246,6 +314,41 @@ function createDefaultUserSettings(): UserSettingsResponse {
     privacy_setup_version: 0,
     privacy_setup_completed_at: null,
   };
+}
+
+function createDefaultUserGuildSettings(guildId: string | null): UserGuildSettingsResponse {
+  return {
+    guild_id: guildId,
+    message_notifications: 0,
+    muted: false,
+    mute_config: null,
+    mobile_push: true,
+    suppress_everyone: false,
+    suppress_roles: false,
+    hide_muted_channels: false,
+    channel_overrides: {},
+    unread_badges: null,
+    version: 0,
+  };
+}
+
+function hashSessionId(sessionId: string): string {
+  return createHash('sha256').update(sessionId, 'utf8').digest('base64url');
+}
+
+function maskIpAddress(ip: string | null): string | null {
+  if (!ip) return null;
+  if (ip.includes('.')) {
+    const parts = ip.split('.');
+    if (parts.length === 4) {
+      return `${parts[0]}.${parts[1]}.*.*`;
+    }
+  }
+  if (ip.includes(':')) {
+    const parts = ip.split(':');
+    return `${parts.slice(0, 2).join(':')}:*`;
+  }
+  return '***';
 }
 
 function sha256Hex(value: string): string {
@@ -924,6 +1027,355 @@ export class AuthService {
     });
 
     return updated;
+  }
+
+  async updateCurrentUser(userId: string, input: UpdateCurrentUserInput): Promise<UserPrivateResponse> {
+    const existing = this.getUserById(userId);
+    if (!existing) {
+      throw new NotFoundError({ message: 'User not found' });
+    }
+
+    let nextPasswordHash = existing.password_hash;
+    if (input.new_password !== undefined) {
+      if (existing.password_hash) {
+        if (!input.password || !(await Bun.password.verify(input.password, existing.password_hash))) {
+          throw ValidationError.fromPath('password', APIErrorCodes.INVALID_FORM_BODY, 'Current password is incorrect');
+        }
+      }
+      nextPasswordHash = await Bun.password.hash(input.new_password, { algorithm: 'argon2id' });
+    }
+
+    const nextUsername = input.username !== undefined ? input.username.trim() : existing.username;
+    const nextDiscriminator = input.discriminator !== undefined ? input.discriminator.trim() : existing.discriminator;
+    const nextGlobalName = input.global_name !== undefined ? input.global_name : existing.global_name;
+    const nextBio = input.bio !== undefined ? input.bio : existing.bio;
+    const nextPronouns = input.pronouns !== undefined ? input.pronouns : existing.pronouns;
+    const nextAccentColor = input.accent_color !== undefined ? input.accent_color : existing.accent_color;
+    const nextAvatar = input.avatar !== undefined ? input.avatar : existing.avatar_hash;
+    const nextBanner = input.banner !== undefined ? input.banner : existing.banner_hash;
+    const nowIso = new Date().toISOString();
+
+    const updatedUser = this.db.writeTransaction(() => {
+      if (
+        nextUsername.toLowerCase() !== existing.username.toLowerCase() ||
+        nextDiscriminator !== existing.discriminator
+      ) {
+        const taken = this.db.sqlite
+          .query('SELECT id FROM users WHERE LOWER(username) = LOWER(?) AND discriminator = ? AND id != ?')
+          .get(nextUsername, nextDiscriminator, userId) as { id: string } | null;
+        if (taken) {
+          throw ValidationError.fromPath(
+            'username',
+            APIErrorCodes.USERNAME_NOT_AVAILABLE,
+            'Username and discriminator combination is already taken',
+          );
+        }
+      }
+
+      this.db.sqlite
+        .query(
+          `UPDATE users
+           SET username = ?,
+               discriminator = ?,
+               global_name = ?,
+               bio = ?,
+               pronouns = ?,
+               accent_color = ?,
+               avatar_hash = ?,
+               banner_hash = ?,
+               password_hash = ?,
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          nextUsername,
+          nextDiscriminator,
+          nextGlobalName,
+          nextBio,
+          nextPronouns,
+          nextAccentColor,
+          nextAvatar,
+          nextBanner,
+          nextPasswordHash,
+          nowIso,
+          userId,
+        );
+
+      return this.getUserById(userId)!;
+    });
+
+    const privateUser = this.toPrivateUser(updatedUser);
+    this.bus?.emit('USER_UPDATE', { ...privateUser });
+    return privateUser;
+  }
+
+  getUserProfile(
+    viewerId: string,
+    targetUserId: string,
+    options: { guildId?: string } = {},
+  ): UserProfileWireResponse {
+    const resolvedId = targetUserId === '@me' ? viewerId : targetUserId;
+    const target = this.getUserById(resolvedId);
+    if (!target || target.disabled) {
+      throw new NotFoundError({ message: 'User not found' });
+    }
+
+    const mutualGuilds = this.db.sqlite
+      .query(
+        `SELECT gm_target.guild_id AS id, gm_target.nick
+         FROM guild_members gm_target
+         JOIN guild_members gm_viewer ON gm_viewer.guild_id = gm_target.guild_id
+         WHERE gm_target.user_id = ? AND gm_viewer.user_id = ?`,
+      )
+      .all(resolvedId, viewerId) as Array<{ id: string; nick: string | null }>;
+
+    const profile: UserProfileWireResponse = {
+      user: this.toPartialUser(target),
+      user_profile: {
+        bio: target.bio,
+        pronouns: target.pronouns,
+        banner: target.banner_hash,
+        banner_color: null,
+        accent_color: target.accent_color,
+      },
+      guild_member_profile: null,
+      timezone_offset: null,
+      profile_badges: [],
+      hidden_profile_badge_count: 0,
+      mutual_friends: [],
+      mutual_guilds: mutualGuilds,
+      connected_accounts: [],
+    };
+
+    if (options.guildId) {
+      const member = this.db.sqlite
+        .query('SELECT nick, avatar_hash, banner_hash, joined_at, mute, deaf FROM guild_members WHERE guild_id = ? AND user_id = ?')
+        .get(options.guildId, resolvedId) as {
+        nick: string | null;
+        avatar_hash: string | null;
+        banner_hash: string | null;
+        joined_at: string;
+        mute: number;
+        deaf: number;
+      } | null;
+
+      if (member) {
+        const roles = (
+          this.db.sqlite
+            .query('SELECT role_id FROM member_roles WHERE guild_id = ? AND user_id = ?')
+            .all(options.guildId, resolvedId) as Array<{ role_id: string }>
+        ).map((r) => r.role_id);
+
+        profile.guild_member = {
+          user: this.toPartialUser(target),
+          nick: member.nick,
+          avatar: member.avatar_hash,
+          banner: member.banner_hash,
+          roles,
+          joined_at: member.joined_at,
+          mute: Boolean(member.mute),
+          deaf: Boolean(member.deaf),
+        };
+      }
+    }
+
+    return profile;
+  }
+
+  listUserGuildSettings(userId: string): UserGuildSettingsResponse[] {
+    const rows = this.db.sqlite
+      .query('SELECT guild_id, settings_json, version FROM user_guild_settings WHERE user_id = ?')
+      .all(userId) as Array<{ guild_id: string; settings_json: string; version: number }>;
+
+    return rows.map((row) => {
+      const normalizedGuildId = row.guild_id === '@me' ? null : row.guild_id;
+      const defaults = createDefaultUserGuildSettings(normalizedGuildId);
+      try {
+        const parsed = JSON.parse(row.settings_json) as Record<string, unknown>;
+        return { ...defaults, ...parsed, guild_id: normalizedGuildId, version: row.version };
+      } catch {
+        return { ...defaults, version: row.version };
+      }
+    });
+  }
+
+  updateUserGuildSettings(
+    userId: string,
+    rawGuildId: string,
+    patch: Record<string, unknown>,
+  ): UserGuildSettingsResponse {
+    const storageGuildId = rawGuildId === '@me' ? '@me' : rawGuildId;
+    const responseGuildId = storageGuildId === '@me' ? null : storageGuildId;
+    const nowIso = new Date().toISOString();
+
+    const updated = this.db.writeTransaction(() => {
+      const row = this.db.sqlite
+        .query('SELECT settings_json, version FROM user_guild_settings WHERE user_id = ? AND guild_id = ?')
+        .get(userId, storageGuildId) as { settings_json: string; version: number } | null;
+
+      const base = createDefaultUserGuildSettings(responseGuildId);
+      let current: UserGuildSettingsResponse = base;
+      let nextVersion = 1;
+
+      if (row) {
+        nextVersion = row.version + 1;
+        try {
+          const parsed = JSON.parse(row.settings_json) as Record<string, unknown>;
+          current = { ...base, ...parsed, guild_id: responseGuildId };
+        } catch {
+          current = base;
+        }
+      }
+
+      const next: UserGuildSettingsResponse = {
+        ...current,
+        guild_id: responseGuildId,
+        version: nextVersion,
+      };
+
+      for (const [key, value] of Object.entries(patch)) {
+        if (
+          value === undefined ||
+          key === 'guild_id' ||
+          key === 'version' ||
+          key === '__proto__' ||
+          key === 'constructor' ||
+          key === 'prototype'
+        ) {
+          continue;
+        }
+        if (
+          key === 'channel_overrides' &&
+          value &&
+          typeof value === 'object' &&
+          !Array.isArray(value)
+        ) {
+          next.channel_overrides = {
+            ...(current.channel_overrides ?? {}),
+            ...(value as Record<string, unknown>),
+          };
+        } else {
+          (next as Record<string, unknown>)[key] = value;
+        }
+      }
+
+      this.db.sqlite
+        .query(
+          `INSERT INTO user_guild_settings (user_id, guild_id, settings_json, version, updated_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(user_id, guild_id) DO UPDATE SET
+             settings_json = excluded.settings_json,
+             version = excluded.version,
+             updated_at = excluded.updated_at`,
+        )
+        .run(userId, storageGuildId, JSON.stringify(next), nextVersion, nowIso);
+
+      return next;
+    });
+
+    this.bus?.emit('USER_GUILD_SETTINGS_UPDATE', {
+      user_id: userId,
+      settings: updated as unknown as Record<string, unknown>,
+    });
+
+    return updated;
+  }
+
+  getUserNotes(userId: string): Record<string, string> {
+    const rows = this.db.sqlite
+      .query('SELECT target_user_id, note FROM user_notes WHERE user_id = ?')
+      .all(userId) as Array<{ target_user_id: string; note: string }>;
+    const notes: Record<string, string> = {};
+    for (const row of rows) {
+      notes[row.target_user_id] = row.note;
+    }
+    return notes;
+  }
+
+  setUserNote(userId: string, targetUserId: string, note: string | null | undefined): { id: string; note: string | null } {
+    const target = this.getUserById(targetUserId);
+    if (!target) {
+      throw new NotFoundError({ message: 'User not found' });
+    }
+
+    const normalized = note?.trim() ? note.trim() : null;
+    const nowIso = new Date().toISOString();
+
+    this.db.writeTransaction(() => {
+      if (normalized === null) {
+        this.db.sqlite
+          .query('DELETE FROM user_notes WHERE user_id = ? AND target_user_id = ?')
+          .run(userId, targetUserId);
+      } else {
+        this.db.sqlite
+          .query(
+            `INSERT INTO user_notes (user_id, target_user_id, note, updated_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(user_id, target_user_id) DO UPDATE SET
+               note = excluded.note,
+               updated_at = excluded.updated_at`,
+          )
+          .run(userId, targetUserId, normalized, nowIso);
+      }
+    });
+
+    this.bus?.emit('USER_NOTE_UPDATE', {
+      user_id: userId,
+      id: targetUserId,
+      note: normalized,
+    });
+
+    return { id: targetUserId, note: normalized };
+  }
+
+  listAuthSessions(userId: string, currentSessionId?: string | null): AuthSessionSummary[] {
+    const rows = this.db.sqlite
+      .query(
+        `SELECT id, user_agent, ip_address, created_at, last_used_at
+         FROM sessions
+         WHERE user_id = ? AND revoked_at IS NULL
+         ORDER BY COALESCE(last_used_at, created_at) DESC`,
+      )
+      .all(userId) as Array<{
+      id: string;
+      user_agent: string | null;
+      ip_address: string | null;
+      created_at: string;
+      last_used_at: string | null;
+    }>;
+
+    return rows.map((row) => ({
+      id_hash: hashSessionId(row.id),
+      client_info: row.user_agent
+        ? { os: null, browser: row.user_agent.slice(0, 64), device: null }
+        : null,
+      masked_ip: maskIpAddress(row.ip_address),
+      approx_last_used_at: row.last_used_at ?? row.created_at,
+      current: Boolean(currentSessionId && row.id === currentSessionId),
+    }));
+  }
+
+  logoutSessions(userId: string, sessionIdHashes: string[]): number {
+    if (sessionIdHashes.length === 0) return 0;
+    const targetHashes = new Set(sessionIdHashes);
+    const nowIso = new Date().toISOString();
+
+    return this.db.writeTransaction(() => {
+      const rows = this.db.sqlite
+        .query('SELECT id FROM sessions WHERE user_id = ? AND revoked_at IS NULL')
+        .all(userId) as Array<{ id: string }>;
+
+      let revoked = 0;
+      for (const row of rows) {
+        if (targetHashes.has(hashSessionId(row.id))) {
+          this.db.sqlite
+            .query('UPDATE sessions SET revoked_at = ? WHERE id = ?')
+            .run(nowIso, row.id);
+          revoked += 1;
+        }
+      }
+      return revoked;
+    });
   }
 
   private assertEmailDriverEnabled(): void {

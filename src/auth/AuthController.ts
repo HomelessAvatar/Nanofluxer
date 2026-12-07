@@ -120,6 +120,57 @@ const UserSettingsPatchSchema = z
   })
   .passthrough();
 
+const UpdateCurrentUserBodySchema = z.object({
+  username: z
+    .string()
+    .trim()
+    .min(1)
+    .max(32)
+    .regex(USERNAME_REGEX, 'Username may only contain letters, numbers, and underscores')
+    .refine((v) => {
+      const lower = v.toLowerCase();
+      return lower !== 'everyone' && lower !== 'here' && !lower.includes('fluxer') && !lower.includes('system message');
+    }, 'Username is reserved')
+    .optional(),
+  discriminator: z.string().regex(/^\d{4}$/, 'Discriminator must be 4 digits').optional(),
+  global_name: z.string().trim().min(1).max(32).nullable().optional(),
+  bio: z.string().max(320).nullable().optional(),
+  pronouns: z.string().max(40).nullable().optional(),
+  accent_color: z.number().int().min(0).max(0xffffff).nullable().optional(),
+  avatar: z.string().max(4_000_000).nullable().optional(),
+  banner: z.string().max(8_000_000).nullable().optional(),
+  password: z.string().min(1).max(256).optional(),
+  new_password: z.string().min(8).max(256).optional(),
+});
+
+const UserGuildSettingsPatchSchema = z
+  .object({
+    message_notifications: z.number().int().min(0).max(3).optional(),
+    muted: z.boolean().optional(),
+    mute_config: z
+      .object({
+        end_time: z.string().nullable().optional(),
+        selected_time_window: z.number().int().optional(),
+      })
+      .nullable()
+      .optional(),
+    mobile_push: z.boolean().optional(),
+    suppress_everyone: z.boolean().optional(),
+    suppress_roles: z.boolean().optional(),
+    hide_muted_channels: z.boolean().optional(),
+    channel_overrides: z.record(z.string(), z.unknown()).nullable().optional(),
+    unread_badges: z.number().int().min(0).max(3).nullable().optional(),
+  })
+  .passthrough();
+
+const UserNoteBodySchema = z.object({
+  note: z.string().max(256).nullable().optional(),
+});
+
+const SessionsLogoutBodySchema = z.object({
+  session_id_hashes: z.array(z.string().min(1)).max(200),
+});
+
 async function parseJsonBody<T extends z.ZodTypeAny>(
   ctx: Context<AppEnv>,
   schema: T,
@@ -284,5 +335,47 @@ export function AuthController(app: Hono<AppEnv>, deps: AuthControllerDeps): voi
     const user = ctx.get('user')!;
     const body = await parseJsonBody(ctx, UserSettingsPatchSchema, { allowEmpty: true });
     return ctx.json(authService.updateUserSettings(user.id, body));
+  });
+
+  app.patch('/users/@me', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJsonBody(ctx, UpdateCurrentUserBodySchema);
+    const updated = await authService.updateCurrentUser(user.id, body);
+    return ctx.json(updated);
+  });
+
+  app.get('/users/:user_id/profile', requireAuth, (ctx) => {
+    const viewer = ctx.get('user')!;
+    const targetUserId = ctx.req.param('user_id');
+    const guildId = ctx.req.query('guild_id') || undefined;
+    return ctx.json(authService.getUserProfile(viewer.id, targetUserId, { guildId }));
+  });
+
+  app.patch('/users/@me/guilds/:guild_id/settings', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const guildId = ctx.req.param('guild_id');
+    const body = await parseJsonBody(ctx, UserGuildSettingsPatchSchema, { allowEmpty: true });
+    return ctx.json(authService.updateUserGuildSettings(user.id, guildId, body));
+  });
+
+  app.put('/users/@me/notes/:user_id', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const targetUserId = ctx.req.param('user_id');
+    const body = await parseJsonBody(ctx, UserNoteBodySchema, { allowEmpty: true });
+    authService.setUserNote(user.id, targetUserId, body.note);
+    return ctx.body(null, 204);
+  });
+
+  app.get('/auth/sessions', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const currentSession = ctx.get('authSession');
+    return ctx.json(authService.listAuthSessions(user.id, currentSession?.id));
+  });
+
+  app.post('/auth/sessions/logout', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJsonBody(ctx, SessionsLogoutBodySchema);
+    authService.logoutSessions(user.id, body.session_id_hashes);
+    return ctx.body(null, 204);
   });
 }

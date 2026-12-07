@@ -252,6 +252,15 @@ export interface DomainEventMap {
     user_id: string;
     settings: Record<string, unknown>;
   };
+  USER_GUILD_SETTINGS_UPDATE: {
+    user_id: string;
+    settings: Record<string, unknown>;
+  };
+  USER_NOTE_UPDATE: {
+    user_id: string;
+    id: string;
+    note: string | null;
+  };
   USER_DISABLED: {
     id: string;
     [key: string]: unknown;

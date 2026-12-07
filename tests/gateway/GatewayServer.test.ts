@@ -988,6 +988,36 @@ describe('Real-Time WebSocket Gateway (Bun.serve)', () => {
       expect(updated.regional_format).toBe('tr-TR');
       expect(updated.time_format).toBe(2);
       expect(updated.timestamp_format).toBe(1);
+
+      // Also verify USER_GUILD_SETTINGS_UPDATE & USER_NOTE_UPDATE dispatch and READY hydration
+      const bob = await registerUser(h.baseUrl, 'gw_note_bob');
+      const gsRes = await h.app.request('/v1/users/@me/guilds/@me/settings', {
+        method: 'PATCH',
+        headers: {
+          Authorization: alice.token,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ muted: true }),
+      });
+      expect(gsRes.status).toBe(200);
+      const gsEvent = await waitForFrame(
+        (f) => f.op === GatewayOpcodes.DISPATCH && f.t === 'USER_GUILD_SETTINGS_UPDATE',
+      );
+      expect((gsEvent.d as { muted: boolean }).muted).toBe(true);
+
+      const noteRes = await h.app.request(`/v1/users/@me/notes/${bob.userId}`, {
+        method: 'PUT',
+        headers: {
+          Authorization: alice.token,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ note: 'Gateway note' }),
+      });
+      expect(noteRes.status).toBe(204);
+      const noteEvent = await waitForFrame(
+        (f) => f.op === GatewayOpcodes.DISPATCH && f.t === 'USER_NOTE_UPDATE',
+      );
+      expect((noteEvent.d as { id: string; note: string }).note).toBe('Gateway note');
     } finally {
       ws.close();
     }
