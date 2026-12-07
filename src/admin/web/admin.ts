@@ -1537,8 +1537,10 @@ function wireDashboardEvents(): void {
     }
   };
 
-  byId<HTMLButtonElement>('revoke-other-sessions-btn').onclick = async () => {
+  const revokeAllBtn = byId<HTMLButtonElement>('revoke-other-sessions-btn');
+  revokeAllBtn.onclick = async () => {
     setDashboardError(null);
+    revokeAllBtn.disabled = true;
     try {
       const res = await apiFetch<{ revoked: number }>('/admin/api/sessions/revoke-others', {
         method: 'POST',
@@ -1547,6 +1549,8 @@ function wireDashboardEvents(): void {
       await loadOverview();
     } catch (err) {
       setDashboardError(err instanceof Error ? err.message : 'Failed to revoke other sessions');
+    } finally {
+      revokeAllBtn.disabled = false;
     }
   };
 
