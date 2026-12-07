@@ -2,17 +2,18 @@
 
 Nanofluxer loads configuration in the following precedence order (later sources override earlier ones):
 
-1. Built-in defaults (`0.1.0`)
+1. Built-in defaults (`0.3.5`)
 2. Config file (`--config <path>`, `NANOFLUXER_CONFIG`, or auto-detected `./nanofluxer.toml` / `./nanofluxer.json`)
 3. Environment variables (`NANOFLUXER_*`)
 4. CLI flags (`--host`, `--port`, `--db`, `--cli-only`, `--web-admin`)
+5. Runtime instance overrides stored in SQLite (`instance_config` key `instance_settings`, editable via `/admin -> Settings` without restarting)
 
 ---
 
 ## Example `nanofluxer.toml`
 
 ```toml
-version = "0.1.0"
+version = "0.3.5"
 
 [server]
 host = "127.0.0.1"

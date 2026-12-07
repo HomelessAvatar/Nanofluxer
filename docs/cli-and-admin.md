@@ -59,3 +59,10 @@ To enable the embedded `/admin` SPA and `/admin/api/*` routes:
 - Only users with `is_instance_admin = 1` (created via `ctl users create --admin` or promoted via `ctl users promote`) can access `/admin/api/*`. Non-admins receive `403`.
 - When `registration.mode = "sso_only"` (or OIDC is enabled), `/admin` detects `sso.enabled` from `/.well-known/fluxer` and provides an **SSO Login** flow using `/admin` as the OIDC redirect URI.
 - Disabling a user via `/admin/api/users/:id` or `ctl users disable` revokes their active SQLite sessions and disconnects their active Gateway WebSockets.
+
+### Admin Panel v2 Modules (`/admin`)
+- **Overview:** Instance status, DB/media/voice/OIDC/email diagnostics, OIDC & Resend/SMTP tests, setup-token generation, and hot SQLite backup (`VACUUM INTO`).
+- **System DM:** Send direct system announcements to a specific user or broadcast to all active non-bot users.
+- **Settings (`GET/PATCH /admin/api/settings`):** Configure `product_name`, `registration_mode` (`open` | `invite_only` | `sso_only`), `require_email_verification`, screen share limits (`720p`–`2160p`, `30`–`120` FPS, `1`–`50` Mbps), camera resolution (`720p`–`1080p`), max attachment size (`1`–`500` MB), branding URLs (`icon_url`, `logo_url`, `favicon_url`, `theme_color`), and community policies (`discovery_enabled`, `guild_create_access`, `direct_messages_disabled`, `friends_disabled`).
+- **Users, Guilds & Invites:** Search, create/edit/disable/delete users, revoke sessions, inspect guilds, toggle guild discovery (`PATCH /admin/api/guilds/:id/discovery`), transfer guild ownership (`POST /admin/api/guilds/:id/transfer-ownership`), and create/delete invites.
+- **Moderation & Live:** Review and resolve/dismiss/reopen user reports (`/admin/api/reports*`), search/delete messages (FTS5), view live voice participants and disconnect from LiveKit, list/unban guild bans, and inspect guild audit logs.

@@ -1,6 +1,8 @@
+<img src="src/assets/brand/logo.png" width="76" align="right" alt="Nanofluxer Logo" />
+
 # Nanofluxer
 
-**Nanofluxer** (`v0.1.0`) is an ultra-lightweight, single-binary **Bun + SQLite** server compatible with official [`fluxerapp/fluxer`](https://github.com/fluxerapp/fluxer) clients (`fluxer_app` Web SPA and Desktop), paired with `livekit-server` for WebRTC voice/screen sharing and `caddy` for edge TLS and static SPA serving.
+**Nanofluxer** (`v0.3.5`) is an ultra-lightweight, single-binary **Bun + SQLite** server compatible with official [`fluxerapp/fluxer`](https://github.com/fluxerapp/fluxer) clients (`fluxer_app` Web SPA and Desktop), paired with `livekit-server` for WebRTC voice/screen sharing and `caddy` for edge TLS and static SPA serving.
 
 > Licensed under the **GNU Affero General Public License v3.0 or later** (`AGPL-3.0-or-later`). See [LICENSE](LICENSE).
 
@@ -10,18 +12,19 @@
 
 Nanofluxer consolidates a multi-service stack (`fluxer_api`, `fluxer_gateway`, `fluxer_push`, PostgreSQL, Valkey, NATS, Meilisearch, and SeaweedFS) into **one compiled executable** (`bun build --compile`) with zero Node-only native dependencies:
 
-- **HTTP API & Discovery:** Hono on `Bun.serve` with `/v1/*` and `/*` route parity and `/.well-known/fluxer`.
-- **Database & Full-Text Search:** `bun:sqlite` in `WAL` mode (`synchronous = NORMAL`, `foreign_keys = ON`, `busy_timeout = 5000`) with FTS5 (`messages_fts`) and forward-only SQL migrations.
-- **Real-Time Gateway:** `Bun.serve` WebSockets (`HELLO`, `HEARTBEAT`, `IDENTIFY`, `RESUME`, `PRESENCE_UPDATE`, `VOICE_STATE_UPDATE`, `LAZY_REQUEST`, `DISPATCH`).
+- **HTTP API & Discovery:** Hono on `Bun.serve` with `/v1/*` and `/*` route parity, `/.well-known/fluxer` (`tungsten` codename, dynamic `limits`, branding defaults), and embedded Ruby Red brand assets (`/brand/logo.png`, `/brand/icon.png`, `/brand/favicon.png`, `/brand/logo.svg`, `/favicon.ico`).
+- **Database & Full-Text Search:** `bun:sqlite` in `WAL` mode (`synchronous = NORMAL`, `foreign_keys = ON`, `busy_timeout = 5000`) with FTS5 (`messages_fts`) and forward-only SQL migrations (`0001`–`0005`).
+- **Real-Time Gateway:** `Bun.serve` WebSockets (`HELLO`, `HEARTBEAT`, `IDENTIFY`, `RESUME`, `PRESENCE_UPDATE`, `VOICE_STATE_UPDATE`, `LAZY_REQUEST`, `DISPATCH`) with bidirectional `compress=zstd-stream` support.
 - **In-Memory Runtime:** `EphemeralStore` (presence, typing TTL, voice states, rate limits, single-use OIDC state) and typed `EventBus`.
-- **Auth & SSO:** Local Argon2id passwords, `open` / `invite_only` / `sso_only` registration modes, email verification & reset (`none` | `resend` | `smtp` via `Bun.connect`), and generic OIDC/SSO with PKCE S256 & JWKS verification.
-- **Guilds, Threads, Forums & DMs:** Bitfield permissions with role/member overwrites, channels (`0, 2, 4, 5, 15, 16`), threads (`10, 11, 12`), DM/Group DMs (`1, 3`), invites, and slowmode.
+- **Auth, Profiles & Settings:** Local Argon2id passwords, `open` / `invite_only` / `sso_only` registration modes, email verification & reset (`none` | `resend` | `smtp` via `Bun.connect`), generic OIDC/SSO with PKCE S256 & JWKS verification, persistent user settings (`/users/@me/settings`), profile editing (`PATCH /users/@me`, `GET /users/:id/profile`), per-guild notification overrides, user notes, and active session management (`/auth/sessions`).
+- **Social & Account Features:** Friends & blocking (`/users/@me/relationships`), pinned DMs, saved messages, mentions, username/tag checks, and bulk self-message deletion.
+- **Guilds, Threads, Forums & Extensions:** Bitfield permissions with role/member overwrites, channels (`0, 2, 4, 5, 15, 16`), threads (`10, 11, 12`), DM/Group DMs (`1, 3`), invites, slowmode, emojis, stickers, webhooks (CRUD + execution), guild discovery, OAuth2 apps, favorite memes, connections, and entrance sounds.
 - **Messaging & Search:** Cursor pagination, Unicode reactions, pins, read states, and sanitized FTS5 search respecting `VIEW_CHANNEL` + `READ_MESSAGE_HISTORY`.
 - **Streaming Media:** Local-disk `StorageDriver` with chunked streaming uploads/downloads, path-traversal guards, and HMAC-signed upload/read URLs.
-- **Voice & DM Calls:** `LiveKitService` minting HS256 JWTs for guild voice, DM calls (`/call`, `/ring`, `/stop-ringing`), and 1080p screen share (`dynacast: true`, `7881/tcp` + `7882/udp`), with abrupt WebSocket disconnect cleanup.
-- **Moderation & Audit Logs:** Kick, ban/unban (with `delete_message_seconds` purge & attachment cleanup), timeouts (`communication_disabled_until`), bulk delete, `X-Audit-Log-Reason`, and `GET /guilds/:guild_id/audit-logs`.
+- **Voice & DM Calls:** `LiveKitService` minting HS256 JWTs for guild voice, DM calls (`/call`, `/ring`, `/stop-ringing`), and configurable screen share up to **4K / 120 FPS** (`dynacast: true`, `7881/tcp` + `7882/udp`), with abrupt WebSocket disconnect cleanup.
+- **Moderation & Audit Logs:** Kick, ban/unban (with `delete_message_seconds` purge & attachment cleanup), timeouts (`communication_disabled_until`), user reports (`POST /reports`), bulk delete, `X-Audit-Log-Reason`, and `GET /guilds/:guild_id/audit-logs`.
 - **Push Notifications:** Pure `crypto.subtle` VAPID P-256 JWT + RFC 8291 `aes128gcm` Web Push, UnifiedPush/ntfy, and optional FCM/APNs adapters with 2713-byte payload enforcement, `410`/`404` cleanup, and `TTL: 0` call rings.
-- **Admin CLI & Optional Web Panel:** `nanofluxer ctl ...` CLI and optional `/admin` SPA + `/admin/api/*` (disabled by default; returns `404` unless `admin.webEnabled = true`).
+- **Admin CLI & Optional Web Panel (`/admin`):** `nanofluxer ctl ...` CLI and optional `/admin` v2 SPA + `/admin/api/*` (disabled by default; returns `404` unless `admin.webEnabled = true`), including Overview, System DM, Instance Settings (media limits, registration mode, branding, policies), Users, Guilds (discovery & ownership transfer), Invites, Reports, Messages, Live Voice, Bans, and Audit Logs.
 
 ---
 
@@ -43,7 +46,7 @@ By default, Nanofluxer listens on `http://127.0.0.1:18080`, stores SQLite data a
 ### Compile Single Binary
 ```sh
 bun run build
-./dist/nanofluxer --version   # 0.1.0
+./dist/nanofluxer --version   # 0.3.5
 ```
 
 Run the compiled binary directly:
