@@ -2,7 +2,7 @@
 # Example Docker Compose stack: Nanofluxer + LiveKit SFU + official fluxer-app-proxy
 services:
   nanofluxer:
-    image: ghcr.io/homelessavatar/nanofluxer:0.3.5
+    image: ghcr.io/homelessavatar/nanofluxer:0.3.6
     container_name: nanofluxer
     restart: unless-stopped
     ports:

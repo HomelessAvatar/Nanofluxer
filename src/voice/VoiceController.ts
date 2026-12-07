@@ -25,6 +25,20 @@ const CallRingBodySchema = z.object({
   longitude: z.string().min(1).max(32).optional(),
 });
 
+const StreamPreviewUploadUrlBodySchema = z.object({
+  channel_id: z.string().min(1),
+  content_type: z.string().min(1).max(64).optional(),
+});
+
+const StreamPreviewUploadBodySchema = z.object({
+  channel_id: z.string().min(1),
+  thumbnail: z.string().min(1).max(2_000_000),
+  content_type: z.string().min(1).max(64).optional(),
+});
+
+const STREAM_PREVIEW_MAX_BYTES = 512 * 1024;
+const STREAM_PREVIEW_MAX_ENTRIES = 200;
+
 export interface VoiceControllerDeps {
   liveKitService: LiveKitService;
 }
@@ -63,6 +77,21 @@ async function parseOptionalJsonBody<T extends z.ZodTypeAny>(
 /** Registers DM call signaling, RTC region discovery, and LiveKit webhook routes. */
 export function VoiceController(app: Hono<AppEnv>, deps: VoiceControllerDeps): void {
   const { liveKitService } = deps;
+  const streamPreviews = new Map<string, { data: Uint8Array; contentType: string; updatedAt: number }>();
+
+  const storePreview = (streamKey: string, data: Uint8Array, contentType: string) => {
+    if (data.byteLength > STREAM_PREVIEW_MAX_BYTES) {
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_FORM_BODY,
+        message: 'Stream preview exceeds 512 KiB limit',
+      });
+    }
+    if (!streamPreviews.has(streamKey) && streamPreviews.size >= STREAM_PREVIEW_MAX_ENTRIES) {
+      const oldestKey = streamPreviews.keys().next().value;
+      if (oldestKey) streamPreviews.delete(oldestKey);
+    }
+    streamPreviews.set(streamKey, { data, contentType, updatedAt: Date.now() });
+  };
 
   app.get('/channels/:channel_id/call', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
@@ -105,5 +134,63 @@ export function VoiceController(app: Hono<AppEnv>, deps: VoiceControllerDeps): v
     const authHeader = ctx.req.header('Authorization');
     const result = await liveKitService.handleWebhook(rawBody, authHeader);
     return ctx.json(result, 200);
+  });
+
+  app.get('/streams/:stream_key/preview', requireAuth, (ctx) => {
+    const streamKey = ctx.req.param('stream_key');
+    const entry = streamPreviews.get(streamKey);
+    if (!entry) {
+      return ctx.body(null, 404);
+    }
+    return new Response(entry.data.slice().buffer, {
+      status: 200,
+      headers: {
+        'Content-Type': entry.contentType,
+        'Cache-Control': 'no-store, private',
+        Pragma: 'no-cache',
+      },
+    });
+  });
+
+  app.post('/streams/:stream_key/preview/upload-url', requireAuth, async (ctx) => {
+    const streamKey = ctx.req.param('stream_key');
+    const body = await parseOptionalJsonBody(ctx, StreamPreviewUploadUrlBodySchema);
+    const contentType = body.content_type ?? 'image/jpeg';
+    const proto = ctx.req.header('x-forwarded-proto')?.split(',')[0]?.trim() || new URL(ctx.req.url).protocol.replace(':', '');
+    const host = ctx.req.header('x-forwarded-host')?.split(',')[0]?.trim() || ctx.req.header('host') || new URL(ctx.req.url).host;
+    const origin = `${proto}://${host}`;
+    const expiresIn = 300;
+    const expiresAt = new Date(Date.now() + expiresIn * 1000).toISOString();
+    return ctx.json({
+      upload_url: `${origin}/v1/streams/${encodeURIComponent(streamKey)}/preview/upload`,
+      method: 'PUT' as const,
+      content_type: contentType,
+      expires_at: expiresAt,
+      expires_in: expiresIn,
+      max_bytes: STREAM_PREVIEW_MAX_BYTES,
+    });
+  });
+
+  app.put('/streams/:stream_key/preview/upload', requireAuth, async (ctx) => {
+    const streamKey = ctx.req.param('stream_key');
+    const contentType = ctx.req.header('content-type') || 'image/jpeg';
+    const buf = new Uint8Array(await ctx.req.arrayBuffer());
+    storePreview(streamKey, buf, contentType);
+    return ctx.body(null, 204);
+  });
+
+  app.post('/streams/:stream_key/preview', requireAuth, async (ctx) => {
+    const streamKey = ctx.req.param('stream_key');
+    const body = await parseOptionalJsonBody(ctx, StreamPreviewUploadBodySchema);
+    const rawBase64 = body.thumbnail.replace(/^data:[^;]+;base64,/, '');
+    const buf = new Uint8Array(Buffer.from(rawBase64, 'base64'));
+    storePreview(streamKey, buf, body.content_type ?? 'image/jpeg');
+    return ctx.body(null, 204);
+  });
+
+  app.delete('/streams/:stream_key/preview', requireAuth, (ctx) => {
+    const streamKey = ctx.req.param('stream_key');
+    streamPreviews.delete(streamKey);
+    return ctx.body(null, 204);
   });
 }

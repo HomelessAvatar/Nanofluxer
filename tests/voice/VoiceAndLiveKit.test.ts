@@ -957,4 +957,76 @@ describe('Voice, DM Calls & LiveKit Integration', () => {
     expect(emitted.filter((e) => e.type === 'CALL_CREATE').length).toBe(1);
     expect(emitted.filter((e) => e.type === 'CALL_UPDATE').length).toBe(0);
   });
+
+  test('supports 4K 120fps discovery limits, screen share + camera JWT grants, and stream preview upload/get/delete', async () => {
+    const harness = createVoiceHarness();
+    const alice = await registerUser(harness.baseUrl, 'stream_alice');
+
+    const wk = (await (await fetch(`${harness.baseUrl}/.well-known/fluxer`)).json()) as {
+      limits: { rules: Array<{ overrides: Record<string, number> }> };
+    };
+    expect(wk.limits.rules[0]?.overrides.max_screen_share_resolution).toBe(2160);
+    expect(wk.limits.rules[0]?.overrides.max_screen_share_frame_rate).toBe(120);
+    expect(wk.limits.rules[0]?.overrides.max_screen_share_bitrate).toBe(50_000_000);
+    expect(wk.limits.rules[0]?.overrides.max_camera_resolution).toBe(1080);
+
+    const tokenRes = await harness.liveKitService.mintParticipantToken({
+      channelId: 'guild-room-4k',
+      guildId: 'guild-4k',
+      userId: alice.userId,
+      connectionId: 'conn_4k',
+      canSpeak: true,
+      canStream: true,
+      canVideo: true,
+      name: 'Alice',
+    });
+    const verified4k = await jwtVerify(
+      tokenRes.token,
+      new TextEncoder().encode(LIVEKIT_API_SECRET),
+      { algorithms: ['HS256'], issuer: LIVEKIT_API_KEY },
+    );
+    const videoClaim = verified4k.payload.video as Record<string, unknown>;
+    expect(videoClaim.canPublish).toBe(true);
+    expect(videoClaim.canPublishSources).toEqual([
+      'microphone',
+      'camera',
+      'screen_share',
+      'screen_share_audio',
+    ]);
+
+    const streamKey = `guild:1:${alice.userId}`;
+    const urlRes = await fetch(`${harness.baseUrl}/v1/streams/${encodeURIComponent(streamKey)}/preview/upload-url`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ channel_id: '123456', content_type: 'image/jpeg' }),
+    });
+    expect(urlRes.status).toBe(200);
+    const urlBody = (await urlRes.json()) as { upload_url: string; method: string };
+    expect(urlBody.method).toBe('PUT');
+
+    const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
+    const putRes = await fetch(urlBody.upload_url, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'image/jpeg', Authorization: alice.token },
+      body: jpegBytes,
+    });
+    expect(putRes.status).toBe(204);
+
+    const getPreview = await fetch(`${harness.baseUrl}/v1/streams/${encodeURIComponent(streamKey)}/preview`, {
+      headers: { Authorization: alice.token },
+    });
+    expect(getPreview.status).toBe(200);
+    expect(new Uint8Array(await getPreview.arrayBuffer())).toEqual(jpegBytes);
+
+    const delPreview = await fetch(`${harness.baseUrl}/v1/streams/${encodeURIComponent(streamKey)}/preview`, {
+      method: 'DELETE',
+      headers: { Authorization: alice.token },
+    });
+    expect(delPreview.status).toBe(204);
+
+    const afterDel = await fetch(`${harness.baseUrl}/v1/streams/${encodeURIComponent(streamKey)}/preview`, {
+      headers: { Authorization: alice.token },
+    });
+    expect(afterDel.status).toBe(404);
+  });
 });
