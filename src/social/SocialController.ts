@@ -245,7 +245,7 @@ export function SocialController(app: Hono<AppEnv>, deps: SocialControllerDeps):
 
   app.post('/users/@me/email-verification/send', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
-    await authService.resendVerification(user.id);
+    await authService.resendVerificationEmail(user.id);
     return ctx.body(null, 204);
   });
 
@@ -257,7 +257,7 @@ export function SocialController(app: Hono<AppEnv>, deps: SocialControllerDeps):
   app.get('/users/@me/attachment-token', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
     const exp = Math.floor(Date.now() / 1000) + 3600;
-    const sig = createHmac('sha256', config.security.jwtSecret)
+    const sig = createHmac('sha256', config.media.signingSecret || 'nanofluxer-attachment-secret')
       .update(`${user.id}:${exp}`)
       .digest('hex');
     return ctx.json({ token: `${user.id}.${exp}.${sig}`, expires_at: new Date(exp * 1000).toISOString() });

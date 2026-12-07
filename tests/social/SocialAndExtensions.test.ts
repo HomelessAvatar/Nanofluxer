@@ -15,7 +15,9 @@ describe('Social, Guild Extensions & Ecosystem Modules', () => {
       const store = new EphemeralStore({ cleanupIntervalMs: 0 });
       const bus = new EventBus();
       const events: DomainEvent[] = [];
-      bus.subscribe((e) => events.push(e));
+      bus.subscribe((e) => {
+        events.push(e);
+      });
       const app = createHttpApp({
         config: loadConfig({ registration: { mode: 'open' } }),
         db,

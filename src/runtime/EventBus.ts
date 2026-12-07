@@ -251,38 +251,46 @@ export interface DomainEventMap {
   USER_SETTINGS_UPDATE: {
     user_id: string;
     settings: Record<string, unknown>;
+    [key: string]: unknown;
   };
   USER_GUILD_SETTINGS_UPDATE: {
     user_id: string;
     settings: Record<string, unknown>;
+    [key: string]: unknown;
   };
   USER_NOTE_UPDATE: {
     user_id: string;
     id: string;
     note: string | null;
+    [key: string]: unknown;
   };
   RELATIONSHIP_ADD: {
     user_id: string;
     relationship: Record<string, unknown>;
+    [key: string]: unknown;
   };
   RELATIONSHIP_UPDATE: {
     user_id: string;
     relationship: Record<string, unknown>;
+    [key: string]: unknown;
   };
   RELATIONSHIP_REMOVE: {
     user_id: string;
     id: string;
     type: number;
+    [key: string]: unknown;
   };
   SAVED_MESSAGE_CREATE: {
     user_id: string;
     channel_id: string;
     message_id: string;
     saved_at: string;
+    [key: string]: unknown;
   };
   SAVED_MESSAGE_DELETE: {
     user_id: string;
     message_id: string;
+    [key: string]: unknown;
   };
   USER_DISABLED: {
     id: string;

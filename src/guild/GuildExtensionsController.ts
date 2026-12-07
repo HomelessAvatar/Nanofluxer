@@ -161,7 +161,7 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
   app.post('/guilds/:guild_id/emojis', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const guildId = ctx.req.param('guild_id');
-    assertGuildManager(db, guildId, user.id, PermissionBits.MANAGE_EMOJIS_AND_STICKERS);
+    assertGuildManager(db, guildId, user.id, PermissionBits.MANAGE_EXPRESSIONS);
     const body = await parseBody(ctx.req.text(), CreateEmojiSchema);
     const id = snowflakes.generateString();
     const animated = body.animated ? 1 : 0;
@@ -175,7 +175,7 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
     const user = ctx.get('user')!;
     const guildId = ctx.req.param('guild_id');
     const emojiId = ctx.req.param('emoji_id');
-    assertGuildManager(db, guildId, user.id, PermissionBits.MANAGE_EMOJIS_AND_STICKERS);
+    assertGuildManager(db, guildId, user.id, PermissionBits.MANAGE_EXPRESSIONS);
     const body = await parseBody(ctx.req.text(), PatchEmojiSchema, true);
     const row = db.sqlite
       .query('SELECT id, name, animated, available FROM guild_emojis WHERE id = ? AND guild_id = ?')
@@ -190,7 +190,7 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
     const user = ctx.get('user')!;
     const guildId = ctx.req.param('guild_id');
     const emojiId = ctx.req.param('emoji_id');
-    assertGuildManager(db, guildId, user.id, PermissionBits.MANAGE_EMOJIS_AND_STICKERS);
+    assertGuildManager(db, guildId, user.id, PermissionBits.MANAGE_EXPRESSIONS);
     const res = db.sqlite.query('DELETE FROM guild_emojis WHERE id = ? AND guild_id = ?').run(emojiId, guildId);
     if (res.changes === 0) throw new NotFoundError({ message: 'Emoji not found' });
     return ctx.body(null, 204);
@@ -199,7 +199,7 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
   app.post('/guilds/:guild_id/emojis/clone', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const guildId = ctx.req.param('guild_id');
-    assertGuildManager(db, guildId, user.id, PermissionBits.MANAGE_EMOJIS_AND_STICKERS);
+    assertGuildManager(db, guildId, user.id, PermissionBits.MANAGE_EXPRESSIONS);
     const body = await parseBody(ctx.req.text(), z.object({ emoji_id: z.string().min(1), name: z.string().min(2).max(32).optional() }));
     const src = db.sqlite.query('SELECT name, animated FROM guild_emojis WHERE id = ?').get(body.emoji_id) as { name: string; animated: number } | null;
     if (!src) throw new NotFoundError({ message: 'Source emoji not found' });
@@ -239,7 +239,7 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
   app.post('/guilds/:guild_id/stickers', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const guildId = ctx.req.param('guild_id');
-    assertGuildManager(db, guildId, user.id, PermissionBits.MANAGE_EMOJIS_AND_STICKERS);
+    assertGuildManager(db, guildId, user.id, PermissionBits.MANAGE_EXPRESSIONS);
     const body = await parseBody(ctx.req.text(), CreateStickerSchema);
     const id = snowflakes.generateString();
     const formatType = body.format_type ?? 1;
@@ -264,7 +264,7 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
     const user = ctx.get('user')!;
     const guildId = ctx.req.param('guild_id');
     const stickerId = ctx.req.param('sticker_id');
-    assertGuildManager(db, guildId, user.id, PermissionBits.MANAGE_EMOJIS_AND_STICKERS);
+    assertGuildManager(db, guildId, user.id, PermissionBits.MANAGE_EXPRESSIONS);
     const body = await parseBody(ctx.req.text(), PatchStickerSchema, true);
     const row = db.sqlite
       .query('SELECT id, guild_id, name, description, tags, format_type, available FROM guild_stickers WHERE id = ? AND guild_id = ?')
@@ -291,7 +291,7 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
     const user = ctx.get('user')!;
     const guildId = ctx.req.param('guild_id');
     const stickerId = ctx.req.param('sticker_id');
-    assertGuildManager(db, guildId, user.id, PermissionBits.MANAGE_EMOJIS_AND_STICKERS);
+    assertGuildManager(db, guildId, user.id, PermissionBits.MANAGE_EXPRESSIONS);
     const res = db.sqlite.query('DELETE FROM guild_stickers WHERE id = ? AND guild_id = ?').run(stickerId, guildId);
     if (res.changes === 0) throw new NotFoundError({ message: 'Sticker not found' });
     return ctx.body(null, 204);
@@ -300,7 +300,7 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
   app.post('/guilds/:guild_id/stickers/clone', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const guildId = ctx.req.param('guild_id');
-    assertGuildManager(db, guildId, user.id, PermissionBits.MANAGE_EMOJIS_AND_STICKERS);
+    assertGuildManager(db, guildId, user.id, PermissionBits.MANAGE_EXPRESSIONS);
     const body = await parseBody(ctx.req.text(), z.object({ sticker_id: z.string().min(1), name: z.string().min(2).max(32).optional() }));
     const src = db.sqlite.query('SELECT name, description, tags, format_type FROM guild_stickers WHERE id = ?').get(body.sticker_id) as {
       name: string;

@@ -3,7 +3,7 @@
 import type { AuthService, UserPartialResponse, UserRecord } from '../auth/AuthService';
 import type { AppConfig } from '../config/Config';
 import { APIErrorCodes } from '../core/Constants';
-import { BadRequestError, ConflictError, NotFoundError, ValidationError } from '../core/Errors';
+import { BadRequestError, NotFoundError } from '../core/Errors';
 import type { SnowflakeGenerator } from '../core/Snowflake';
 import type { AppDatabase } from '../db/Database';
 import type { EventBus } from '../runtime/EventBus';
@@ -43,16 +43,12 @@ export interface SocialServiceDeps {
 /** Manages friends/blocking relationships, pinned DMs, saved messages, mentions, and account helpers. */
 export class SocialService {
   private readonly db: AppDatabase;
-  private readonly config: AppConfig;
   private readonly authService: AuthService;
-  private readonly snowflakes: SnowflakeGenerator;
   private readonly bus?: EventBus;
 
   constructor(deps: SocialServiceDeps) {
     this.db = deps.db;
-    this.config = deps.config;
     this.authService = deps.authService;
-    this.snowflakes = deps.snowflakes;
     this.bus = deps.bus;
   }
 

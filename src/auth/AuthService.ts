@@ -169,6 +169,7 @@ export interface UserGuildSettingsResponse {
   channel_overrides: Record<string, unknown> | null;
   unread_badges: number | null;
   version: number;
+  [key: string]: unknown;
 }
 
 export interface UserProfileWireResponse {
