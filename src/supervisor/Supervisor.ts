@@ -62,7 +62,7 @@ export function generateCaddyfile(config: AppConfig, webappRoot = '/srv/fluxer_a
     `${siteAddress} {`,
     `  encode zstd gzip`,
     '',
-    `  @api path /.well-known/* /_health /v1/* /gateway* /auth/callback /admin* /media* /internal/*`,
+    `  @api path /.well-known/* /_health /v1/* /gateway* /auth/callback /auth/sso/callback /admin* /brand/* /media* /internal/*`,
     `  handle @api {`,
     `    reverse_proxy ${appUpstream}`,
     `  }`,

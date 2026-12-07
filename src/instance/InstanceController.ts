@@ -269,7 +269,6 @@ export function InstanceController(app: Hono<AppEnv>, deps: InstanceControllerDe
         rules: [
           {
             id: 'default',
-            filters: [],
             overrides: {
               max_screen_share_resolution: settings.max_screen_share_resolution,
               max_screen_share_frame_rate: settings.max_screen_share_frame_rate,

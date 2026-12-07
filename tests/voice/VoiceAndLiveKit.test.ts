@@ -963,8 +963,9 @@ describe('Voice, DM Calls & LiveKit Integration', () => {
     const alice = await registerUser(harness.baseUrl, 'stream_alice');
 
     const wk = (await (await fetch(`${harness.baseUrl}/.well-known/fluxer`)).json()) as {
-      limits: { rules: Array<{ overrides: Record<string, number> }> };
+      limits: { rules: Array<{ filters?: unknown; overrides: Record<string, number> }> };
     };
+    expect(wk.limits.rules[0]?.filters).toBeUndefined();
     expect(wk.limits.rules[0]?.overrides.max_screen_share_resolution).toBe(2160);
     expect(wk.limits.rules[0]?.overrides.max_screen_share_frame_rate).toBe(120);
     expect(wk.limits.rules[0]?.overrides.max_screen_share_bitrate).toBe(50_000_000);

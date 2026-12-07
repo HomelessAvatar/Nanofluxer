@@ -4,7 +4,7 @@
 {$NANOFLUXER_DOMAIN:chat.example.com} {
 	encode zstd gzip
 
-	@api path /.well-known/* /_health /v1/* /gateway* /auth/callback /admin* /media* /internal/*
+	@api path /.well-known/* /_health /v1/* /gateway* /auth/callback /auth/sso/callback /admin* /brand/* /media* /internal/*
 	handle @api {
 		reverse_proxy 127.0.0.1:18080
 	}
