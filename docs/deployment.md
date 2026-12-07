@@ -39,9 +39,14 @@ Ready-to-use templates live in [`deploy/`](../deploy):
 
 ---
 
-## Option 3: Docker
+## Option 3: Docker & Docker Compose
 
-Build and run the multi-stage Alpine image from [`deploy/Dockerfile`](../deploy/Dockerfile):
+A ready-to-use multi-service template is provided in [`deploy/compose.yaml`](../deploy/compose.yaml), which runs:
+- `nanofluxer` (`ghcr.io/homelessavatar/nanofluxer:0.1.0`)
+- `livekit` (`livekit/livekit-server:latest` on `7881/tcp` + `7882/udp`)
+- `fluxer-app-sync` (one-shot init container copying the official `fluxer_app` static SPA from `ghcr.io/fluxerapp/fluxer-app-proxy:latest` into `./fluxer_app` for Caddy)
+
+Or build and run the standalone Alpine image from [`deploy/Dockerfile`](../deploy/Dockerfile):
 
 ```sh
 docker build -f deploy/Dockerfile -t nanofluxer:0.1.0 .

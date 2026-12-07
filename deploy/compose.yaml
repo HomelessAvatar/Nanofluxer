@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Example Docker Compose stack: Nanofluxer + LiveKit SFU + automatic fluxer_app SPA sync
+services:
+  nanofluxer:
+    image: ghcr.io/homelessavatar/nanofluxer:0.1.0
+    container_name: nanofluxer
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:18080:18080"
+    environment:
+      - TZ=UTC
+      - NANOFLUXER_HOST=0.0.0.0
+      - NANOFLUXER_PORT=18080
+      - NANOFLUXER_PUBLIC_URL=${NANOFLUXER_PUBLIC_URL:-https://chat.example.com}
+      - NANOFLUXER_TRUST_PROXY=true
+      - NANOFLUXER_DB_PATH=/var/lib/nanofluxer/nanofluxer.db
+      - NANOFLUXER_MEDIA_DIR=/var/lib/nanofluxer/media
+      - NANOFLUXER_VOICE_ENABLED=true
+      - NANOFLUXER_LIVEKIT_URL=${NANOFLUXER_LIVEKIT_URL:-wss://chat.example.com/livekit}
+      - NANOFLUXER_LIVEKIT_INTERNAL_URL=http://livekit:17880
+      - NANOFLUXER_LIVEKIT_API_KEY=${NANOFLUXER_LIVEKIT_API_KEY:-nanofluxer}
+      - NANOFLUXER_LIVEKIT_API_SECRET=${NANOFLUXER_LIVEKIT_API_SECRET:?Set NANOFLUXER_LIVEKIT_API_SECRET}
+      - NANOFLUXER_VOICE_TCP_PORT=7881
+      - NANOFLUXER_VOICE_UDP_PORT=7882
+      - NANOFLUXER_REGISTRATION_MODE=${NANOFLUXER_REGISTRATION_MODE:-invite_only}
+      - NANOFLUXER_ADMIN_WEB=${NANOFLUXER_ADMIN_WEB:-false}
+    volumes:
+      - ./data:/var/lib/nanofluxer
+    depends_on:
+      - livekit
+
+  livekit:
+    image: livekit/livekit-server:latest
+    container_name: nanofluxer-livekit
+    restart: unless-stopped
+    command: --config /etc/livekit.yaml
+    ports:
+      - "127.0.0.1:17880:17880"
+      - "7881:7881/tcp"
+      - "7882:7882/udp"
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+
+  fluxer-app-sync:
+    image: ghcr.io/fluxerapp/fluxer-app-proxy:latest
+    container_name: nanofluxer-spa-sync
+    restart: "no"
+    entrypoint: ["sh", "-c", "rm -rf /target/* && cp -a /srv/app/static/. /target/"]
+    volumes:
+      - ./fluxer_app:/target
