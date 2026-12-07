@@ -291,7 +291,7 @@ export function InstanceController(app: Hono<AppEnv>, deps: InstanceControllerDe
           wordmark_url: null,
           favicon_url: settings.favicon_url ?? `${publicUrl}/brand/favicon.png`,
           favicon_dark_url: settings.favicon_url ?? `${publicUrl}/brand/favicon.png`,
-          theme_color: settings.theme_color ?? '#4641D9',
+          theme_color: settings.theme_color ?? '#E11D48',
           status_page_url: null,
           status_page_instatus: false,
           status_page_incident_history_url: null,

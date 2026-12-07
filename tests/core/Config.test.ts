@@ -7,9 +7,9 @@ import { join } from 'node:path';
 import { loadConfig } from '../../src/config/Config';
 
 describe('Config', () => {
-  test('defaults to open/cli-friendly v0.3.4 settings with 7881/7882 LiveKit ports', () => {
+  test('defaults to open/cli-friendly v0.3.5 settings with 7881/7882 LiveKit ports', () => {
     const cfg = loadConfig({}, {});
-    expect(cfg.version).toBe('0.3.4');
+    expect(cfg.version).toBe('0.3.5');
     expect(cfg.email.driver).toBe('none');
     expect(cfg.admin.webEnabled).toBe(false);
     expect(cfg.registration.mode).toBe('open');

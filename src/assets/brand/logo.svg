@@ -1,13 +1,12 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 512 512">
   <defs>
-    <linearGradient id="nf-bg" x1="64" y1="64" x2="448" y2="448" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#4641D9"/>
-      <stop offset="100%" stop-color="#5865F2"/>
+    <linearGradient id="nf-ruby" x1="64" y1="64" x2="448" y2="448" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E11D48"/>
+      <stop offset="100%" stop-color="#BE123C"/>
     </linearGradient>
   </defs>
-  <circle cx="256" cy="256" r="240" fill="url(#nf-bg)"/>
-  <path d="M132 228c28-46 72-46 112 0s84 46 112 0" stroke="#FFFFFF" stroke-width="40" stroke-linecap="round"/>
-  <path d="M132 320c28-46 72-46 112 0s84 46 112 0" stroke="#FFFFFF" stroke-width="40" stroke-linecap="round"/>
-  <circle cx="324" cy="176" r="24" fill="#FFFFFF"/>
+  <rect x="32" y="32" width="448" height="448" rx="112" fill="url(#nf-ruby)"/>
+  <path d="M168 352V242c0-20 26-26 42-6l92 116h38V160h-48v104c0 20-26 26-42 6L158 160h-38v192h48Z" fill="#FFFFFF"/>
+  <circle cx="378" cy="158" r="18" fill="#FFFFFF"/>
 </svg>
