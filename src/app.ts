@@ -231,6 +231,8 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
       oidcService,
       store: deps.store,
       snowflakes: deps.snowflakes,
+      liveKitService,
+      attachmentService,
     });
   }
 

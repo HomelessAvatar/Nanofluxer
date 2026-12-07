@@ -630,3 +630,311 @@ describe('Admin Panel v2 API — Part 1 (System, Backup, Users, Guilds, Invites)
     expect(delMissing.status).toBe(404);
   });
 });
+
+describe('Admin Panel v2 API — Part 2 (Voice, Messages, Bans, Reports, System DM)', () => {
+  test('GET /admin/api/voice lists active voice states and DELETE /admin/api/voice/users/:user_id disconnects user', async () => {
+    const { app, db, store, bus } = createHarness();
+    const admin = await registerAdmin(app, db);
+    const alice = await registerUser(app, 'alice', 'alice@example.com');
+
+    // Create a guild and voice channel
+    const guildRes = await app.request('/v1/guilds', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Voice Guild' }),
+    });
+    expect(guildRes.status).toBe(200);
+    const guild = (await guildRes.json()) as { id: string };
+
+    const chanRes = await app.request(`/v1/guilds/${guild.id}/channels`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'lounge', type: 2 }),
+    });
+    expect(chanRes.status).toBe(200);
+    const voiceChannel = (await chanRes.json()) as { id: string; name: string };
+
+    // Populate active voice state in EphemeralStore
+    store.setVoiceState({
+      userId: alice.userId,
+      guildId: guild.id,
+      channelId: voiceChannel.id,
+      sessionId: 'sess-alice-1',
+      deaf: false,
+      mute: false,
+      selfDeaf: false,
+      selfMute: true,
+      selfStream: false,
+      selfVideo: false,
+      suppress: false,
+    });
+
+    const listRes = await app.request('/admin/api/voice', {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as {
+      voice_states: Array<{
+        user_id: string;
+        username: string;
+        channel_id: string;
+        channel_name: string;
+        guild_id: string | null;
+        guild_name: string | null;
+        dm_call: boolean;
+      }>;
+    };
+    expect(listBody.voice_states).toHaveLength(1);
+    expect(listBody.voice_states[0]?.user_id).toBe(alice.userId);
+    expect(listBody.voice_states[0]?.username).toBe('alice');
+    expect(listBody.voice_states[0]?.channel_name).toBe('lounge');
+    expect(listBody.voice_states[0]?.guild_name).toBe('Voice Guild');
+    expect(listBody.voice_states[0]?.dm_call).toBe(false);
+
+    const emitted: Array<{ channel_id: string | null; user_id: string }> = [];
+    const unsub = bus.on('VOICE_STATE_UPDATE', (payload) => {
+      emitted.push({ channel_id: payload.channel_id, user_id: payload.user_id });
+    });
+
+    const kickRes = await app.request(`/admin/api/voice/users/${alice.userId}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    unsub();
+    expect(kickRes.status).toBe(204);
+    expect(store.getUserVoiceState(alice.userId)).toBeUndefined();
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]).toEqual({ user_id: alice.userId, channel_id: null });
+
+    // Second kick -> 404
+    const kickMissing = await app.request(`/admin/api/voice/users/${alice.userId}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(kickMissing.status).toBe(404);
+  });
+
+  test('GET /admin/api/messages supports FTS5 search and DELETE /admin/api/messages/:id deletes and emits MESSAGE_DELETE', async () => {
+    const { app, db, bus } = createHarness();
+    const admin = await registerAdmin(app, db);
+
+    const guildRes = await app.request('/v1/guilds', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Msg Guild' }),
+    });
+    expect(guildRes.status).toBe(200);
+    const guild = (await guildRes.json()) as { id: string; channels?: Array<{ id: string }> };
+    const channelRow = db.sqlite
+      .query('SELECT id FROM channels WHERE guild_id = ? AND type = 0 LIMIT 1')
+      .get(guild.id) as { id: string };
+
+    const m1Res = await app.request(`/v1/channels/${channelRow.id}/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: 'hello quantum pineapple world' }),
+    });
+    expect(m1Res.status).toBe(200);
+    const m1 = (await m1Res.json()) as { id: string };
+
+    const m2Res = await app.request(`/v1/channels/${channelRow.id}/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: 'ordinary chat message' }),
+    });
+    expect(m2Res.status).toBe(200);
+
+    // Search via FTS5
+    const searchRes = await app.request('/admin/api/messages?q=pineapple', {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(searchRes.status).toBe(200);
+    const searchBody = (await searchRes.json()) as {
+      messages: Array<{ id: string; content: string; author_username: string; guild_name: string }>;
+    };
+    expect(searchBody.messages).toHaveLength(1);
+    expect(searchBody.messages[0]?.id).toBe(m1.id);
+    expect(searchBody.messages[0]?.author_username).toBe('adminuser');
+    expect(searchBody.messages[0]?.guild_name).toBe('Msg Guild');
+
+    // Delete message
+    const deletedEvents: Array<{ id: string; channel_id: string }> = [];
+    const unsub = bus.on('MESSAGE_DELETE', (payload) => {
+      deletedEvents.push({ id: payload.id, channel_id: payload.channel_id });
+    });
+
+    const delRes = await app.request(`/admin/api/messages/${m1.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    unsub();
+    expect(delRes.status).toBe(204);
+    expect(deletedEvents).toHaveLength(1);
+    expect(deletedEvents[0]).toEqual({ id: m1.id, channel_id: channelRow.id });
+
+    const delMissing = await app.request(`/admin/api/messages/${m1.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(delMissing.status).toBe(404);
+  });
+
+  test('GET /admin/api/bans lists bans and DELETE /admin/api/bans/:guild_id/:user_id unbans and emits GUILD_BAN_REMOVE', async () => {
+    const { app, db, bus } = createHarness();
+    const admin = await registerAdmin(app, db);
+    const bob = await registerUser(app, 'bob', 'bob@example.com');
+
+    const guildRes = await app.request('/v1/guilds', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Ban Guild' }),
+    });
+    const guild = (await guildRes.json()) as { id: string };
+
+    db.sqlite
+      .query('INSERT INTO guild_bans (guild_id, user_id, reason, banned_by) VALUES (?, ?, ?, ?)')
+      .run(guild.id, bob.userId, 'spamming', admin.userId);
+
+    const listRes = await app.request(`/admin/api/bans?guild_id=${guild.id}`, {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as {
+      bans: Array<{ guild_id: string; guild_name: string; user_id: string; username: string; reason: string }>;
+    };
+    expect(listBody.bans).toHaveLength(1);
+    expect(listBody.bans[0]?.username).toBe('bob');
+    expect(listBody.bans[0]?.guild_name).toBe('Ban Guild');
+    expect(listBody.bans[0]?.reason).toBe('spamming');
+
+    const unbanEvents: Array<{ guild_id: string; user_id: unknown }> = [];
+    const unsub = bus.on('GUILD_BAN_REMOVE', (payload) => {
+      unbanEvents.push({ guild_id: payload.guild_id, user_id: payload.user.id });
+    });
+
+    const unbanRes = await app.request(`/admin/api/bans/${guild.id}/${bob.userId}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    unsub();
+    expect(unbanRes.status).toBe(204);
+    expect(unbanEvents).toHaveLength(1);
+    expect(unbanEvents[0]).toEqual({ guild_id: guild.id, user_id: bob.userId });
+
+    const unbanMissing = await app.request(`/admin/api/bans/${guild.id}/${bob.userId}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(unbanMissing.status).toBe(404);
+  });
+
+  test('GET /admin/api/reports and PATCH /admin/api/reports/:id list, resolve, dismiss, and reopen reports', async () => {
+    const { app, db, snowflakes } = createHarness();
+    const admin = await registerAdmin(app, db);
+    const reporter = await registerUser(app, 'reporter', 'reporter@example.com');
+    const target = await registerUser(app, 'target', 'target@example.com');
+
+    const reportId = snowflakes.generateString();
+    db.sqlite
+      .query(
+        `INSERT INTO reports (id, reporter_id, target_type, target_id, reason, status)
+         VALUES (?, ?, 'user', ?, 'abusive behavior', 'open')`,
+      )
+      .run(reportId, reporter.userId, target.userId);
+
+    const listOpen = await app.request('/admin/api/reports?status=open', {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(listOpen.status).toBe(200);
+    const openBody = (await listOpen.json()) as {
+      reports: Array<{ id: string; reporter_username: string; status: string }>;
+    };
+    expect(openBody.reports).toHaveLength(1);
+    expect(openBody.reports[0]?.id).toBe(reportId);
+    expect(openBody.reports[0]?.reporter_username).toBe('reporter');
+
+    // Resolve
+    const resolveRes = await app.request(`/admin/api/reports/${reportId}`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'resolved', resolution_note: 'Warned user' }),
+    });
+    expect(resolveRes.status).toBe(200);
+    const resolved = (await resolveRes.json()) as {
+      status: string;
+      resolved_by: string | null;
+      resolution_note: string | null;
+      resolved_at: string | null;
+    };
+    expect(resolved.status).toBe('resolved');
+    expect(resolved.resolved_by).toBe(admin.userId);
+    expect(resolved.resolution_note).toBe('Warned user');
+    expect(resolved.resolved_at).not.toBeNull();
+
+    // Dismiss
+    const dismissRes = await app.request(`/admin/api/reports/${reportId}`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'dismissed', resolution_note: 'False alarm' }),
+    });
+    expect(dismissRes.status).toBe(200);
+    const dismissed = (await dismissRes.json()) as { status: string; resolved_at: string | null };
+    expect(dismissed.status).toBe('dismissed');
+    expect(dismissed.resolved_at).not.toBeNull();
+
+    // Reopen -> clears resolved_at and resolved_by
+    const reopenRes = await app.request(`/admin/api/reports/${reportId}`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'open' }),
+    });
+    expect(reopenRes.status).toBe(200);
+    const reopened = (await reopenRes.json()) as {
+      status: string;
+      resolved_by: string | null;
+      resolved_at: string | null;
+    };
+    expect(reopened.status).toBe('open');
+    expect(reopened.resolved_by).toBeNull();
+    expect(reopened.resolved_at).toBeNull();
+  });
+
+  test('POST /admin/api/system-dm sends single and broadcast DMs and emits MESSAGE_CREATE', async () => {
+    const { app, db, bus } = createHarness();
+    const admin = await registerAdmin(app, db);
+    const u1 = await registerUser(app, 'userone', 'u1@example.com');
+    await registerUser(app, 'usertwo', 'u2@example.com');
+
+    const events: Array<{ channel_id: string; content: string; guild_id: string | null }> = [];
+    const unsub = bus.on('MESSAGE_CREATE', (payload) => {
+      events.push({ channel_id: payload.channel_id, content: payload.content, guild_id: payload.guild_id });
+    });
+
+    // Single user DM
+    const singleRes = await app.request('/admin/api/system-dm', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user_id: u1.userId, content: 'Welcome to NanoFluxer!' }),
+    });
+    expect(singleRes.status).toBe(200);
+    const singleBody = (await singleRes.json()) as { sent_count: number; channel_ids: string[] };
+    expect(singleBody.sent_count).toBe(1);
+    expect(singleBody.channel_ids).toHaveLength(1);
+    expect(events).toHaveLength(1);
+    expect(events[0]?.content).toBe('Welcome to NanoFluxer!');
+    expect(events[0]?.guild_id).toBeNull();
+
+    // Broadcast DM (reuses u1's DM channel and creates u2's)
+    const broadcastRes = await app.request('/admin/api/system-dm', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ all: true, content: 'Scheduled maintenance tonight.' }),
+    });
+    unsub();
+    expect(broadcastRes.status).toBe(200);
+    const broadcastBody = (await broadcastRes.json()) as { sent_count: number; channel_ids: string[] };
+    expect(broadcastBody.sent_count).toBe(2);
+    expect(broadcastBody.channel_ids).toContain(singleBody.channel_ids[0]!);
+    expect(events).toHaveLength(3);
+  });
+});

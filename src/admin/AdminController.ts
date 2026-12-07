@@ -21,8 +21,11 @@ import { SnowflakeGenerator } from '../core/Snowflake';
 import type { AppDatabase } from '../db/Database';
 import { createEmailDriver } from '../email/EmailDriver';
 import type { GuildService } from '../guild/GuildService';
+import type { AttachmentService } from '../media/AttachmentService';
 import type { EphemeralStore } from '../runtime/EphemeralStore';
 import type { EventBus } from '../runtime/EventBus';
+import type { LiveKitService } from '../voice/LiveKitService';
+import { registerAdminModerationRoutes } from './AdminModerationRoutes';
 // @ts-expect-error Bun embeds .ts as text via import attribute for runtime browser transpilation
 import adminTs from './web/admin.ts' with { type: 'text' };
 import adminHtml from './web/index.html' with { type: 'text' };
@@ -35,6 +38,8 @@ export interface AdminControllerDeps {
   oidcService?: OidcService;
   store?: EphemeralStore;
   snowflakes?: SnowflakeGenerator;
+  liveKitService?: LiveKitService;
+  attachmentService?: AttachmentService;
 }
 
 const INVITE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
@@ -119,7 +124,7 @@ function generateInviteCode(length = 8): string {
   return out;
 }
 
-async function parseJsonBody<T extends z.ZodTypeAny>(ctx: Context, schema: T): Promise<z.infer<T>> {
+export async function parseJsonBody<T extends z.ZodTypeAny>(ctx: Context, schema: T): Promise<z.infer<T>> {
   let raw: unknown;
   try {
     raw = await ctx.req.json();
@@ -852,4 +857,6 @@ export function AdminController(app: Hono<AppEnv>, deps: AdminControllerDeps): v
     }
     return ctx.body(null, HttpStatus.NO_CONTENT);
   });
+
+  registerAdminModerationRoutes(app, deps, snowflakes);
 }
