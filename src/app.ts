@@ -228,6 +228,9 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
       db: deps.db,
       bus: deps.bus,
       guildService,
+      oidcService,
+      store: deps.store,
+      snowflakes: deps.snowflakes,
     });
   }
 

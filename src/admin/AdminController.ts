@@ -1,13 +1,27 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import type { Hono } from 'hono';
+import { createHash, randomBytes } from 'node:crypto';
+import { readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { Context, Hono } from 'hono';
 import { z } from 'zod';
 import { type AppEnv, requireInstanceAdmin } from '../auth/AuthMiddleware';
+import type { OidcService } from '../auth/OidcService';
 import type { AppConfig } from '../config/Config';
-import { APIErrorCodes, HttpStatus } from '../core/Constants';
-import { BadRequestError, NotFoundError, ValidationError } from '../core/Errors';
+import { APIErrorCodes, ChannelTypes, HttpStatus, InviteTypes } from '../core/Constants';
+import {
+  ApiError,
+  BadRequestError,
+  ConflictError,
+  NotFoundError,
+  ValidationError,
+} from '../core/Errors';
+import { SnowflakeGenerator } from '../core/Snowflake';
 import type { AppDatabase } from '../db/Database';
+import { createEmailDriver } from '../email/EmailDriver';
 import type { GuildService } from '../guild/GuildService';
+import type { EphemeralStore } from '../runtime/EphemeralStore';
 import type { EventBus } from '../runtime/EventBus';
 // @ts-expect-error Bun embeds .ts as text via import attribute for runtime browser transpilation
 import adminTs from './web/admin.ts' with { type: 'text' };
@@ -18,16 +32,40 @@ export interface AdminControllerDeps {
   db: AppDatabase;
   bus?: EventBus;
   guildService?: GuildService;
+  oidcService?: OidcService;
+  store?: EphemeralStore;
+  snowflakes?: SnowflakeGenerator;
 }
+
+const INVITE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+
+const EmailTestSchema = z.object({
+  to: z.string().trim().email(),
+});
+
+const CreateUserSchema = z.object({
+  username: z.string().trim().min(2).max(32),
+  email: z.string().trim().email(),
+  password: z.string().min(8).max(128),
+  is_instance_admin: z.boolean().optional().default(false),
+  email_verified: z.boolean().optional().default(true),
+});
 
 const UserPatchSchema = z
   .object({
     is_instance_admin: z.boolean().optional(),
     disabled: z.boolean().optional(),
+    email_verified: z.boolean().optional(),
+    password: z.string().min(8).max(128).optional(),
   })
-  .refine((data) => data.is_instance_admin !== undefined || data.disabled !== undefined, {
-    message: 'At least one of is_instance_admin or disabled must be provided',
-  });
+  .refine(
+    (data) =>
+      data.is_instance_admin !== undefined ||
+      data.disabled !== undefined ||
+      data.email_verified !== undefined ||
+      data.password !== undefined,
+    { message: 'At least one field must be provided' },
+  );
 
 const AuditLogQuerySchema = z.object({
   guild_id: z.string().regex(/^\d+$/).optional(),
@@ -35,9 +73,23 @@ const AuditLogQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(50),
 });
 
-const ListQuerySchema = z.object({
+const SearchListQuerySchema = z.object({
+  q: z.string().optional(),
   limit: z.coerce.number().int().min(1).max(100).default(50),
   offset: z.coerce.number().int().min(0).default(0),
+});
+
+const InviteListQuerySchema = z.object({
+  guild_id: z.string().regex(/^\d+$/).optional(),
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+  offset: z.coerce.number().int().min(0).default(0),
+});
+
+const CreateInviteSchema = z.object({
+  guild_id: z.string().regex(/^\d+$/),
+  channel_id: z.string().regex(/^\d+$/).optional(),
+  max_uses: z.coerce.number().int().min(0).max(10000).default(0),
+  max_age_seconds: z.coerce.number().int().min(0).max(604800).default(86400),
 });
 
 let cachedAdminJs: string | null = null;
@@ -49,23 +101,74 @@ function getCompiledAdminJs(): string {
   return cachedAdminJs;
 }
 
-function queryCount(db: AppDatabase, table: string): number {
-  const row = db.sqlite.query(`SELECT COUNT(*) AS count FROM ${table}`).get() as { count: number } | null;
+function queryCount(db: AppDatabase, sql: string): number {
+  const row = db.sqlite.query(sql).get() as { count: number } | null;
   return row?.count ?? 0;
+}
+
+function escapeLike(value: string): string {
+  return value.replace(/[\\%_]/g, '\\$&');
+}
+
+function generateInviteCode(length = 8): string {
+  const bytes = randomBytes(length);
+  let out = '';
+  for (let i = 0; i < length; i++) {
+    out += INVITE_ALPHABET[bytes[i]! % INVITE_ALPHABET.length];
+  }
+  return out;
+}
+
+async function parseJsonBody<T extends z.ZodTypeAny>(ctx: Context, schema: T): Promise<z.infer<T>> {
+  let raw: unknown;
+  try {
+    raw = await ctx.req.json();
+  } catch {
+    throw new BadRequestError({
+      code: APIErrorCodes.INVALID_FORM_BODY,
+      message: 'Invalid JSON request body',
+    });
+  }
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) {
+    throw ValidationError.fromZodError(parsed.error);
+  }
+  return parsed.data;
+}
+
+function mapUserRow(row: {
+  id: string;
+  username: string;
+  discriminator: string;
+  global_name: string | null;
+  email: string | null;
+  email_verified: number;
+  is_instance_admin: number;
+  is_bot: number;
+  disabled: number;
+  created_at: string;
+}) {
+  return {
+    id: row.id,
+    username: row.username,
+    discriminator: row.discriminator,
+    global_name: row.global_name,
+    email: row.email,
+    email_verified: Boolean(row.email_verified),
+    is_instance_admin: Boolean(row.is_instance_admin),
+    is_bot: Boolean(row.is_bot),
+    disabled: Boolean(row.disabled),
+    created_at: row.created_at,
+  };
 }
 
 /** Registers optional `/admin` SPA and `/admin/api/*` endpoints (mounted only when `admin.webEnabled === true`). */
 export function AdminController(app: Hono<AppEnv>, deps: AdminControllerDeps): void {
   const { config, db } = deps;
+  const snowflakes = deps.snowflakes ?? new SnowflakeGenerator({ workerId: 1 });
 
-  app.get('/admin', (ctx) => {
-    return ctx.html(adminHtml as unknown as string);
-  });
-
-  app.get('/admin/', (ctx) => {
-    return ctx.html(adminHtml as unknown as string);
-  });
-
+  app.get('/admin', (ctx) => ctx.html(adminHtml as unknown as string));
+  app.get('/admin/', (ctx) => ctx.html(adminHtml as unknown as string));
   app.get('/admin/admin.js', (ctx) => {
     return ctx.body(getCompiledAdminJs(), 200, {
       'Content-Type': 'application/javascript; charset=utf-8',
@@ -74,6 +177,8 @@ export function AdminController(app: Hono<AppEnv>, deps: AdminControllerDeps): v
   });
 
   app.use('/admin/api/*', requireInstanceAdmin);
+
+  // ======================== SYSTEM & DIAGNOSTICS ========================
 
   app.get('/admin/api/status', (ctx) => {
     return ctx.json({
@@ -104,14 +209,115 @@ export function AdminController(app: Hono<AppEnv>, deps: AdminControllerDeps): v
         tcpPort: config.voice.tcpPort,
         udpPort: config.voice.udpPort,
       },
+      media: {
+        dataDir: config.media.dataDir,
+        maxFileSizeBytes: config.media.maxFileSizeBytes,
+        signedReadUrls: config.media.signedReadUrls,
+        readUrlTtlSeconds: config.media.readUrlTtlSeconds,
+        uploadUrlTtlSeconds: config.media.uploadUrlTtlSeconds,
+        publicCaddyServe: config.media.publicCaddyServe,
+      },
+      push: {
+        enabled: config.push.enabled,
+      },
       counts: {
-        users: queryCount(db, 'users'),
-        guilds: queryCount(db, 'guilds'),
-        channels: queryCount(db, 'channels'),
-        messages: queryCount(db, 'messages'),
+        users: queryCount(db, 'SELECT COUNT(*) AS count FROM users'),
+        guilds: queryCount(db, 'SELECT COUNT(*) AS count FROM guilds'),
+        channels: queryCount(db, 'SELECT COUNT(*) AS count FROM channels'),
+        messages: queryCount(db, 'SELECT COUNT(*) AS count FROM messages'),
+        active_sessions: queryCount(
+          db,
+          "SELECT COUNT(*) AS count FROM sessions WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > datetime('now'))",
+        ),
+        open_reports: queryCount(db, "SELECT COUNT(*) AS count FROM reports WHERE status = 'open'"),
+        active_voice_users: deps.store ? deps.store.getAllVoiceStates().length : 0,
       },
     });
   });
+
+  app.post('/admin/api/setup-token', (ctx) => {
+    const token = `nf_setup_${randomBytes(24).toString('hex')}`;
+    const tokenHash = createHash('sha256').update(token).digest('hex');
+    const createdAt = new Date().toISOString();
+    db.writeTransaction(() => {
+      db.sqlite
+        .query(
+          `INSERT INTO instance_config (key, value, updated_at) VALUES (?, ?, datetime('now'))
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
+        )
+        .run('admin.setup_token_hash', tokenHash);
+    });
+    return ctx.json({ token, created_at: createdAt });
+  });
+
+  app.post('/admin/api/oidc/test', async (ctx) => {
+    if (!config.oidc.enabled) {
+      throw new BadRequestError({
+        code: APIErrorCodes.BAD_REQUEST,
+        message: 'OIDC is not enabled in configuration',
+      });
+    }
+    if (!deps.oidcService) {
+      throw new BadRequestError({
+        code: APIErrorCodes.BAD_REQUEST,
+        message: 'OIDC service is unavailable',
+      });
+    }
+    try {
+      const metadata = await deps.oidcService.discover(config.oidc.issuerUrl);
+      return ctx.json({
+        ok: true,
+        issuer: metadata.issuer,
+        authorization_endpoint: metadata.authorization_endpoint,
+        jwks_uri: metadata.jwks_uri ?? null,
+      });
+    } catch (error) {
+      throw new ApiError({
+        status: HttpStatus.BAD_GATEWAY,
+        code: APIErrorCodes.BAD_GATEWAY,
+        message: error instanceof Error ? error.message : 'OIDC discovery failed',
+      });
+    }
+  });
+
+  app.post('/admin/api/email/test', async (ctx) => {
+    const body = await parseJsonBody(ctx, EmailTestSchema);
+    if (config.email.driver === 'none') {
+      throw new BadRequestError({
+        code: APIErrorCodes.BAD_REQUEST,
+        message: 'Email driver is set to none',
+      });
+    }
+    const driver = createEmailDriver(config);
+    await driver.send({
+      to: body.to,
+      subject: 'Nanofluxer Test Email',
+      text: 'This is a test email from the Nanofluxer Admin Panel.',
+    });
+    return ctx.json({ ok: true, driver: config.email.driver });
+  });
+
+  app.get('/admin/api/backup', () => {
+    const ts = new Date().toISOString().replace(/[:.]/g, '-');
+    const tmpPath = join(tmpdir(), `nanofluxer-backup-${Date.now()}-${randomBytes(4).toString('hex')}.db`);
+    let bytes: Uint8Array;
+    try {
+      db.sqlite.query('VACUUM INTO ?').run(tmpPath);
+      bytes = readFileSync(tmpPath);
+    } finally {
+      rmSync(tmpPath, { force: true });
+    }
+    return new Response(new Uint8Array(bytes), {
+      status: HttpStatus.OK,
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'Content-Disposition': `attachment; filename="nanofluxer-backup-${ts}.db"`,
+        'Cache-Control': 'no-store',
+      },
+    });
+  });
+
+  // ======================== AUDIT LOGS ========================
 
   app.get('/admin/api/audit-logs', (ctx) => {
     const parsed = AuditLogQuerySchema.safeParse(ctx.req.query());
@@ -173,20 +379,34 @@ export function AdminController(app: Hono<AppEnv>, deps: AdminControllerDeps): v
     return ctx.json({ audit_log_entries: entries });
   });
 
+  // ======================== USERS ========================
+
   app.get('/admin/api/users', (ctx) => {
-    const parsed = ListQuerySchema.safeParse(ctx.req.query());
+    const parsed = SearchListQuerySchema.safeParse(ctx.req.query());
     if (!parsed.success) {
       throw ValidationError.fromZodError(parsed.error);
     }
+
+    const q = parsed.data.q?.trim();
+    const params: Array<string | number> = [];
+    let whereClause = '';
+    if (q) {
+      const pattern = `%${escapeLike(q.toLowerCase())}%`;
+      whereClause =
+        "WHERE LOWER(id) LIKE ? ESCAPE '\\' OR LOWER(username) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(email, '')) LIKE ? ESCAPE '\\'";
+      params.push(pattern, pattern, pattern);
+    }
+    params.push(parsed.data.limit, parsed.data.offset);
 
     const rows = db.sqlite
       .query(
         `SELECT id, username, discriminator, global_name, email, email_verified, is_instance_admin, is_bot, disabled, created_at
          FROM users
+         ${whereClause}
          ORDER BY created_at DESC
          LIMIT ? OFFSET ?`,
       )
-      .all(parsed.data.limit, parsed.data.offset) as Array<{
+      .all(...params) as Array<{
       id: string;
       username: string;
       discriminator: string;
@@ -199,69 +419,154 @@ export function AdminController(app: Hono<AppEnv>, deps: AdminControllerDeps): v
       created_at: string;
     }>;
 
+    return ctx.json({ users: rows.map(mapUserRow) });
+  });
+
+  app.post('/admin/api/users', async (ctx) => {
+    const body = await parseJsonBody(ctx, CreateUserSchema);
+    const email = body.email.toLowerCase();
+    const passwordHash = await Bun.password.hash(body.password, { algorithm: 'argon2id' });
+    const userId = snowflakes.generateString();
+    const nowIso = new Date().toISOString();
+
+    db.writeTransaction(() => {
+      const existingEmail = db.sqlite.query('SELECT id FROM users WHERE LOWER(email) = ?').get(email);
+      if (existingEmail) {
+        throw new ConflictError({ code: APIErrorCodes.CONFLICT, message: 'Email is already in use' });
+      }
+      const existingUsername = db.sqlite
+        .query("SELECT id FROM users WHERE LOWER(username) = ? AND discriminator = '0000'")
+        .get(body.username.toLowerCase());
+      if (existingUsername) {
+        throw new ConflictError({ code: APIErrorCodes.CONFLICT, message: 'Username is already taken' });
+      }
+      db.sqlite
+        .query(
+          `INSERT INTO users (
+            id, username, discriminator, email, email_verified, password_hash,
+            is_instance_admin, created_at, updated_at
+          ) VALUES (?, ?, '0000', ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          userId,
+          body.username,
+          email,
+          body.email_verified ? 1 : 0,
+          passwordHash,
+          body.is_instance_admin ? 1 : 0,
+          nowIso,
+          nowIso,
+        );
+    });
+
+    const row = db.sqlite
+      .query(
+        `SELECT id, username, discriminator, global_name, email, email_verified, is_instance_admin, is_bot, disabled, created_at
+         FROM users WHERE id = ?`,
+      )
+      .get(userId) as Parameters<typeof mapUserRow>[0];
+
+    return ctx.json(mapUserRow(row), HttpStatus.CREATED);
+  });
+
+  app.get('/admin/api/users/:id', (ctx) => {
+    const userId = ctx.req.param('id');
+    const row = db.sqlite
+      .query(
+        `SELECT id, username, discriminator, global_name, email, email_verified, is_instance_admin, is_bot, disabled, created_at
+         FROM users WHERE id = ?`,
+      )
+      .get(userId) as Parameters<typeof mapUserRow>[0] | null;
+
+    if (!row) {
+      throw new NotFoundError({ code: APIErrorCodes.NOT_FOUND, message: 'User not found' });
+    }
+
+    const oidcLinks = db.sqlite
+      .query('SELECT id, issuer, subject, email, created_at FROM user_oidc_links WHERE user_id = ?')
+      .all(userId);
+    const sessions = db.sqlite
+      .query(
+        `SELECT id, user_agent, ip_address, expires_at, created_at, last_used_at
+         FROM sessions WHERE user_id = ? AND revoked_at IS NULL ORDER BY created_at DESC`,
+      )
+      .all(userId);
+    const guilds = db.sqlite
+      .query(
+        `SELECT g.id, g.name, g.owner_id, gm.nick, gm.joined_at
+         FROM guild_members gm
+         JOIN guilds g ON g.id = gm.guild_id
+         WHERE gm.user_id = ?
+         ORDER BY gm.joined_at DESC`,
+      )
+      .all(userId);
+
     return ctx.json({
-      users: rows.map((row) => ({
-        id: row.id,
-        username: row.username,
-        discriminator: row.discriminator,
-        global_name: row.global_name,
-        email: row.email,
-        email_verified: Boolean(row.email_verified),
-        is_instance_admin: Boolean(row.is_instance_admin),
-        is_bot: Boolean(row.is_bot),
-        disabled: Boolean(row.disabled),
-        created_at: row.created_at,
-      })),
+      user: mapUserRow(row),
+      oidc_links: oidcLinks,
+      sessions,
+      guilds,
     });
   });
 
   app.patch('/admin/api/users/:id', async (ctx) => {
     const targetId = ctx.req.param('id');
     const actor = ctx.get('user')!;
+    const body = await parseJsonBody(ctx, UserPatchSchema);
 
-    let raw: unknown;
-    try {
-      raw = await ctx.req.json();
-    } catch {
-      throw new BadRequestError({
-        code: APIErrorCodes.INVALID_FORM_BODY,
-        message: 'Invalid JSON request body',
-      });
-    }
-
-    const parsed = UserPatchSchema.safeParse(raw);
-    if (!parsed.success) {
-      throw ValidationError.fromZodError(parsed.error);
-    }
-
-    if (targetId === actor.id && parsed.data.disabled === true) {
+    if (targetId === actor.id && body.disabled === true) {
       throw new BadRequestError({
         code: APIErrorCodes.BAD_REQUEST,
         message: 'Cannot disable your own administrator account',
       });
     }
+    if (targetId === actor.id && body.is_instance_admin === false) {
+      throw new BadRequestError({
+        code: APIErrorCodes.BAD_REQUEST,
+        message: 'Cannot demote your own administrator account',
+      });
+    }
 
     const existing = db.sqlite
-      .query('SELECT id, is_instance_admin, disabled FROM users WHERE id = ?')
-      .get(targetId) as { id: string; is_instance_admin: number; disabled: number } | null;
+      .query('SELECT id, is_instance_admin, disabled, email_verified FROM users WHERE id = ?')
+      .get(targetId) as {
+      id: string;
+      is_instance_admin: number;
+      disabled: number;
+      email_verified: number;
+    } | null;
 
     if (!existing) {
       throw new NotFoundError({ code: APIErrorCodes.NOT_FOUND, message: 'User not found' });
     }
 
     const nextAdmin =
-      parsed.data.is_instance_admin !== undefined
-        ? parsed.data.is_instance_admin
-          ? 1
-          : 0
-        : existing.is_instance_admin;
-    const nextDisabled =
-      parsed.data.disabled !== undefined ? (parsed.data.disabled ? 1 : 0) : existing.disabled;
+      body.is_instance_admin !== undefined ? (body.is_instance_admin ? 1 : 0) : existing.is_instance_admin;
+    const nextDisabled = body.disabled !== undefined ? (body.disabled ? 1 : 0) : existing.disabled;
+    const nextEmailVerified =
+      body.email_verified !== undefined ? (body.email_verified ? 1 : 0) : existing.email_verified;
+    const newPasswordHash =
+      body.password !== undefined ? await Bun.password.hash(body.password, { algorithm: 'argon2id' }) : null;
 
     db.writeTransaction(() => {
-      db.sqlite
-        .query("UPDATE users SET is_instance_admin = ?, disabled = ?, updated_at = datetime('now') WHERE id = ?")
-        .run(nextAdmin, nextDisabled, targetId);
+      if (newPasswordHash !== null) {
+        db.sqlite
+          .query(
+            `UPDATE users
+             SET is_instance_admin = ?, disabled = ?, email_verified = ?, password_hash = ?, updated_at = datetime('now')
+             WHERE id = ?`,
+          )
+          .run(nextAdmin, nextDisabled, nextEmailVerified, newPasswordHash, targetId);
+      } else {
+        db.sqlite
+          .query(
+            `UPDATE users
+             SET is_instance_admin = ?, disabled = ?, email_verified = ?, updated_at = datetime('now')
+             WHERE id = ?`,
+          )
+          .run(nextAdmin, nextDisabled, nextEmailVerified, targetId);
+      }
+
       if (nextDisabled === 1) {
         db.sqlite
           .query("UPDATE sessions SET revoked_at = datetime('now') WHERE user_id = ? AND revoked_at IS NULL")
@@ -277,33 +582,152 @@ export function AdminController(app: Hono<AppEnv>, deps: AdminControllerDeps): v
       id: targetId,
       is_instance_admin: Boolean(nextAdmin),
       disabled: Boolean(nextDisabled),
+      email_verified: Boolean(nextEmailVerified),
     });
   });
 
+  app.delete('/admin/api/users/:id/sessions/:session_id', (ctx) => {
+    const userId = ctx.req.param('id');
+    const sessionId = ctx.req.param('session_id');
+    const result = db.sqlite
+      .query("UPDATE sessions SET revoked_at = datetime('now') WHERE id = ? AND user_id = ?")
+      .run(sessionId, userId);
+    if (result.changes === 0) {
+      throw new NotFoundError({ code: APIErrorCodes.NOT_FOUND, message: 'Session not found' });
+    }
+    return ctx.body(null, HttpStatus.NO_CONTENT);
+  });
+
+  app.delete('/admin/api/users/:id', (ctx) => {
+    const targetId = ctx.req.param('id');
+    const actor = ctx.get('user')!;
+    if (targetId === actor.id) {
+      throw new BadRequestError({
+        code: APIErrorCodes.BAD_REQUEST,
+        message: 'Cannot delete your own administrator account',
+      });
+    }
+
+    const existing = db.sqlite.query('SELECT id FROM users WHERE id = ?').get(targetId) as { id: string } | null;
+    if (!existing) {
+      throw new NotFoundError({ code: APIErrorCodes.NOT_FOUND, message: 'User not found' });
+    }
+
+    const ownedGuild = db.sqlite
+      .query('SELECT id FROM guilds WHERE owner_id = ? LIMIT 1')
+      .get(targetId) as { id: string } | null;
+    if (ownedGuild) {
+      throw new ConflictError({
+        code: APIErrorCodes.USER_OWNS_GUILDS,
+        message: 'User owns one or more guilds; delete or transfer those guilds first',
+      });
+    }
+
+    db.writeTransaction(() => {
+      db.sqlite
+        .query("UPDATE sessions SET revoked_at = datetime('now') WHERE user_id = ? AND revoked_at IS NULL")
+        .run(targetId);
+      db.sqlite.query('DELETE FROM users WHERE id = ?').run(targetId);
+    });
+
+    deps.bus?.emit('USER_DISABLED', { id: targetId });
+    return ctx.body(null, HttpStatus.NO_CONTENT);
+  });
+
+  // ======================== GUILDS ========================
+
   app.get('/admin/api/guilds', (ctx) => {
-    const parsed = ListQuerySchema.safeParse(ctx.req.query());
+    const parsed = SearchListQuerySchema.safeParse(ctx.req.query());
     if (!parsed.success) {
       throw ValidationError.fromZodError(parsed.error);
     }
 
+    const q = parsed.data.q?.trim();
+    const params: Array<string | number> = [];
+    let whereClause = '';
+    if (q) {
+      const pattern = `%${escapeLike(q.toLowerCase())}%`;
+      whereClause = "WHERE LOWER(g.id) LIKE ? ESCAPE '\\' OR LOWER(g.name) LIKE ? ESCAPE '\\'";
+      params.push(pattern, pattern);
+    }
+    params.push(parsed.data.limit, parsed.data.offset);
+
     const rows = db.sqlite
       .query(
-        `SELECT g.id, g.name, g.owner_id, g.created_at, COUNT(gm.user_id) AS member_count
+        `SELECT g.id, g.name, g.owner_id, g.created_at,
+                (SELECT COUNT(*) FROM guild_members gm WHERE gm.guild_id = g.id) AS member_count,
+                (SELECT COUNT(*) FROM channels c WHERE c.guild_id = g.id) AS channel_count
          FROM guilds g
-         LEFT JOIN guild_members gm ON gm.guild_id = g.id
-         GROUP BY g.id
+         ${whereClause}
          ORDER BY g.created_at DESC
          LIMIT ? OFFSET ?`,
       )
-      .all(parsed.data.limit, parsed.data.offset) as Array<{
+      .all(...params) as Array<{
       id: string;
       name: string;
       owner_id: string;
       created_at: string;
       member_count: number;
+      channel_count: number;
     }>;
 
     return ctx.json({ guilds: rows });
+  });
+
+  app.get('/admin/api/guilds/:id', (ctx) => {
+    const guildId = ctx.req.param('id');
+    const guild = db.sqlite.query('SELECT * FROM guilds WHERE id = ?').get(guildId) as Record<string, unknown> | null;
+    if (!guild) {
+      throw new NotFoundError({ code: APIErrorCodes.NOT_FOUND, message: 'Guild not found' });
+    }
+
+    const channels = db.sqlite
+      .query(
+        'SELECT id, type, name, parent_id, position, nsfw, created_at FROM channels WHERE guild_id = ? ORDER BY position ASC, id ASC',
+      )
+      .all(guildId);
+    const roles = db.sqlite
+      .query(
+        'SELECT id, name, color, permissions, position, hoist, mentionable FROM roles WHERE guild_id = ? ORDER BY position ASC, id ASC',
+      )
+      .all(guildId);
+    const members = db.sqlite
+      .query(
+        `SELECT gm.user_id, u.username, u.discriminator, u.global_name, gm.nick, gm.joined_at
+         FROM guild_members gm
+         JOIN users u ON u.id = gm.user_id
+         WHERE gm.guild_id = ?
+         ORDER BY gm.joined_at ASC
+         LIMIT 50`,
+      )
+      .all(guildId);
+    const invites = db.sqlite
+      .query(
+        'SELECT code, channel_id, inviter_id, max_uses, uses, max_age, expires_at, created_at FROM invites WHERE guild_id = ? ORDER BY created_at DESC',
+      )
+      .all(guildId);
+    const bans = db.sqlite
+      .query(
+        `SELECT gb.user_id, u.username, gb.reason, gb.banned_by, gb.created_at
+         FROM guild_bans gb
+         JOIN users u ON u.id = gb.user_id
+         WHERE gb.guild_id = ?
+         ORDER BY gb.created_at DESC`,
+      )
+      .all(guildId);
+    const messageCountRow = db.sqlite
+      .query('SELECT COUNT(*) AS count FROM messages WHERE guild_id = ?')
+      .get(guildId) as { count: number } | null;
+
+    return ctx.json({
+      guild,
+      channels,
+      roles,
+      members,
+      invites,
+      bans,
+      message_count: messageCountRow?.count ?? 0,
+    });
   });
 
   app.delete('/admin/api/guilds/:id', async (ctx) => {
@@ -320,6 +744,112 @@ export function AdminController(app: Hono<AppEnv>, deps: AdminControllerDeps): v
       throw new NotFoundError({ code: APIErrorCodes.NOT_FOUND, message: 'Guild not found' });
     }
     deps.bus?.emit('GUILD_DELETE', { id: guildId });
+    return ctx.body(null, HttpStatus.NO_CONTENT);
+  });
+
+  // ======================== INVITES ========================
+
+  app.get('/admin/api/invites', (ctx) => {
+    const parsed = InviteListQuerySchema.safeParse(ctx.req.query());
+    if (!parsed.success) {
+      throw ValidationError.fromZodError(parsed.error);
+    }
+
+    const params: Array<string | number> = [];
+    let whereClause = '';
+    if (parsed.data.guild_id) {
+      whereClause = 'WHERE i.guild_id = ?';
+      params.push(parsed.data.guild_id);
+    }
+    params.push(parsed.data.limit, parsed.data.offset);
+
+    const rows = db.sqlite
+      .query(
+        `SELECT i.code, i.type, i.guild_id, g.name AS guild_name, i.channel_id,
+                i.inviter_id, u.username AS inviter_username, i.max_uses, i.uses,
+                i.max_age, i.temporary, i.expires_at, i.created_at
+         FROM invites i
+         LEFT JOIN guilds g ON g.id = i.guild_id
+         LEFT JOIN users u ON u.id = i.inviter_id
+         ${whereClause}
+         ORDER BY i.created_at DESC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(...params);
+
+    return ctx.json({ invites: rows });
+  });
+
+  app.post('/admin/api/invites', async (ctx) => {
+    const actor = ctx.get('user')!;
+    const body = await parseJsonBody(ctx, CreateInviteSchema);
+
+    const guild = db.sqlite.query('SELECT id FROM guilds WHERE id = ?').get(body.guild_id) as { id: string } | null;
+    if (!guild) {
+      throw new NotFoundError({ code: APIErrorCodes.NOT_FOUND, message: 'Guild not found' });
+    }
+
+    let channelId = body.channel_id;
+    if (channelId) {
+      const ch = db.sqlite
+        .query('SELECT id, type FROM channels WHERE id = ? AND guild_id = ?')
+        .get(channelId, body.guild_id) as { id: string; type: number } | null;
+      if (!ch) {
+        throw new NotFoundError({ code: APIErrorCodes.NOT_FOUND, message: 'Channel not found in guild' });
+      }
+      if (ch.type === ChannelTypes.GUILD_CATEGORY) {
+        throw new BadRequestError({
+          code: APIErrorCodes.INVALID_CHANNEL_TYPE,
+          message: 'Cannot create invite for a category channel',
+        });
+      }
+    } else {
+      const ch = db.sqlite
+        .query(
+          'SELECT id FROM channels WHERE guild_id = ? AND type != ? ORDER BY position ASC, id ASC LIMIT 1',
+        )
+        .get(body.guild_id, ChannelTypes.GUILD_CATEGORY) as { id: string } | null;
+      if (!ch) {
+        throw new BadRequestError({
+          code: APIErrorCodes.BAD_REQUEST,
+          message: 'Guild has no eligible channel for an invite',
+        });
+      }
+      channelId = ch.id;
+    }
+
+    const code = generateInviteCode();
+    const now = Date.now();
+    const createdAt = new Date(now).toISOString();
+    const expiresAt = body.max_age_seconds > 0 ? new Date(now + body.max_age_seconds * 1000).toISOString() : null;
+
+    db.sqlite
+      .query(
+        `INSERT INTO invites (code, type, guild_id, channel_id, inviter_id, max_uses, uses, max_age, temporary, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?)`,
+      )
+      .run(
+        code,
+        InviteTypes.GUILD,
+        body.guild_id,
+        channelId,
+        actor.id,
+        body.max_uses,
+        body.max_age_seconds,
+        expiresAt,
+        createdAt,
+      );
+
+    const row = db.sqlite.query('SELECT * FROM invites WHERE code = ?').get(code) as Record<string, unknown>;
+    return ctx.json(row, HttpStatus.CREATED);
+  });
+
+  app.delete('/admin/api/invites/:code', (ctx) => {
+    const code = ctx.req.param('code');
+    const result = db.sqlite.query('DELETE FROM invites WHERE code = ?').run(code);
+    if (result.changes === 0) {
+      throw new NotFoundError({ code: APIErrorCodes.NOT_FOUND, message: 'Invite not found' });
+    }
     return ctx.body(null, HttpStatus.NO_CONTENT);
   });
 }

@@ -1,0 +1,632 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+import { Database } from 'bun:sqlite';
+import { afterEach, describe, expect, test } from 'bun:test';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createHttpApp } from '../../src/app';
+import { OidcService } from '../../src/auth/OidcService';
+import { loadConfig, type ConfigOverrides } from '../../src/config/Config';
+import { SnowflakeGenerator } from '../../src/core/Snowflake';
+import { openDatabase, type AppDatabase } from '../../src/db/Database';
+import { EphemeralStore } from '../../src/runtime/EphemeralStore';
+import { EventBus } from '../../src/runtime/EventBus';
+
+interface TestHarness {
+  db: AppDatabase;
+  store: EphemeralStore;
+  bus: EventBus;
+  snowflakes: SnowflakeGenerator;
+  app: ReturnType<typeof createHttpApp>;
+}
+
+const harnesses: TestHarness[] = [];
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix = 'nanofluxer-admin-v2-'): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function createHarness(
+  overrides: ConfigOverrides = {},
+  extraDeps: { oidcService?: OidcService } = {},
+): TestHarness {
+  const config = loadConfig({
+    server: { publicUrl: 'https://chat.example.com' },
+    admin: { webEnabled: true, cliOnly: false },
+    ...overrides,
+  });
+  const db = openDatabase(':memory:');
+  const snowflakes = new SnowflakeGenerator({ workerId: 1 });
+  const store = new EphemeralStore({ cleanupIntervalMs: 0 });
+  const bus = new EventBus();
+  const app = createHttpApp({
+    config,
+    db,
+    snowflakes,
+    store,
+    bus,
+    oidcService: extraDeps.oidcService,
+  });
+  const harness = { db, store, bus, snowflakes, app };
+  harnesses.push(harness);
+  return harness;
+}
+
+async function registerAdmin(
+  app: ReturnType<typeof createHttpApp>,
+  db: AppDatabase,
+  username = 'adminuser',
+  email = 'admin@example.com',
+  password = 'CorrectHorseBatteryStaple123!',
+): Promise<{ token: string; userId: string }> {
+  const res = await app.request('/v1/auth/register', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      username,
+      email,
+      password,
+      date_of_birth: '1995-05-15',
+    }),
+  });
+  expect(res.status).toBe(200);
+  const body = (await res.json()) as { token: string; user_id: string };
+  db.sqlite.query('UPDATE users SET is_instance_admin = 1 WHERE id = ?').run(body.user_id);
+  return { token: body.token, userId: body.user_id };
+}
+
+async function registerUser(
+  app: ReturnType<typeof createHttpApp>,
+  username: string,
+  email: string,
+  password = 'CorrectHorseBatteryStaple123!',
+): Promise<{ token: string; userId: string }> {
+  const res = await app.request('/v1/auth/register', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      username,
+      email,
+      password,
+      date_of_birth: '1995-05-15',
+    }),
+  });
+  expect(res.status).toBe(200);
+  const body = (await res.json()) as { token: string; user_id: string };
+  return { token: body.token, userId: body.user_id };
+}
+
+afterEach(() => {
+  while (harnesses.length > 0) {
+    const h = harnesses.pop()!;
+    h.store.dispose();
+    h.db.close();
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('Admin Panel v2 API — Part 1 (System, Backup, Users, Guilds, Invites)', () => {
+  test('--cli-only (admin.webEnabled = false) returns 404 on all new /admin/api/* routes', async () => {
+    const { app } = createHarness({ admin: { webEnabled: false, cliOnly: true } });
+
+    const routes: Array<[string, string]> = [
+      ['GET', '/admin/api/status'],
+      ['POST', '/admin/api/setup-token'],
+      ['POST', '/admin/api/oidc/test'],
+      ['POST', '/admin/api/email/test'],
+      ['GET', '/admin/api/backup'],
+      ['GET', '/admin/api/users'],
+      ['POST', '/admin/api/users'],
+      ['GET', '/admin/api/users/123'],
+      ['GET', '/admin/api/guilds/123'],
+      ['GET', '/admin/api/invites'],
+      ['POST', '/admin/api/invites'],
+      ['DELETE', '/admin/api/invites/abc'],
+    ];
+
+    for (const [method, path] of routes) {
+      const res = await app.request(path, { method });
+      expect(res.status).toBe(404);
+    }
+  });
+
+  test('auth guard rejects unauthenticated (401) and non-admin (403)', async () => {
+    const { app } = createHarness();
+    const regular = await registerUser(app, 'regular', 'regular@example.com');
+
+    expect((await app.request('/admin/api/setup-token', { method: 'POST' })).status).toBe(401);
+    expect(
+      (
+        await app.request('/admin/api/setup-token', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${regular.token}` },
+        })
+      ).status,
+    ).toBe(403);
+  });
+
+  test('GET /admin/api/status returns sanitized config and full counts', async () => {
+    const { app, db, store, snowflakes } = createHarness({
+      media: { signingSecret: 'super-secret-media-key' },
+      push: { enabled: true, vapidPrivateKey: 'super-secret-vapid' },
+    });
+    const admin = await registerAdmin(app, db);
+    const regular = await registerUser(app, 'alice', 'alice@example.com');
+
+    // Create a guild, channel, message, open report, and active voice state
+    const guildRes = await app.request('/v1/guilds', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admin.token}` },
+      body: JSON.stringify({ name: 'Status Guild' }),
+    });
+    expect(guildRes.status).toBe(200);
+    const guild = (await guildRes.json()) as { id: string; system_channel_id: string };
+
+    const msgRes = await app.request(`/v1/channels/${guild.system_channel_id}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admin.token}` },
+      body: JSON.stringify({ content: 'hello status' }),
+    });
+    expect(msgRes.status).toBe(200);
+
+    db.sqlite
+      .query(
+        `INSERT INTO reports (id, reporter_id, target_type, target_id, reason, status)
+         VALUES (?, ?, 'user', ?, 'spam', 'open')`,
+      )
+      .run(snowflakes.generateString(), regular.userId, admin.userId);
+
+    store.setVoiceState({
+      userId: regular.userId,
+      guildId: guild.id,
+      channelId: guild.system_channel_id,
+      sessionId: 'sess-1',
+      deaf: false,
+      mute: false,
+      selfDeaf: false,
+      selfMute: false,
+      selfStream: false,
+      selfVideo: false,
+      suppress: false,
+    });
+
+    const res = await app.request('/admin/api/status', {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body.version).toBeDefined();
+    expect(typeof body.uptime_seconds).toBe('number');
+    expect(body.media).toBeDefined();
+    expect((body.media as Record<string, unknown>).signingSecret).toBeUndefined();
+    expect(body.push).toEqual({ enabled: true });
+
+    const counts = body.counts as Record<string, number>;
+    expect(counts.users).toBe(2);
+    expect(counts.guilds).toBe(1);
+    expect(counts.channels).toBeGreaterThanOrEqual(1);
+    expect(counts.messages).toBe(1);
+    expect(counts.active_sessions).toBe(2);
+    expect(counts.open_reports).toBe(1);
+    expect(counts.active_voice_users).toBe(1);
+  });
+
+  test('POST /admin/api/setup-token generates nf_setup_<48hex> and stores SHA-256 in instance_config', async () => {
+    const { app, db } = createHarness();
+    const admin = await registerAdmin(app, db);
+
+    const res = await app.request('/admin/api/setup-token', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { token: string; created_at: string };
+    expect(body.token).toMatch(/^nf_setup_[0-9a-f]{48}$/);
+    expect(typeof body.created_at).toBe('string');
+
+    const row = db.sqlite
+      .query("SELECT value FROM instance_config WHERE key = 'admin.setup_token_hash'")
+      .get() as { value: string } | null;
+    expect(row?.value).toBe(createHash('sha256').update(body.token).digest('hex'));
+  });
+
+  test('POST /admin/api/oidc/test validates disabled, success, and 502 error', async () => {
+    // 1. Disabled
+    const disabledHarness = createHarness({ oidc: { enabled: false } });
+    const admin1 = await registerAdmin(disabledHarness.app, disabledHarness.db);
+    const disabledRes = await disabledHarness.app.request('/admin/api/oidc/test', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin1.token}` },
+    });
+    expect(disabledRes.status).toBe(400);
+
+    // 2. Enabled + success
+    const oidcConfig = loadConfig({
+      server: { publicUrl: 'https://chat.example.com' },
+      admin: { webEnabled: true, cliOnly: false },
+      oidc: {
+        enabled: true,
+        issuerUrl: 'https://idp.example.com',
+        clientId: 'client-1',
+        clientSecret: 'secret-1',
+      },
+    });
+    const db2 = openDatabase(':memory:');
+    const snowflakes2 = new SnowflakeGenerator({ workerId: 2 });
+    const store2 = new EphemeralStore({ cleanupIntervalMs: 0 });
+    const mockOidc = new OidcService({
+      db: db2,
+      config: oidcConfig,
+      snowflakes: snowflakes2,
+      store: store2,
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            issuer: 'https://idp.example.com',
+            authorization_endpoint: 'https://idp.example.com/authorize',
+            token_endpoint: 'https://idp.example.com/token',
+            jwks_uri: 'https://idp.example.com/jwks.json',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+    });
+    const app2 = createHttpApp({
+      config: oidcConfig,
+      db: db2,
+      snowflakes: snowflakes2,
+      store: store2,
+      oidcService: mockOidc,
+    });
+    harnesses.push({ db: db2, store: store2, bus: new EventBus(), snowflakes: snowflakes2, app: app2 });
+    const admin2 = await registerAdmin(app2, db2);
+
+    const okRes = await app2.request('/admin/api/oidc/test', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin2.token}` },
+    });
+    expect(okRes.status).toBe(200);
+    expect(await okRes.json()).toEqual({
+      ok: true,
+      issuer: 'https://idp.example.com',
+      authorization_endpoint: 'https://idp.example.com/authorize',
+      jwks_uri: 'https://idp.example.com/jwks.json',
+    });
+
+    // 3. Enabled + discovery error -> 502
+    const oidcFail = new OidcService({
+      db: db2,
+      config: oidcConfig,
+      snowflakes: snowflakes2,
+      store: store2,
+      fetch: async () => new Response('Bad Gateway', { status: 500 }),
+    });
+    const app3 = createHttpApp({
+      config: oidcConfig,
+      db: db2,
+      snowflakes: snowflakes2,
+      store: store2,
+      oidcService: oidcFail,
+    });
+    const failRes = await app3.request('/admin/api/oidc/test', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin2.token}` },
+    });
+    expect(failRes.status).toBe(502);
+  });
+
+  test('POST /admin/api/email/test returns 400 when driver is none and sends via resend when configured', async () => {
+    const h1 = createHarness({ email: { driver: 'none' } });
+    const admin1 = await registerAdmin(h1.app, h1.db);
+    const noneRes = await h1.app.request('/admin/api/email/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admin1.token}` },
+      body: JSON.stringify({ to: 'test@example.com' }),
+    });
+    expect(noneRes.status).toBe(400);
+
+    const h2 = createHarness({
+      email: { driver: 'resend', resendApiKey: 're_test_123', from: 'noreply@example.com' },
+    });
+    const originalFetch = globalThis.fetch;
+    let calledUrl = '';
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      calledUrl = typeof input === 'string' ? input : input.toString();
+      return new Response(JSON.stringify({ id: 'email_123' }), { status: 200 });
+    }) as typeof fetch;
+
+    try {
+      const admin2 = await registerAdmin(h2.app, h2.db);
+      calledUrl = '';
+      const okRes = await h2.app.request('/admin/api/email/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admin2.token}` },
+        body: JSON.stringify({ to: 'target@example.com' }),
+      });
+      expect(okRes.status).toBe(200);
+      expect(await okRes.json()).toEqual({ ok: true, driver: 'resend' });
+      expect(calledUrl).toContain('https://api.resend.com/emails');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  test('GET /admin/api/backup returns a valid SQLite backup via VACUUM INTO', async () => {
+    const { app, db } = createHarness();
+    const admin = await registerAdmin(app, db);
+
+    const res = await app.request('/admin/api/backup', {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toBe('application/octet-stream');
+    expect(res.headers.get('content-disposition')).toMatch(
+      /^attachment; filename="nanofluxer-backup-.+\.db"$/,
+    );
+
+    const buf = new Uint8Array(await res.arrayBuffer());
+    const header = new TextDecoder().decode(buf.slice(0, 15));
+    expect(header).toBe('SQLite format 3');
+
+    const tmpDir = makeTempDir();
+    const backupFile = join(tmpDir, 'verify.db');
+    writeFileSync(backupFile, buf);
+    const backupDb = new Database(backupFile, { readonly: true });
+    try {
+      const row = backupDb.query('SELECT COUNT(*) AS count FROM users').get() as { count: number };
+      expect(row.count).toBe(1);
+    } finally {
+      backupDb.close();
+    }
+  });
+
+  test('Users: search, create, inspect detail, patch (with self-demote/disable guards), revoke session, and delete', async () => {
+    const { app, db, bus, snowflakes } = createHarness();
+    const admin = await registerAdmin(app, db, 'rootadmin', 'root@example.com');
+    const disabledIds: string[] = [];
+    bus.on('USER_DISABLED', (payload) => {
+      disabledIds.push(payload.id);
+    });
+
+    // Create user via POST /admin/api/users
+    const createRes = await app.request('/admin/api/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admin.token}` },
+      body: JSON.stringify({
+        username: 'bob_special%',
+        email: 'bob@example.com',
+        password: 'BobPassword123!',
+        is_instance_admin: false,
+        email_verified: true,
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const createdUser = (await createRes.json()) as { id: string; username: string; email_verified: boolean };
+    expect(createdUser.username).toBe('bob_special%');
+    expect(createdUser.email_verified).toBe(true);
+
+    // Duplicate email -> 409
+    const dupRes = await app.request('/admin/api/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admin.token}` },
+      body: JSON.stringify({
+        username: 'bob2',
+        email: 'bob@example.com',
+        password: 'BobPassword123!',
+      }),
+    });
+    expect(dupRes.status).toBe(409);
+
+    // Login as Bob to create an active session
+    const loginRes = await app.request('/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ login: 'bob@example.com', password: 'BobPassword123!' }),
+    });
+    expect(loginRes.status).toBe(200);
+
+    // Search users with LIKE special char `%`
+    const searchRes = await app.request('/admin/api/users?q=%25', {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(searchRes.status).toBe(200);
+    const searchBody = (await searchRes.json()) as { users: Array<{ id: string }> };
+    expect(searchBody.users.map((u) => u.id)).toEqual([createdUser.id]);
+
+    // Add an OIDC link and guild membership for Bob to verify detail endpoint
+    db.sqlite
+      .query(
+        `INSERT INTO user_oidc_links (id, user_id, issuer, subject, email)
+         VALUES (?, ?, 'https://idp.example.com', 'sub-bob', 'bob@example.com')`,
+      )
+      .run(snowflakes.generateString(), createdUser.id);
+
+    const detailRes = await app.request(`/admin/api/users/${createdUser.id}`, {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(detailRes.status).toBe(200);
+    const detail = (await detailRes.json()) as {
+      user: { id: string; username: string };
+      oidc_links: Array<{ subject: string }>;
+      sessions: Array<{ id: string }>;
+      guilds: unknown[];
+    };
+    expect(detail.user.id).toBe(createdUser.id);
+    expect(detail.oidc_links).toHaveLength(1);
+    expect(detail.oidc_links[0]?.subject).toBe('sub-bob');
+    expect(detail.sessions).toHaveLength(1);
+
+    // Revoke specific session
+    const sessionId = detail.sessions[0]!.id;
+    const revokeRes = await app.request(`/admin/api/users/${createdUser.id}/sessions/${sessionId}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(revokeRes.status).toBe(204);
+
+    // Self-demote & self-disable blocked -> 400
+    const selfDemote = await app.request(`/admin/api/users/${admin.userId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admin.token}` },
+      body: JSON.stringify({ is_instance_admin: false }),
+    });
+    expect(selfDemote.status).toBe(400);
+
+    const selfDisable = await app.request(`/admin/api/users/${admin.userId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admin.token}` },
+      body: JSON.stringify({ disabled: true }),
+    });
+    expect(selfDisable.status).toBe(400);
+
+    // Self-delete blocked -> 400
+    const selfDelete = await app.request(`/admin/api/users/${admin.userId}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(selfDelete.status).toBe(400);
+
+    // Patch Bob's password + disable
+    const patchRes = await app.request(`/admin/api/users/${createdUser.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admin.token}` },
+      body: JSON.stringify({ password: 'NewBobPassword456!', disabled: true }),
+    });
+    expect(patchRes.status).toBe(200);
+    expect(disabledIds).toContain(createdUser.id);
+
+    // Bob owns a guild -> DELETE returns 409
+    const bobLogin2 = await app.request(`/admin/api/users/${createdUser.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admin.token}` },
+      body: JSON.stringify({ disabled: false }),
+    });
+    expect(bobLogin2.status).toBe(200);
+    const bobAuth = await app.request('/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ login: 'bob@example.com', password: 'NewBobPassword456!' }),
+    });
+    expect(bobAuth.status).toBe(200);
+    const { token: bobToken } = (await bobAuth.json()) as { token: string };
+
+    const bobGuildRes = await app.request('/v1/guilds', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${bobToken}` },
+      body: JSON.stringify({ name: 'Bob Guild' }),
+    });
+    expect(bobGuildRes.status).toBe(200);
+    const bobGuild = (await bobGuildRes.json()) as { id: string };
+
+    const deleteOwnerRes = await app.request(`/admin/api/users/${createdUser.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(deleteOwnerRes.status).toBe(409);
+
+    // Delete Bob's guild, then delete Bob -> 204
+    const delGuildRes = await app.request(`/admin/api/guilds/${bobGuild.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(delGuildRes.status).toBe(204);
+
+    const deleteUserRes = await app.request(`/admin/api/users/${createdUser.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(deleteUserRes.status).toBe(204);
+  });
+
+  test('Guilds & Invites: search, guild detail, create invite, list invites, delete invite', async () => {
+    const { app, db } = createHarness();
+    const admin = await registerAdmin(app, db);
+
+    const guildRes = await app.request('/v1/guilds', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admin.token}` },
+      body: JSON.stringify({ name: 'Alpha Guild' }),
+    });
+    expect(guildRes.status).toBe(200);
+    const guild = (await guildRes.json()) as { id: string; system_channel_id: string };
+
+    // Search guilds
+    const listGuilds = await app.request('/admin/api/guilds?q=Alpha', {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(listGuilds.status).toBe(200);
+    const guildsBody = (await listGuilds.json()) as {
+      guilds: Array<{ id: string; name: string; member_count: number; channel_count: number }>;
+    };
+    expect(guildsBody.guilds).toHaveLength(1);
+    expect(guildsBody.guilds[0]?.member_count).toBe(1);
+    expect(guildsBody.guilds[0]?.channel_count).toBeGreaterThanOrEqual(1);
+
+    // Create invite without channel_id
+    const createInvite = await app.request('/admin/api/invites', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admin.token}` },
+      body: JSON.stringify({ guild_id: guild.id, max_uses: 5, max_age_seconds: 3600 }),
+    });
+    expect(createInvite.status).toBe(201);
+    const invite = (await createInvite.json()) as { code: string; guild_id: string; max_uses: number };
+    expect(invite.code.length).toBeGreaterThan(0);
+    expect(invite.guild_id).toBe(guild.id);
+    expect(invite.max_uses).toBe(5);
+
+    // List invites
+    const listInvites = await app.request(`/admin/api/invites?guild_id=${guild.id}`, {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(listInvites.status).toBe(200);
+    const invitesBody = (await listInvites.json()) as {
+      invites: Array<{ code: string; guild_name: string; inviter_username: string }>;
+    };
+    expect(invitesBody.invites).toHaveLength(1);
+    expect(invitesBody.invites[0]?.guild_name).toBe('Alpha Guild');
+    expect(invitesBody.invites[0]?.inviter_username).toBe('adminuser');
+
+    // Guild detail
+    const guildDetail = await app.request(`/admin/api/guilds/${guild.id}`, {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(guildDetail.status).toBe(200);
+    const detailBody = (await guildDetail.json()) as {
+      guild: { id: string; name: string };
+      channels: unknown[];
+      roles: unknown[];
+      members: unknown[];
+      invites: unknown[];
+      bans: unknown[];
+      message_count: number;
+    };
+    expect(detailBody.guild.id).toBe(guild.id);
+    expect(detailBody.channels.length).toBeGreaterThanOrEqual(1);
+    expect(detailBody.roles.length).toBeGreaterThanOrEqual(1);
+    expect(detailBody.members).toHaveLength(1);
+    expect(detailBody.invites).toHaveLength(1);
+    expect(detailBody.bans).toHaveLength(0);
+    expect(detailBody.message_count).toBe(0);
+
+    // Delete invite
+    const delInvite = await app.request(`/admin/api/invites/${invite.code}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(delInvite.status).toBe(204);
+
+    // Delete missing invite -> 404
+    const delMissing = await app.request(`/admin/api/invites/${invite.code}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(delMissing.status).toBe(404);
+  });
+});

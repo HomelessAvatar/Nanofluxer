@@ -239,6 +239,10 @@ export class EphemeralStore {
     return result;
   }
 
+  getAllVoiceStates(): VoiceStateEntry[] {
+    return Array.from(this.voiceStatesByUser.values());
+  }
+
   peekRateLimit(key: string, limit: number, windowMs: number, cost = 1): RateLimitResult {
     return this.evaluateRateLimit(key, limit, windowMs, cost, false);
   }
