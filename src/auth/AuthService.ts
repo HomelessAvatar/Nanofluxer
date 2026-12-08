@@ -1376,10 +1376,29 @@ export class AuthService {
     return rows.map((row) => {
       const rawDate = row.last_used_at ?? row.created_at;
       const isoDate = rawDate.includes('T') ? rawDate : `${rawDate.replace(' ', 'T')}Z`;
+      const ua = row.user_agent ?? '';
+      const isMobile = /android|iphone|ipad|ipod|mobile|flutter/i.test(ua);
+      const os = /android/i.test(ua)
+        ? 'android'
+        : /iphone|ipad|ipod|ios/i.test(ua)
+          ? 'ios'
+          : /windows/i.test(ua)
+            ? 'windows'
+            : /mac os|macos/i.test(ua)
+              ? 'macos'
+              : /linux/i.test(ua)
+                ? 'linux'
+                : null;
       return {
         id_hash: hashSessionId(row.id),
         client_info: row.user_agent
-          ? { os: null, platform: null, browser: row.user_agent.slice(0, 64), device: null }
+          ? {
+              os,
+              platform: os,
+              browser: row.user_agent.slice(0, 64),
+              device: isMobile ? 'mobile' : 'desktop',
+              location: null,
+            }
           : null,
         masked_ip: maskIpAddress(row.ip_address),
         approx_last_used_at: isoDate,

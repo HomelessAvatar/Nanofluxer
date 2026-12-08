@@ -1109,14 +1109,37 @@ describe('Guilds, Channels, Roles, Invites, Threads, Forums & DMs', () => {
       headers: { Authorization: owner.token },
     });
     expect(sessionsAliasRes.status).toBe(200);
-    const sessionsAlias = (await sessionsAliasRes.json()) as Array<{ approx_last_used_at: string; current: boolean }>;
+    const sessionsAlias = (await sessionsAliasRes.json()) as Array<{
+      approx_last_used_at: string;
+      current: boolean;
+      client_info: { device: string } | null;
+    }>;
     expect(sessionsAlias.length).toBeGreaterThanOrEqual(1);
     expect(sessionsAlias[0]?.approx_last_used_at).toContain('T');
+    if (sessionsAlias[0]?.client_info) {
+      expect(['mobile', 'desktop']).toContain(sessionsAlias[0].client_info.device);
+    }
 
     const appsAliasRes = await app.request('/v1/oauth2/applications', {
       headers: { Authorization: owner.token },
     });
     expect(appsAliasRes.status).toBe(200);
     expect(Array.isArray(await appsAliasRes.json())).toBe(true);
+
+    const meAppsRes = await app.request('/v1/users/@me/applications', {
+      headers: { Authorization: owner.token },
+    });
+    expect(meAppsRes.status).toBe(200);
+    expect(Array.isArray(await meAppsRes.json())).toBe(true);
+
+    const mobileDeviceRes = await app.request('/v1/users/@me/mobile-devices', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ device_id: 'dev-1' }),
+    });
+    expect(mobileDeviceRes.status).toBe(204);
+
+    const experimentsRes = await app.request('/v1/experiments');
+    expect(experimentsRes.status).toBe(200);
   });
 });

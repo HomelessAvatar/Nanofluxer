@@ -381,6 +381,23 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
     return ctx.json(listMyApplications(user.id));
   });
 
+  app.get('/users/@me/applications', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    return ctx.json(listMyApplications(user.id));
+  });
+
+  app.post('/users/@me/mobile-devices', requireAuth, (ctx) => {
+    return ctx.body(null, 204);
+  });
+
+  app.get('/experiments', (ctx) => {
+    return ctx.json({ assignments: [], guild_experiments: [] });
+  });
+
+  app.get('/premium/state', requireAuth, (ctx) => {
+    return ctx.json({ active: false, plan: null });
+  });
+
   app.post('/oauth2/applications', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const body = await parseBodySchema(ctx.req.text(), z.object({ name: z.string().trim().min(1).max(80), description: z.string().max(400).optional() }));

@@ -2,7 +2,7 @@
 
 # Nanofluxer
 
-**Nanofluxer** (`v0.3.19`) is a single-binary self-hosted server compatible with official [`fluxerapp/fluxer`](https://github.com/fluxerapp/fluxer) Web and Desktop clients.
+**Nanofluxer** (`v0.3.20`) is a single-binary self-hosted server compatible with official [`fluxerapp/fluxer`](https://github.com/fluxerapp/fluxer) Web and Desktop clients.
 
 Licensed under **AGPL-3.0-or-later**. See [LICENSE](LICENSE).
 
