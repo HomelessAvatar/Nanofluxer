@@ -605,7 +605,11 @@ export class GatewayServer {
         this.handleRequestGuildMembers(ws, data);
         return;
       case GatewayOpcodes.REQUEST_GUILD_COUNTS:
+        this.handleRequestGuildCounts(ws, data);
+        return;
       case GatewayOpcodes.REQUEST_CHANNEL_MEMBER_COUNTS:
+        this.handleRequestChannelMemberCounts(ws, data);
+        return;
       case GatewayOpcodes.REQUEST_FORUM_UNREADS:
         // Accepted no-op / stub for client compatibility
         return;
@@ -983,6 +987,9 @@ export class GatewayServer {
       const next = { ...existing, ...data };
       ws.data.subscriptions.set(data.guild_id, next);
       session?.subscriptions.set(data.guild_id, next);
+      if (session) {
+        this.dispatchLazyMemberLists(session, userId, data.guild_id, data);
+      }
     }
 
     if (isPlainRecord(data.subscriptions)) {
@@ -992,6 +999,158 @@ export class GatewayServer {
         const next = { ...existing, ...sub };
         ws.data.subscriptions.set(guildId, next);
         session?.subscriptions.set(guildId, next);
+        if (session) {
+          this.dispatchLazyMemberLists(session, userId, guildId, sub);
+        }
+      }
+    }
+  }
+
+  private handleRequestGuildCounts(ws: ServerWebSocket<GatewaySocketData>, data: unknown): void {
+    if (!isPlainRecord(data) || !Array.isArray(data.guild_ids)) return;
+    const userId = ws.data.userId!;
+    const session = ws.data.sessionId ? this.sessionsById.get(ws.data.sessionId) : undefined;
+    if (!session) return;
+
+    const counts: Array<{ guild_id: string; member_count: number; online_count: number }> = [];
+    for (const rawId of data.guild_ids) {
+      if (typeof rawId !== 'string' || !this.isGuildMember(rawId, userId)) continue;
+      const summary = this.computeGuildPresenceSummary(rawId, userId);
+      counts.push({
+        guild_id: rawId,
+        member_count: summary.memberCount,
+        online_count: summary.onlineMembers.length,
+      });
+    }
+
+    if (counts.length > 0) {
+      this.dispatchToSession(session, 'GUILD_COUNTS_UPDATE', { counts });
+    }
+  }
+
+  private handleRequestChannelMemberCounts(ws: ServerWebSocket<GatewaySocketData>, data: unknown): void {
+    if (!isPlainRecord(data) || typeof data.guild_id !== 'string' || !Array.isArray(data.channel_ids)) return;
+    const userId = ws.data.userId!;
+    const guildId = data.guild_id;
+    if (!this.isGuildMember(guildId, userId)) return;
+    const session = ws.data.sessionId ? this.sessionsById.get(ws.data.sessionId) : undefined;
+    if (!session) return;
+
+    const summary = this.computeGuildPresenceSummary(guildId, userId);
+    const counts = data.channel_ids
+      .filter((cid): cid is string => typeof cid === 'string' && cid.length > 0)
+      .map((channelId) => ({
+        guild_id: guildId,
+        channel_id: channelId,
+        member_count: summary.memberCount,
+        online_count: summary.onlineMembers.length,
+      }));
+
+    if (counts.length > 0) {
+      this.dispatchToSession(session, 'CHANNEL_MEMBER_COUNTS_UPDATE', { counts });
+    }
+  }
+
+  private computeGuildPresenceSummary(
+    guildId: string,
+    viewerUserId: string,
+  ): {
+    memberCount: number;
+    onlineMembers: Array<{ member: Record<string, unknown>; status: PresenceStatus }>;
+    offlineMembers: Array<Record<string, unknown>>;
+  } {
+    const members = this.serializeGuildMembers(guildId);
+    const onlineMembers: Array<{ member: Record<string, unknown>; status: PresenceStatus }> = [];
+    const offlineMembers: Array<Record<string, unknown>> = [];
+
+    for (const member of members) {
+      const partialUser = member.user as UserPartialResponse;
+      const presence = this.store.getPresence(partialUser.id);
+      const effectiveStatus: PresenceStatus =
+        presence && presence.status !== 'offline' && !(presence.status === 'invisible' && partialUser.id !== viewerUserId)
+          ? presence.status
+          : 'offline';
+      if (effectiveStatus !== 'offline') {
+        onlineMembers.push({ member, status: effectiveStatus });
+      } else {
+        offlineMembers.push(member);
+      }
+    }
+
+    return { memberCount: members.length, onlineMembers, offlineMembers };
+  }
+
+  private dispatchLazyMemberLists(
+    session: StoredGatewaySession,
+    viewerUserId: string,
+    guildId: string,
+    sub: Record<string, unknown>,
+  ): void {
+    const channelRangesMap = isPlainRecord(sub.member_list_channels)
+      ? sub.member_list_channels
+      : isPlainRecord(sub.channels)
+        ? sub.channels
+        : null;
+    if (!channelRangesMap) return;
+
+    const summary = this.computeGuildPresenceSummary(guildId, viewerUserId);
+    const groups: Array<{ id: string; count: number }> = [];
+    const items: Array<Record<string, unknown>> = [];
+
+    if (summary.onlineMembers.length > 0) {
+      groups.push({ id: 'online', count: summary.onlineMembers.length });
+      items.push({ group: { id: 'online', count: summary.onlineMembers.length } });
+      for (const entry of summary.onlineMembers) {
+        const partialUser = entry.member.user as UserPartialResponse;
+        items.push({
+          member: {
+            ...entry.member,
+            presence: this.buildPresenceRecord(partialUser, entry.status),
+          },
+        });
+      }
+    }
+
+    if (summary.offlineMembers.length > 0) {
+      groups.push({ id: 'offline', count: summary.offlineMembers.length });
+      items.push({ group: { id: 'offline', count: summary.offlineMembers.length } });
+      for (const member of summary.offlineMembers) {
+        const partialUser = member.user as UserPartialResponse;
+        items.push({
+          member: {
+            ...member,
+            presence: this.buildPresenceRecord(partialUser, 'offline'),
+          },
+        });
+      }
+    }
+
+    for (const [channelId, rawRanges] of Object.entries(channelRangesMap)) {
+      if (!channelId || !Array.isArray(rawRanges)) continue;
+      const ops: Array<{ op: 'SYNC'; range: [number, number]; items: Array<Record<string, unknown>> }> = [];
+      for (const r of rawRanges) {
+        if (!Array.isArray(r) || r.length !== 2) continue;
+        const start = typeof r[0] === 'number' && Number.isInteger(r[0]) && r[0] >= 0 ? r[0] : 0;
+        const rawEnd = typeof r[1] === 'number' && Number.isInteger(r[1]) && r[1] >= start ? r[1] : start + 99;
+        const end = Math.min(rawEnd, start + 99);
+        const slice = items.slice(start, end + 1);
+        if (slice.length > 0) {
+          ops.push({ op: 'SYNC', range: [start, start + slice.length - 1], items: slice });
+        } else if (items.length === 0 && start === 0) {
+          ops.push({ op: 'SYNC', range: [0, 0], items: [] });
+        }
+      }
+
+      if (ops.length > 0) {
+        this.dispatchToSession(session, 'GUILD_MEMBER_LIST_UPDATE', {
+          guild_id: guildId,
+          id: channelId,
+          channel_id: channelId,
+          member_count: summary.memberCount,
+          online_count: summary.onlineMembers.length,
+          groups,
+          ops,
+        });
       }
     }
   }
@@ -1840,6 +1999,7 @@ export class GatewayServer {
         features: safeJsonParse<string[]>(guild.features_json, []),
         permissions,
         member_count: members.length,
+        online_count: guildPresences.length,
       },
       roles,
       channels,
@@ -1848,6 +2008,7 @@ export class GatewayServer {
       stickers: [],
       members,
       member_count: members.length,
+      online_count: guildPresences.length,
       presences: guildPresences,
       voice_states: voiceStates,
       joined_at: guild.joined_at ? toIsoTimestamp(guild.joined_at) : null,

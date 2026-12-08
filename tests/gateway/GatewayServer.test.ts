@@ -563,16 +563,49 @@ describe('Real-Time WebSocket Gateway (Bun.serve)', () => {
     expect(bobPresence.d.custom_status).toEqual({ text: 'Deep work' });
     expect(harness.store.getPresence(alice.userId)?.status).toBe('dnd');
 
-    // LAZY_REQUEST
+    // LAZY_REQUEST with member_list_channels -> GUILD_MEMBER_LIST_UPDATE
     aliceConn.client.send({
       op: GatewayOpcodes.LAZY_REQUEST,
       d: {
         guild_id: guild.id,
         subscriptions: {
-          [guild.id]: { typing: true, threads: true, activities: true },
+          [guild.id]: {
+            typing: true,
+            threads: true,
+            activities: true,
+            member_list_channels: {
+              [generalId]: [[0, 99]],
+            },
+          },
         },
       },
     });
+    const memberListUpdate = await aliceConn.client.waitFor(
+      (f) => f.t === 'GUILD_MEMBER_LIST_UPDATE' && f.d?.guild_id === guild.id,
+    );
+    expect(memberListUpdate.d.channel_id).toBe(generalId);
+    expect(memberListUpdate.d.member_count).toBe(2);
+    expect(memberListUpdate.d.online_count).toBe(2);
+    expect(memberListUpdate.d.ops?.[0]?.op).toBe('SYNC');
+    expect(memberListUpdate.d.ops?.[0]?.items?.length).toBeGreaterThanOrEqual(3);
+
+    // REQUEST_GUILD_COUNTS -> GUILD_COUNTS_UPDATE
+    aliceConn.client.send({
+      op: GatewayOpcodes.REQUEST_GUILD_COUNTS,
+      d: { guild_ids: [guild.id] },
+    });
+    const guildCounts = await aliceConn.client.waitFor((f) => f.t === 'GUILD_COUNTS_UPDATE');
+    expect(guildCounts.d.counts).toEqual([{ guild_id: guild.id, member_count: 2, online_count: 2 }]);
+
+    // REQUEST_CHANNEL_MEMBER_COUNTS -> CHANNEL_MEMBER_COUNTS_UPDATE
+    aliceConn.client.send({
+      op: GatewayOpcodes.REQUEST_CHANNEL_MEMBER_COUNTS,
+      d: { guild_id: guild.id, channel_ids: [generalId] },
+    });
+    const chCounts = await aliceConn.client.waitFor((f) => f.t === 'CHANNEL_MEMBER_COUNTS_UPDATE');
+    expect(chCounts.d.counts).toEqual([
+      { guild_id: guild.id, channel_id: generalId, member_count: 2, online_count: 2 },
+    ]);
 
     // VOICE_STATE_UPDATE hook (Task 9 preflight)
     aliceConn.client.send({
