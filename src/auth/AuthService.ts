@@ -334,7 +334,7 @@ function createDefaultUserGuildSettings(guildId: string | null): UserGuildSettin
   };
 }
 
-function hashSessionId(sessionId: string): string {
+export function hashSessionId(sessionId: string): string {
   return createHash('sha256').update(sessionId, 'utf8').digest('base64url');
 }
 

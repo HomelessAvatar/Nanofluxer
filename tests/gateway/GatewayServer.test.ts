@@ -376,6 +376,13 @@ describe('Real-Time WebSocket Gateway (Bun.serve)', () => {
     expect(ready.s).toBe(1);
     expect(ready.t).toBe('READY');
     expect(ready.d.session_id).toBeTypeOf('string');
+    expect(ready.d.auth_session_id_hash).toBeTypeOf('string');
+    const authSessionsRes = await harness.app.request('/v1/auth/sessions', {
+      headers: { Authorization: alice.token },
+    });
+    expect(authSessionsRes.status).toBe(200);
+    const authSessions = (await authSessionsRes.json()) as Array<{ id_hash: string; current: boolean }>;
+    expect(authSessions.some((s) => s.id_hash === ready.d.auth_session_id_hash && s.current)).toBe(true);
     expect(ready.d.user.id).toBe(alice.userId);
     expect(ready.d.user.username).toBe('alice');
     expect(Array.isArray(ready.d.guilds)).toBe(true);

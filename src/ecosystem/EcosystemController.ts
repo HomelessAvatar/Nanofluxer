@@ -398,6 +398,10 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
     return ctx.json({ active: false, plan: null });
   });
 
+  app.post('/users/@me/profile-badges/preview', requireAuth, (ctx) => {
+    return ctx.json({ badges: [] });
+  });
+
   app.post('/oauth2/applications', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const body = await parseBodySchema(ctx.req.text(), z.object({ name: z.string().trim().min(1).max(80), description: z.string().max(400).optional() }));

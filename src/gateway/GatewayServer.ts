@@ -3,7 +3,7 @@
 import { randomBytes } from 'node:crypto';
 import * as zlib from 'node:zlib';
 import type { Server, ServerWebSocket, WebSocketHandler } from 'bun';
-import type { AuthService, UserPartialResponse, UserRecord } from '../auth/AuthService';
+import { hashSessionId, type AuthService, type UserPartialResponse, type UserRecord } from '../auth/AuthService';
 import {
   ChannelTypes,
   ForumLayoutTypes,
@@ -790,7 +790,8 @@ export class GatewayServer {
 
     this.attachSocketToSession(ws, session);
 
-    const readyPayload = this.buildReadyPayload(user, sessionId);
+    const authSessionIdHash = resolved.session?.id ? hashSessionId(resolved.session.id) : null;
+    const readyPayload = this.buildReadyPayload(user, sessionId, authSessionIdHash);
     this.dispatchToSession(session, 'READY', readyPayload);
 
     if (initialPresence.status !== 'invisible' && initialPresence.status !== 'offline') {
@@ -1848,7 +1849,11 @@ export class GatewayServer {
     return map;
   }
 
-  private buildReadyPayload(user: UserRecord, sessionId: string): Record<string, unknown> {
+  private buildReadyPayload(
+    user: UserRecord,
+    sessionId: string,
+    authSessionIdHash: string | null = null,
+  ): Record<string, unknown> {
     const guildRows = this.db.sqlite
       .query(
         `SELECT g.*, gm.joined_at
@@ -1875,6 +1880,7 @@ export class GatewayServer {
       v: 1,
       version: 1,
       session_id: sessionId,
+      auth_session_id_hash: authSessionIdHash,
       user: this.authService.toPrivateUser(user),
       user_settings: this.authService.getUserSettings(user.id),
       user_guild_settings: this.authService.listUserGuildSettings(user.id),
