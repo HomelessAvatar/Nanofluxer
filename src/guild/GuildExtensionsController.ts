@@ -497,18 +497,34 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
     const user = ctx.get('user')!;
     const guildId = ctx.req.param('guild_id');
     assertGuildMember(db, guildId, user.id);
-    const body = await parseBody(ctx.req.text(), z.object({ query: z.string().optional(), limit: z.number().int().min(1).max(100).optional() }), true);
-    const q = `%${(body.query ?? '').trim()}%`;
+    const body = await parseBody(
+      ctx.req.text(),
+      z.object({
+        query: z.string().optional(),
+        limit: z.number().int().min(1).max(1000).optional(),
+        offset: z.number().int().min(0).optional(),
+        sort_by: z.string().optional(),
+        sort_order: z.enum(['asc', 'desc']).optional(),
+        role_ids: z.array(z.string()).optional(),
+      }),
+      true,
+    );
+    const qRaw = (body.query ?? '').trim();
+    const q = `%${qRaw}%`;
     const limit = body.limit ?? 25;
-    const rows = db.sqlite
+    const offset = body.offset ?? 0;
+    const orderDir = body.sort_order === 'asc' ? 'ASC' : 'DESC';
+
+    const allRows = db.sqlite
       .query(
         `SELECT gm.user_id, gm.nick, gm.joined_at, u.username, u.discriminator, u.global_name, u.avatar_hash, u.flags, u.is_bot
          FROM guild_members gm
          JOIN users u ON u.id = gm.user_id
-         WHERE gm.guild_id = ? AND (u.username LIKE ? OR COALESCE(u.global_name, '') LIKE ? OR COALESCE(gm.nick, '') LIKE ?)
-         LIMIT ?`,
+         WHERE gm.guild_id = ?
+           AND (gm.user_id = ? OR u.username LIKE ? OR COALESCE(u.global_name, '') LIKE ? OR COALESCE(gm.nick, '') LIKE ?)
+         ORDER BY gm.joined_at ${orderDir}`,
       )
-      .all(guildId, q, q, q, limit) as Array<{
+      .all(guildId, qRaw, q, q, q) as Array<{
       user_id: string;
       nick: string | null;
       joined_at: string;
@@ -519,24 +535,51 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
       flags: number;
       is_bot: number;
     }>;
+
+    const roleRows = db.sqlite
+      .query('SELECT user_id, role_id FROM member_roles WHERE guild_id = ?')
+      .all(guildId) as Array<{ user_id: string; role_id: string }>;
+    const rolesByUser = new Map<string, string[]>();
+    for (const rr of roleRows) {
+      const list = rolesByUser.get(rr.user_id) ?? [];
+      list.push(rr.role_id);
+      rolesByUser.set(rr.user_id, list);
+    }
+
+    const filtered =
+      body.role_ids && body.role_ids.length > 0
+        ? allRows.filter((r) => {
+            const userRoles = rolesByUser.get(r.user_id) ?? [];
+            return body.role_ids!.some((rid) => userRoles.includes(rid));
+          })
+        : allRows;
+
+    const pageRows = filtered.slice(offset, offset + limit);
     return ctx.json({
-      members: rows.map((r) => ({
-        member: {
-          user: {
-            id: r.user_id,
-            username: r.username,
-            discriminator: r.discriminator,
-            global_name: r.global_name,
-            avatar: r.avatar_hash,
-            avatar_color: null,
-            ...(r.is_bot ? { bot: true } : {}),
-            flags: r.flags,
+      members: pageRows.map((r) => {
+        const parsedMs = Date.parse(r.joined_at);
+        const joinedAtSec = Number.isFinite(parsedMs) ? Math.floor(parsedMs / 1000) : Math.floor(Date.now() / 1000);
+        return {
+          user_id: r.user_id,
+          username: r.username,
+          discriminator: r.discriminator,
+          global_name: r.global_name,
+          nickname: r.nick,
+          avatar: r.avatar_hash,
+          role_ids: rolesByUser.get(r.user_id) ?? [],
+          joined_at: joinedAtSec,
+          is_bot: Boolean(r.is_bot),
+          flags: r.flags,
+          supplemental: {
+            join_source_type: 5,
+            source_invite_code: null,
+            inviter_id: null,
           },
-          nick: r.nick,
-          roles: [],
-          joined_at: r.joined_at,
-        },
-      })),
+        };
+      }),
+      total_result_count: filtered.length,
+      page_result_count: pageRows.length,
+      indexing: false,
     });
   });
 

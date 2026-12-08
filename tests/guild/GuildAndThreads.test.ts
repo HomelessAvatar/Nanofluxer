@@ -1078,5 +1078,31 @@ describe('Guilds, Channels, Roles, Invites, Threads, Forums & DMs', () => {
       body: JSON.stringify({ enabled: false }),
     });
     expect(webauthnPutRes.status).toBe(200);
+
+    const membersSearchRes = await app.request(`/v1/guilds/${guild.id}/members-search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ limit: 50, offset: 0, sort_by: 'joinedAt', sort_order: 'desc' }),
+    });
+    expect(membersSearchRes.status).toBe(200);
+    const membersSearchBody = (await membersSearchRes.json()) as {
+      total_result_count: number;
+      indexing: boolean;
+      members: Array<{
+        user_id: string;
+        username: string;
+        joined_at: number;
+        role_ids: string[];
+        supplemental: { join_source_type: number };
+      }>;
+    };
+    expect(membersSearchBody.total_result_count).toBe(1);
+    expect(membersSearchBody.indexing).toBe(false);
+    expect(membersSearchBody.members).toHaveLength(1);
+    expect(membersSearchBody.members[0]?.user_id).toBe(owner.userId);
+    expect(typeof membersSearchBody.members[0]?.joined_at).toBe('number');
+    expect(membersSearchBody.members[0]?.joined_at).toBeGreaterThan(1_700_000_000);
+    expect(Array.isArray(membersSearchBody.members[0]?.role_ids)).toBe(true);
+    expect(membersSearchBody.members[0]?.supplemental.join_source_type).toBe(5);
   });
 });
