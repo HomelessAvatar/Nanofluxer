@@ -1376,26 +1376,45 @@ export class AuthService {
     return rows.map((row) => {
       const rawDate = row.last_used_at ?? row.created_at;
       const isoDate = rawDate.includes('T') ? rawDate : `${rawDate.replace(' ', 'T')}Z`;
-      const ua = row.user_agent ?? '';
+      const ua = (row.user_agent ?? '').trim();
       const isMobile = /android|iphone|ipad|ipod|mobile|flutter/i.test(ua);
       const os = /android/i.test(ua)
-        ? 'android'
+        ? 'Android'
         : /iphone|ipad|ipod|ios/i.test(ua)
-          ? 'ios'
+          ? 'iOS'
           : /windows/i.test(ua)
-            ? 'windows'
+            ? 'Windows'
             : /mac os|macos/i.test(ua)
-              ? 'macos'
+              ? 'macOS'
               : /linux/i.test(ua)
-                ? 'linux'
+                ? 'Linux'
                 : null;
+      const isNativeFluxer = /^Fluxer (Android|iOS|Linux|Desktop|Client)(?=[/ ]|$)/i.test(ua);
+      const browser = isNativeFluxer
+        ? null
+        : /edg\//i.test(ua)
+          ? 'Edge'
+          : /firefox\//i.test(ua)
+            ? 'Firefox'
+            : /chrome\//i.test(ua)
+              ? 'Chrome'
+              : /safari\//i.test(ua)
+                ? 'Safari'
+                : ua
+                  ? ua.slice(0, 32)
+                  : null;
+      const platform = isNativeFluxer
+        ? os
+          ? `Nanofluxer ${os}`
+          : 'Nanofluxer'
+        : browser ?? os;
       return {
         id_hash: hashSessionId(row.id),
-        client_info: row.user_agent
+        client_info: ua
           ? {
+              platform,
               os,
-              platform: os,
-              browser: row.user_agent.slice(0, 64),
+              browser,
               device: isMobile ? 'mobile' : 'desktop',
               location: null,
             }
