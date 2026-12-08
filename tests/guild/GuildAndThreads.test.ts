@@ -118,6 +118,26 @@ describe('Guilds, Channels, Roles, Invites, Threads, Forums & DMs', () => {
     const category = (await catRes.json()) as Record<string, any>;
     expect(category.type).toBe(ChannelTypes.GUILD_CATEGORY);
 
+    // Move existing #general channel into the new category via PATCH /guilds/:guild_id/channels
+    const generalChannel = guild.channels.find((c: any) => c.type === ChannelTypes.GUILD_TEXT);
+    const moveRes = await app.request(`/v1/guilds/${guild.id}/channels`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify([
+        {
+          id: generalChannel.id,
+          parent_id: category.id,
+          position: 0,
+          lock_permissions: false,
+        },
+      ]),
+    });
+    expect(moveRes.status).toBe(204);
+    const movedCh = (await (
+      await app.request(`/v1/channels/${generalChannel.id}`, { headers: { Authorization: owner.token } })
+    ).json()) as Record<string, any>;
+    expect(movedCh.parent_id).toBe(category.id);
+
     // Create text channel inside category (inherits overwrites)
     const textRes = await app.request(`/v1/guilds/${guild.id}/channels`, {
       method: 'POST',

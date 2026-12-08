@@ -349,6 +349,25 @@ export function GuildController(app: Hono<AppEnv>, deps: GuildControllerDeps): v
     return ctx.json(guildService.createChannel(user.id, ctx.req.param('guild_id'), body, reason));
   });
 
+  app.patch('/guilds/:guild_id/channels', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const reason = parseAuditLogReasonHeader(ctx.req.header('X-Audit-Log-Reason'));
+    const body = await parseJson(
+      ctx,
+      z.array(
+        z.object({
+          id: z.string().min(1),
+          position: z.number().int().nullable().optional(),
+          parent_id: z.string().nullable().optional(),
+          lock_permissions: z.boolean().nullable().optional(),
+          preceding_sibling_id: z.string().nullable().optional(),
+        }),
+      ),
+    );
+    guildService.modifyGuildChannelPositions(user.id, ctx.req.param('guild_id'), body, reason);
+    return ctx.body(null, 204);
+  });
+
   app.get('/channels/:channel_id', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
     return ctx.json(guildService.getChannel(user.id, ctx.req.param('channel_id')));

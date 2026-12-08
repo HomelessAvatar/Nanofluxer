@@ -2215,6 +2215,111 @@ export class GuildService {
     return payload;
   }
 
+  modifyGuildChannelPositions(
+    userId: string,
+    guildId: string,
+    positions: Array<{
+      id: string;
+      position?: number | null;
+      parent_id?: string | null;
+      lock_permissions?: boolean | null;
+      preceding_sibling_id?: string | null;
+    }>,
+    auditLogReason?: string | null,
+  ): void {
+    this.getGuildOrThrow(guildId);
+    assertPermission(this.db, guildId, null, userId, PermissionBits.MANAGE_CHANNELS);
+
+    if (positions.length === 0) {
+      return;
+    }
+
+    const updatedChannelIds: string[] = [];
+
+    for (const item of positions) {
+      const channel = this.getChannelOrThrow(item.id);
+      if (channel.guild_id !== guildId) {
+        throw new NotFoundError({ code: APIErrorCodes.UNKNOWN_CHANNEL, message: 'Unknown channel' });
+      }
+
+      let nextParentId = channel.parent_id;
+      if (item.parent_id !== undefined) {
+        if (item.parent_id !== null) {
+          if (channel.type === ChannelTypes.GUILD_CATEGORY) {
+            throw new BadRequestError({
+              code: APIErrorCodes.BAD_REQUEST,
+              message: 'Categories cannot have a parent category',
+            });
+          }
+          const parentChannel = this.db.sqlite
+            .query('SELECT id, type, guild_id FROM channels WHERE id = ?')
+            .get(String(item.parent_id)) as { id: string; type: number; guild_id: string | null } | null;
+          if (!parentChannel) {
+            throw new NotFoundError({ code: APIErrorCodes.UNKNOWN_CHANNEL, message: 'Unknown parent category' });
+          }
+          if (parentChannel.guild_id !== guildId || parentChannel.type !== ChannelTypes.GUILD_CATEGORY) {
+            throw new BadRequestError({
+              code: APIErrorCodes.INVALID_CHANNEL_TYPE,
+              message: 'Parent channel must be a category in the same guild',
+            });
+          }
+          nextParentId = parentChannel.id;
+        } else {
+          nextParentId = null;
+        }
+      }
+
+      let nextPosition = channel.position;
+      if (typeof item.position === 'number') {
+        nextPosition = item.position;
+      } else if (item.preceding_sibling_id !== undefined) {
+        if (item.preceding_sibling_id === null) {
+          nextPosition = 0;
+        } else {
+          const sibling = this.db.sqlite
+            .query('SELECT position, guild_id FROM channels WHERE id = ?')
+            .get(String(item.preceding_sibling_id)) as { position: number; guild_id: string | null } | null;
+          if (sibling && sibling.guild_id === guildId) {
+            nextPosition = sibling.position + 1;
+          }
+        }
+      }
+
+      if (nextPosition === channel.position && nextParentId === channel.parent_id) {
+        continue;
+      }
+
+      this.db.sqlite
+        .query('UPDATE channels SET position = ?, parent_id = ? WHERE id = ?')
+        .run(nextPosition, nextParentId, channel.id);
+
+      const updated = this.getChannelOrThrow(channel.id);
+      const changes = computeAuditLogChanges(
+        { position: channel.position, parent_id: channel.parent_id },
+        { position: updated.position, parent_id: updated.parent_id },
+      );
+      if (changes.length > 0) {
+        this.auditLog.record({
+          guild_id: guildId,
+          actor_id: userId,
+          action_type: AuditLogActionType.CHANNEL_UPDATE,
+          target_id: channel.id,
+          target_type: 'channel',
+          options: { type: channel.type },
+          changes,
+          reason: auditLogReason ?? null,
+        });
+      }
+      updatedChannelIds.push(channel.id);
+    }
+
+    for (const channelId of updatedChannelIds) {
+      const updated = this.getChannelOrThrow(channelId);
+      const payload = this.serializeChannel(updated, userId);
+      this.emitChannelEvent('CHANNEL_UPDATE', payload);
+    }
+  }
+
   async deleteChannel(userId: string, channelId: string, auditLogReason?: string | null): Promise<void> {
     const channel = this.getChannelOrThrow(channelId);
 
