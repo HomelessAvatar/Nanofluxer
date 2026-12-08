@@ -83,6 +83,13 @@ export interface OidcStateEntry extends OidcStateInput {
   expiresAt: number;
 }
 
+export interface SudoCodeEntry {
+  userId: string;
+  code: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
 export interface EphemeralStoreOptions {
   now?: () => number;
   cleanupIntervalMs?: number;
@@ -90,6 +97,7 @@ export interface EphemeralStoreOptions {
 
 const DEFAULT_TYPING_TTL_MS = 10_000;
 const DEFAULT_OIDC_STATE_TTL_MS = 10 * 60 * 1000;
+const DEFAULT_SUDO_CODE_TTL_MS = 5 * 60 * 1000;
 const DEFAULT_CLEANUP_INTERVAL_MS = 30_000;
 
 /** In-memory ephemeral runtime store replacing Redis/Valkey for presence, typing, voice, rate limits, and OIDC state. */
@@ -100,6 +108,8 @@ export class EphemeralStore {
   private readonly voiceStatesByUser = new Map<string, VoiceStateEntry>();
   private readonly rateLimits = new Map<string, RateLimitBucket>();
   private readonly oidcStates = new Map<string, OidcStateEntry>();
+  private readonly sudoCodes = new Map<string, SudoCodeEntry>();
+  private readonly flowStates = new Map<string, { value: unknown; expiresAt: number }>();
   private cleanupTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(options: EphemeralStoreOptions = {}) {
@@ -335,6 +345,53 @@ export class EphemeralStore {
     return entry;
   }
 
+  putSudoCode(userId: string, code: string, ttlMs: number = DEFAULT_SUDO_CODE_TTL_MS): SudoCodeEntry {
+    const timestamp = this.now();
+    const entry: SudoCodeEntry = {
+      userId,
+      code,
+      createdAt: timestamp,
+      expiresAt: timestamp + Math.max(1, ttlMs),
+    };
+    this.sudoCodes.set(userId, entry);
+    return entry;
+  }
+
+  verifySudoCode(userId: string, code: string): boolean {
+    const entry = this.sudoCodes.get(userId);
+    if (!entry) return false;
+    if (this.now() >= entry.expiresAt) {
+      this.sudoCodes.delete(userId);
+      return false;
+    }
+    if (entry.code !== code) {
+      return false;
+    }
+    this.sudoCodes.delete(userId);
+    return true;
+  }
+
+  putFlowState<T>(key: string, value: T, ttlMs: number = 15 * 60 * 1000): void {
+    this.flowStates.set(key, {
+      value,
+      expiresAt: this.now() + Math.max(1, ttlMs),
+    });
+  }
+
+  getFlowState<T>(key: string): T | undefined {
+    const entry = this.flowStates.get(key);
+    if (!entry) return undefined;
+    if (this.now() >= entry.expiresAt) {
+      this.flowStates.delete(key);
+      return undefined;
+    }
+    return entry.value as T;
+  }
+
+  deleteFlowState(key: string): void {
+    this.flowStates.delete(key);
+  }
+
   pruneExpired(): number {
     const timestamp = this.now();
     let removed = 0;
@@ -372,6 +429,20 @@ export class EphemeralStore {
       }
     }
 
+    for (const [userId, entry] of this.sudoCodes.entries()) {
+      if (timestamp >= entry.expiresAt) {
+        this.sudoCodes.delete(userId);
+        removed += 1;
+      }
+    }
+
+    for (const [key, entry] of this.flowStates.entries()) {
+      if (timestamp >= entry.expiresAt) {
+        this.flowStates.delete(key);
+        removed += 1;
+      }
+    }
+
     return removed;
   }
 
@@ -385,5 +456,7 @@ export class EphemeralStore {
     this.voiceStatesByUser.clear();
     this.rateLimits.clear();
     this.oidcStates.clear();
+    this.sudoCodes.clear();
+    this.flowStates.clear();
   }
 }

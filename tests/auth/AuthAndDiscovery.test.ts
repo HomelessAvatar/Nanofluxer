@@ -3,6 +3,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { createHttpApp } from '../../src/app';
 import { AuthService } from '../../src/auth/AuthService';
+import { OidcService } from '../../src/auth/OidcService';
 import { loadConfig, type ConfigOverrides } from '../../src/config/Config';
 import { SnowflakeGenerator } from '../../src/core/Snowflake';
 import { openDatabase, type AppDatabase } from '../../src/db/Database';
@@ -954,5 +955,263 @@ describe('Local Auth & /users/@me', () => {
     } finally {
       db.close();
     }
+  });
+
+  test('self-service SSO status, link start, and unlink enforce password requirement', async () => {
+    const db = openDatabase(':memory:');
+    const store = new EphemeralStore({ cleanupIntervalMs: 0 });
+    const config = loadConfig({
+      server: { publicUrl: 'https://chat.example.com' },
+      oidc: {
+        enabled: true,
+        issuerUrl: 'https://sso.example.com',
+        clientId: 'nanofluxer-client',
+        providerName: 'Authelia',
+      },
+    });
+    const snowflakes = new SnowflakeGenerator({ workerId: 1 });
+    const email = new MemoryEmailDriver();
+    const authService = new AuthService({ db, config, snowflakes, store, email });
+    const oidcService = new OidcService({
+      db,
+      config,
+      snowflakes,
+      store,
+      authService,
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            issuer: 'https://sso.example.com',
+            authorization_endpoint: 'https://sso.example.com/authorize',
+            token_endpoint: 'https://sso.example.com/token',
+            jwks_uri: 'https://sso.example.com/jwks.json',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+    });
+    const app = createHttpApp({ config, db, snowflakes, store, emailDriver: email, authService, oidcService });
+    harnesses.push({ db, store, email, app });
+
+    // 1. Register local user (has password_hash)
+    const regRes = await app.request('/v1/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'sso_user@example.com', username: 'sso_user', password: 'password1234' }),
+    });
+    expect(regRes.status).toBe(200);
+    const user = (await regRes.json()) as { user_id: string; token: string };
+
+    // 2. Initially unlinked
+    const statusUnlinked = await app.request('/v1/users/@me/sso', {
+      headers: { Authorization: user.token },
+    });
+    expect(statusUnlinked.status).toBe(200);
+    expect(await statusUnlinked.json()).toEqual({
+      linked: false,
+      provider_name: null,
+      subject: null,
+      email: null,
+      can_unlink: false,
+    });
+
+    // 3. Start linking stores userId in OIDC state
+    const linkStartRes = await app.request('/v1/users/@me/sso/link/start', {
+      method: 'POST',
+      headers: { Authorization: user.token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ redirect_to: '/settings' }),
+    });
+    expect(linkStartRes.status).toBe(200);
+    const linkStartBody = (await linkStartRes.json()) as {
+      authorization_url: string;
+      state: string;
+      client_binding: string;
+    };
+    expect(linkStartBody.authorization_url).toContain('https://sso.example.com/authorize');
+    expect(linkStartBody.state.length).toBeGreaterThan(0);
+    expect(linkStartBody.client_binding.length).toBeGreaterThan(0);
+    const storedState = store.takeOidcState(linkStartBody.state);
+    expect(storedState?.userId).toBe(user.user_id);
+
+    // 4. Insert OIDC link -> can_unlink is true because local password exists
+    db.sqlite
+      .query(
+        `INSERT INTO user_oidc_links (id, user_id, issuer, subject, email)
+         VALUES (?, ?, 'https://sso.example.com', 'sub-123', 'sso_user@example.com')`,
+      )
+      .run(snowflakes.generateString(), user.user_id);
+
+    const statusLinked = await app.request('/v1/users/@me/sso', {
+      headers: { Authorization: user.token },
+    });
+    expect(statusLinked.status).toBe(200);
+    expect(await statusLinked.json()).toEqual({
+      linked: true,
+      provider_name: 'Authelia',
+      subject: 'sub-123',
+      email: 'sso_user@example.com',
+      can_unlink: true,
+    });
+
+    // 5. Unlink succeeds when password_hash is present
+    const unlinkOk = await app.request('/v1/users/@me/sso', {
+      method: 'DELETE',
+      headers: { Authorization: user.token },
+    });
+    expect(unlinkOk.status).toBe(204);
+
+    // 6. Re-link, remove local password -> can_unlink is false and DELETE fails with 400
+    db.sqlite
+      .query(
+        `INSERT INTO user_oidc_links (id, user_id, issuer, subject, email)
+         VALUES (?, ?, 'https://sso.example.com', 'sub-456', 'sso_user@example.com')`,
+      )
+      .run(snowflakes.generateString(), user.user_id);
+    db.sqlite.query('UPDATE users SET password_hash = NULL WHERE id = ?').run(user.user_id);
+
+    const statusNoPass = await app.request('/v1/users/@me/sso', {
+      headers: { Authorization: user.token },
+    });
+    expect(((await statusNoPass.json()) as { can_unlink: boolean }).can_unlink).toBe(false);
+
+    const unlinkFail = await app.request('/v1/users/@me/sso', {
+      method: 'DELETE',
+      headers: { Authorization: user.token },
+    });
+    expect(unlinkFail.status).toBe(400);
+  });
+
+  test('step-by-step email-change, bounced email-change, and password-change flows work end-to-end', async () => {
+    const { app, email } = createHarness({
+      email: { driver: 'smtp', from: 'noreply@example.com' },
+    });
+
+    const regRes = await app.request('/v1/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'flow_old@example.com',
+        username: 'flow_user',
+        password: 'initial-password-123',
+      }),
+    });
+    expect(regRes.status).toBe(200);
+    const { token } = (await regRes.json()) as { token: string };
+
+    const extractLastCode = () => {
+      const msg = email.sent[email.sent.length - 1]!;
+      const match = msg.text.match(/(\d{6})/);
+      return match![1]!;
+    };
+
+    // 1. Email change flow: start -> verify-original -> request-new -> resend-new -> verify-new
+    const startEmail = await app.request('/v1/users/@me/email-change/start', {
+      method: 'POST',
+      headers: { Authorization: token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'initial-password-123' }),
+    });
+    expect(startEmail.status).toBe(200);
+    const { ticket: emailTicket } = (await startEmail.json()) as { ticket: string };
+    const origCode = extractLastCode();
+
+    const verifyOrig = await app.request('/v1/users/@me/email-change/verify-original', {
+      method: 'POST',
+      headers: { Authorization: token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ticket: emailTicket, code: origCode }),
+    });
+    expect(verifyOrig.status).toBe(200);
+
+    const reqNew = await app.request('/v1/users/@me/email-change/request-new', {
+      method: 'POST',
+      headers: { Authorization: token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ticket: emailTicket, email: 'flow_new@example.com' }),
+    });
+    expect(reqNew.status).toBe(200);
+
+    const resendNew = await app.request('/v1/users/@me/email-change/resend-new', {
+      method: 'POST',
+      headers: { Authorization: token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ticket: emailTicket }),
+    });
+    expect(resendNew.status).toBe(204);
+    const newCode = extractLastCode();
+
+    const verifyNew = await app.request('/v1/users/@me/email-change/verify-new', {
+      method: 'POST',
+      headers: { Authorization: token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ticket: emailTicket, code: newCode }),
+    });
+    expect(verifyNew.status).toBe(200);
+    expect(((await verifyNew.json()) as { email: string }).email).toBe('flow_new@example.com');
+
+    // 2. Bounced email change flow: bounced/request-new -> bounced/resend-new -> bounced/verify-new
+    const bouncedReq = await app.request('/v1/users/@me/email-change/bounced/request-new', {
+      method: 'POST',
+      headers: { Authorization: token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'flow_bounced@example.com', password: 'initial-password-123' }),
+    });
+    expect(bouncedReq.status).toBe(200);
+    const { ticket: bouncedTicket } = (await bouncedReq.json()) as { ticket: string };
+
+    const bouncedResend = await app.request('/v1/users/@me/email-change/bounced/resend-new', {
+      method: 'POST',
+      headers: { Authorization: token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ticket: bouncedTicket }),
+    });
+    expect(bouncedResend.status).toBe(204);
+    const bouncedCode = extractLastCode();
+
+    const bouncedVerify = await app.request('/v1/users/@me/email-change/bounced/verify-new', {
+      method: 'POST',
+      headers: { Authorization: token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ticket: bouncedTicket, code: bouncedCode }),
+    });
+    expect(bouncedVerify.status).toBe(200);
+    expect(((await bouncedVerify.json()) as { email: string }).email).toBe('flow_bounced@example.com');
+
+    // 3. Password change flow: start -> resend -> verify -> complete
+    const startPw = await app.request('/v1/users/@me/password-change/start', {
+      method: 'POST',
+      headers: { Authorization: token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'initial-password-123' }),
+    });
+    expect(startPw.status).toBe(200);
+    const { ticket: pwTicket } = (await startPw.json()) as { ticket: string };
+
+    const resendPw = await app.request('/v1/users/@me/password-change/resend', {
+      method: 'POST',
+      headers: { Authorization: token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ticket: pwTicket }),
+    });
+    expect(resendPw.status).toBe(204);
+    const pwCode = extractLastCode();
+
+    const verifyPw = await app.request('/v1/users/@me/password-change/verify', {
+      method: 'POST',
+      headers: { Authorization: token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ticket: pwTicket, code: pwCode }),
+    });
+    expect(verifyPw.status).toBe(200);
+
+    const completePw = await app.request('/v1/users/@me/password-change/complete', {
+      method: 'POST',
+      headers: { Authorization: token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ticket: pwTicket, new_password: 'updated-password-456' }),
+    });
+    expect(completePw.status).toBe(204);
+
+    // Verify login works with new password and fails with old password
+    const loginNew = await app.request('/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'flow_bounced@example.com', password: 'updated-password-456' }),
+    });
+    expect(loginNew.status).toBe(200);
+
+    const loginOld = await app.request('/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'flow_bounced@example.com', password: 'initial-password-123' }),
+    });
+    expect(loginOld.status).toBe(400);
   });
 });

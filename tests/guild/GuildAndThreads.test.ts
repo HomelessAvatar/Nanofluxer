@@ -795,4 +795,134 @@ describe('Guilds, Channels, Roles, Invites, Threads, Forums & DMs', () => {
     });
     expect(recipientDelInv.status).toBe(204);
   });
+
+  test('Phase 1: guild vanity URL CRUD, 409 conflict, invite resolution, and forum post-data', async () => {
+    const { app } = createHarness();
+    const owner = await registerUser(app, 'vanityowner');
+    const otherOwner = await registerUser(app, 'vanityother');
+    const joiner = await registerUser(app, 'vanityjoiner');
+
+    const g1 = (await (
+      await app.request('/v1/guilds', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+        body: JSON.stringify({ name: 'Vanity Guild 1' }),
+      })
+    ).json()) as { id: string; system_channel_id: string | null };
+
+    const g2 = (await (
+      await app.request('/v1/guilds', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: otherOwner.token },
+        body: JSON.stringify({ name: 'Vanity Guild 2' }),
+      })
+    ).json()) as { id: string };
+
+    const textCh = (await (
+      await app.request(`/v1/guilds/${g1.id}/channels`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+        body: JSON.stringify({ name: 'welcome', type: ChannelTypes.GUILD_TEXT }),
+      })
+    ).json()) as { id: string };
+
+    // Initial GET returns { code: null, uses: 0 }
+    const initGet = await app.request(`/v1/guilds/${g1.id}/vanity-url`, {
+      headers: { Authorization: owner.token },
+    });
+    expect(initGet.status).toBe(200);
+    expect(await initGet.json()).toEqual({ code: null, uses: 0 });
+
+    // Non-member cannot GET/PATCH vanity URL
+    const nonMemberPatch = await app.request(`/v1/guilds/${g1.id}/vanity-url`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: joiner.token },
+      body: JSON.stringify({ code: 'hack-attempt' }),
+    });
+    expect(nonMemberPatch.status).toBe(403);
+
+    // Owner sets vanity URL
+    const setRes = await app.request(`/v1/guilds/${g1.id}/vanity-url`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ code: 'cool-guild' }),
+    });
+    expect(setRes.status).toBe(200);
+    expect(await setRes.json()).toEqual({ code: 'cool-guild', uses: 0 });
+
+    // Duplicate vanity code on another guild returns 409
+    const dupRes = await app.request(`/v1/guilds/${g2.id}/vanity-url`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: otherOwner.token },
+      body: JSON.stringify({ code: 'cool-guild' }),
+    });
+    expect(dupRes.status).toBe(409);
+
+    // Resolve vanity invite via GET /invites/:code
+    const getInvRes = await app.request('/v1/invites/cool-guild');
+    expect(getInvRes.status).toBe(200);
+    const invJson = (await getInvRes.json()) as {
+      code: string;
+      guild: { id: string; name: string };
+      channel: { id: string; name: string } | null;
+    };
+    expect(invJson.code).toBe('cool-guild');
+    expect(invJson.guild.id).toBe(g1.id);
+    expect(invJson.channel?.id).toBe(g1.system_channel_id ?? textCh.id);
+
+    // Join via POST /invites/:code
+    const joinRes = await app.request('/v1/invites/cool-guild', {
+      method: 'POST',
+      headers: { Authorization: joiner.token },
+    });
+    expect(joinRes.status).toBe(200);
+
+    // Joiner is now a member of g1, but lacks MANAGE_GUILD
+    const memberVanityGet = await app.request(`/v1/guilds/${g1.id}/vanity-url`, {
+      headers: { Authorization: joiner.token },
+    });
+    expect(memberVanityGet.status).toBe(403);
+
+    // Forum post-data: create forum + post, check starter_message and message_count
+    const forumRes = await app.request(`/v1/guilds/${g1.id}/channels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ name: 'forum-help', type: ChannelTypes.GUILD_FORUM }),
+    });
+    const forum = (await forumRes.json()) as { id: string };
+    const postRes = await app.request(`/v1/channels/${forum.id}/threads`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ name: 'First post', message: { content: 'Starter body' } }),
+    });
+    expect(postRes.status).toBe(201);
+    const post = (await postRes.json()) as { id: string };
+
+    const postDataRes = await app.request(`/v1/channels/${post.id}/post-data`, {
+      headers: { Authorization: joiner.token },
+    });
+    expect(postDataRes.status).toBe(200);
+    const postData = (await postDataRes.json()) as {
+      starter_message: { id: string; content: string } | null;
+      message_count: number;
+    };
+    expect(postData.starter_message?.content).toBe('Starter body');
+    expect(postData.message_count).toBe(1);
+
+    // Non-member cannot read post-data
+    const outsiderPostData = await app.request(`/v1/channels/${post.id}/post-data`, {
+      headers: { Authorization: otherOwner.token },
+    });
+    expect(outsiderPostData.status).toBe(403);
+
+    // Delete vanity URL
+    const delRes = await app.request(`/v1/guilds/${g1.id}/vanity-url`, {
+      method: 'DELETE',
+      headers: { Authorization: owner.token },
+    });
+    expect(delRes.status).toBe(204);
+
+    const afterDelInv = await app.request('/v1/invites/cool-guild');
+    expect(afterDelInv.status).toBe(404);
+  });
 });

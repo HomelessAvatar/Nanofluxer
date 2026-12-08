@@ -3,7 +3,7 @@
 import type { AuthService, UserPartialResponse, UserRecord } from '../auth/AuthService';
 import type { AppConfig } from '../config/Config';
 import { APIErrorCodes } from '../core/Constants';
-import { BadRequestError, NotFoundError } from '../core/Errors';
+import { BadRequestError, ForbiddenError, NotFoundError } from '../core/Errors';
 import type { SnowflakeGenerator } from '../core/Snowflake';
 import type { AppDatabase } from '../db/Database';
 import type { EventBus } from '../runtime/EventBus';
@@ -44,11 +44,15 @@ export interface SocialServiceDeps {
 export class SocialService {
   private readonly db: AppDatabase;
   private readonly authService: AuthService;
+  private readonly snowflakes: SnowflakeGenerator;
   private readonly bus?: EventBus;
+  private readonly harvests = new Map<string, { id: string; user_id: string; status: string; created_at: string }>();
+  private readonly latestHarvestByUser = new Map<string, string>();
 
   constructor(deps: SocialServiceDeps) {
     this.db = deps.db;
     this.authService = deps.authService;
+    this.snowflakes = deps.snowflakes;
     this.bus = deps.bus;
   }
 
@@ -610,5 +614,64 @@ export class SocialService {
       }
     });
     this.bus?.emit('USER_DISABLED', { id: userId });
+  }
+
+  getLatestHarvest(userId: string): { id: string; status: string; created_at: string } | null {
+    const latestId = this.latestHarvestByUser.get(userId);
+    if (!latestId) return null;
+    const entry = this.harvests.get(latestId);
+    if (!entry) return null;
+    return { id: entry.id, status: entry.status, created_at: entry.created_at };
+  }
+
+  createHarvest(userId: string): { id: string; status: string; created_at: string } {
+    const id = this.snowflakes.generateString();
+    const createdAt = new Date().toISOString();
+    this.harvests.set(id, { id, user_id: userId, status: 'completed', created_at: createdAt });
+    this.latestHarvestByUser.set(userId, id);
+    return { id, status: 'completed', created_at: createdAt };
+  }
+
+  downloadHarvest(userId: string, harvestId: string): Record<string, unknown> {
+    const entry = this.harvests.get(harvestId);
+    if (!entry) {
+      throw new NotFoundError({ message: 'Data harvest not found' });
+    }
+    if (entry.user_id !== userId) {
+      throw new ForbiddenError({
+        code: APIErrorCodes.ACCESS_DENIED,
+        message: 'Cannot download another user data harvest',
+      });
+    }
+
+    const userRecord = this.authService.getUserById(userId);
+    const user = userRecord ? this.authService.toPrivateUser(userRecord) : null;
+    const guilds = this.db.sqlite
+      .query(
+        `SELECT g.id, g.name, g.owner_id, gm.joined_at, gm.nick
+         FROM guild_members gm
+         JOIN guilds g ON g.id = gm.guild_id
+         WHERE gm.user_id = ?`,
+      )
+      .all(userId);
+    const relationships = this.listRelationships(userId);
+    const messages = this.db.sqlite
+      .query(
+        `SELECT id, channel_id, content, created_at, edited_timestamp
+         FROM messages
+         WHERE author_id = ?
+         ORDER BY id DESC
+         LIMIT 1000`,
+      )
+      .all(userId);
+
+    return {
+      harvest_id: entry.id,
+      exported_at: new Date().toISOString(),
+      user,
+      guilds,
+      relationships,
+      messages,
+    };
   }
 }

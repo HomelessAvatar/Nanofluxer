@@ -295,11 +295,24 @@ export function SocialController(app: Hono<AppEnv>, deps: SocialControllerDeps):
     return ctx.json(socialService.bulkDeleteMyMessages(user.id, { channelId: ctx.req.param('channel_id') }));
   });
 
-  app.get('/users/@me/harvest/latest', requireAuth, (ctx) => ctx.json(null));
-  app.post('/users/@me/harvest', requireAuth, (ctx) =>
-    ctx.json({ id: 'harvest_unavailable', status: 'completed', created_at: new Date().toISOString() }),
-  );
-  app.post('/users/@me/harvest/filtered', requireAuth, (ctx) =>
-    ctx.json({ id: 'harvest_unavailable', status: 'completed', created_at: new Date().toISOString() }),
-  );
+  app.get('/users/@me/harvest/latest', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    return ctx.json(socialService.getLatestHarvest(user.id));
+  });
+  app.post('/users/@me/harvest', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    return ctx.json(socialService.createHarvest(user.id));
+  });
+  app.post('/users/@me/harvest/filtered', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    return ctx.json(socialService.createHarvest(user.id));
+  });
+  app.get('/users/@me/harvest/:harvest_id/download', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const harvestId = ctx.req.param('harvest_id');
+    const bundle = socialService.downloadHarvest(user.id, harvestId);
+    ctx.header('Content-Type', 'application/json; charset=utf-8');
+    ctx.header('Content-Disposition', `attachment; filename="harvest-${harvestId}.json"`);
+    return ctx.body(JSON.stringify(bundle), 200);
+  });
 }

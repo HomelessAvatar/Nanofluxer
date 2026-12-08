@@ -130,6 +130,59 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
     return ctx.json({ guild_id: ctx.req.param('guild_id'), visited: true });
   });
 
+  app.get('/discovery/guilds/:guild_id/channels/:channel_id', (ctx) => {
+    const guildId = ctx.req.param('guild_id');
+    const channelId = ctx.req.param('channel_id');
+    const row = db.sqlite
+      .query(
+        `SELECT g.id AS guild_id, g.name AS guild_name, g.icon_hash AS guild_icon,
+                c.id AS channel_id, c.name AS channel_name, c.type AS channel_type
+         FROM guild_discovery gd
+         JOIN guilds g ON g.id = gd.guild_id
+         JOIN channels c ON c.guild_id = g.id AND c.id = ?
+         WHERE gd.guild_id = ? AND gd.listed = 1`,
+      )
+      .get(channelId, guildId) as {
+      guild_id: string;
+      guild_name: string;
+      guild_icon: string | null;
+      channel_id: string;
+      channel_name: string;
+      channel_type: number;
+    } | null;
+    if (!row) throw new NotFoundError({ message: 'Discoverable guild channel not found' });
+    return ctx.json({
+      guild: { id: row.guild_id, name: row.guild_name, icon: row.guild_icon },
+      channel: { id: row.channel_id, name: row.channel_name, type: row.channel_type },
+    });
+  });
+
+  app.get('/emojis/:emoji_id/source', requireAuth, (ctx) => {
+    const row = db.sqlite
+      .query(
+        `SELECT g.id, g.name, g.icon_hash AS icon
+         FROM guild_emojis e
+         JOIN guilds g ON g.id = e.guild_id
+         WHERE e.id = ?`,
+      )
+      .get(ctx.req.param('emoji_id')) as { id: string; name: string; icon: string | null } | null;
+    if (!row) throw new NotFoundError({ message: 'Emoji not found' });
+    return ctx.json({ guild: row });
+  });
+
+  app.get('/stickers/:sticker_id/source', requireAuth, (ctx) => {
+    const row = db.sqlite
+      .query(
+        `SELECT g.id, g.name, g.icon_hash AS icon
+         FROM guild_stickers s
+         JOIN guilds g ON g.id = s.guild_id
+         WHERE s.id = ?`,
+      )
+      .get(ctx.req.param('sticker_id')) as { id: string; name: string; icon: string | null } | null;
+    if (!row) throw new NotFoundError({ message: 'Sticker not found' });
+    return ctx.json({ guild: row });
+  });
+
   app.get('/guilds/:guild_id/discovery', requireAuth, (ctx) => {
     const guildId = ctx.req.param('guild_id');
     const row = db.sqlite
@@ -420,17 +473,125 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
   });
 
   // --- Favorite Memes ---
-  app.get('/users/@me/memes', requireAuth, (ctx) => {
+  const resolveMemeUserId = (paramUserId: string, authUserId: string): string => {
+    if (paramUserId !== '@me' && paramUserId !== authUserId) {
+      throw new ForbiddenError({ message: "Cannot access another user's memes" });
+    }
+    return authUserId;
+  };
+
+  const saveMessageMemeSchema = z.object({
+    name: z.string().trim().min(1).max(64).optional(),
+    url: z.string().url().max(2048).optional(),
+    width: z.number().int().positive().optional(),
+    height: z.number().int().positive().optional(),
+  });
+
+  const saveMessageAsMeme = async (
+    userId: string,
+    channelId: string,
+    messageId: string,
+    bodyText: Promise<string>,
+  ) => {
+    const msg = db.sqlite
+      .query('SELECT id, channel_id, guild_id, content, embeds_json FROM messages WHERE id = ? AND channel_id = ?')
+      .get(messageId, channelId) as {
+      id: string;
+      channel_id: string;
+      guild_id: string | null;
+      content: string;
+      embeds_json: string;
+    } | null;
+    if (!msg) throw new NotFoundError({ message: 'Message not found' });
+
+    if (msg.guild_id) {
+      const member = db.sqlite
+        .query('SELECT 1 FROM guild_members WHERE guild_id = ? AND user_id = ?')
+        .get(msg.guild_id, userId);
+      if (!member) throw new ForbiddenError({ message: 'Missing access to channel' });
+    } else {
+      const recipient = db.sqlite
+        .query('SELECT 1 FROM dm_recipients WHERE channel_id = ? AND user_id = ?')
+        .get(channelId, userId);
+      if (!recipient) throw new ForbiddenError({ message: 'Missing access to channel' });
+    }
+
+    const body = await parseBodySchema(bodyText, saveMessageMemeSchema, true);
+    const attachment = db.sqlite
+      .query('SELECT id, filename FROM attachments WHERE message_id = ? ORDER BY id ASC LIMIT 1')
+      .get(messageId) as { id: string; filename: string } | null;
+
+    let resolvedUrl = body.url;
+    if (!resolvedUrl && attachment) {
+      resolvedUrl = `/v1/media/attachments/${attachment.id}`;
+    }
+    if (!resolvedUrl) {
+      try {
+        const embeds = JSON.parse(msg.embeds_json || '[]') as Array<{
+          url?: string;
+          image?: { url?: string };
+          thumbnail?: { url?: string };
+        }>;
+        const firstEmbed = embeds[0];
+        resolvedUrl = firstEmbed?.image?.url ?? firstEmbed?.thumbnail?.url ?? firstEmbed?.url;
+      } catch {
+        // Ignore malformed embeds JSON.
+      }
+    }
+    if (!resolvedUrl) {
+      const urlMatch = msg.content.match(/https?:\/\/\S+/);
+      if (urlMatch) resolvedUrl = urlMatch[0];
+    }
+    if (!resolvedUrl) {
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_FORM_BODY,
+        message: 'Message does not contain a meme URL or attachment',
+      });
+    }
+
+    const name = body.name ?? attachment?.filename ?? 'meme';
+    const id = snowflakes.generateString();
+    db.sqlite
+      .query('INSERT INTO user_favorite_memes (id, user_id, name, url, width, height) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(id, userId, name, resolvedUrl, body.width ?? null, body.height ?? null);
+    return { id, name, url: resolvedUrl, width: body.width ?? null, height: body.height ?? null };
+  };
+
+  app.put('/channels/:channel_id/messages/:message_id/memes', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
+    const saved = await saveMessageAsMeme(
+      user.id,
+      ctx.req.param('channel_id'),
+      ctx.req.param('message_id'),
+      ctx.req.text(),
+    );
+    return ctx.json(saved, 201);
+  });
+
+  app.post('/channels/:channel_id/messages/:message_id/memes', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const saved = await saveMessageAsMeme(
+      user.id,
+      ctx.req.param('channel_id'),
+      ctx.req.param('message_id'),
+      ctx.req.text(),
+    );
+    return ctx.json(saved, 201);
+  });
+
+  app.get('/users/:user_id/memes', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const targetUserId = resolveMemeUserId(ctx.req.param('user_id'), user.id);
     return ctx.json(
       db.sqlite
         .query('SELECT id, name, url, width, height, created_at FROM user_favorite_memes WHERE user_id = ? ORDER BY created_at DESC')
-        .all(user.id),
+        .all(targetUserId),
     );
   });
 
-  app.post('/users/@me/memes', requireAuth, async (ctx) => {
+  app.post('/users/:user_id/memes', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
+    const targetUserId = resolveMemeUserId(ctx.req.param('user_id'), user.id);
     const body = await parseBodySchema(
       ctx.req.text(),
       z.object({
@@ -443,16 +604,17 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
     const id = snowflakes.generateString();
     db.sqlite
       .query('INSERT INTO user_favorite_memes (id, user_id, name, url, width, height) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(id, user.id, body.name, body.url, body.width ?? null, body.height ?? null);
+      .run(id, targetUserId, body.name, body.url, body.width ?? null, body.height ?? null);
     return ctx.json({ id, name: body.name, url: body.url, width: body.width ?? null, height: body.height ?? null }, 201);
   });
 
-  app.patch('/users/@me/memes/:meme_id', requireAuth, async (ctx) => {
+  app.patch('/users/:user_id/memes/:meme_id', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
+    const targetUserId = resolveMemeUserId(ctx.req.param('user_id'), user.id);
     const memeId = ctx.req.param('meme_id');
     const row = db.sqlite
       .query('SELECT id, name, url, width, height FROM user_favorite_memes WHERE id = ? AND user_id = ?')
-      .get(memeId, user.id) as { id: string; name: string; url: string; width: number | null; height: number | null } | null;
+      .get(memeId, targetUserId) as { id: string; name: string; url: string; width: number | null; height: number | null } | null;
     if (!row) throw new NotFoundError({ message: 'Meme not found' });
     const body = await parseBodySchema(ctx.req.text(), z.object({ name: z.string().trim().min(1).max(64).optional() }), true);
     const nextName = body.name ?? row.name;
@@ -460,13 +622,16 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
     return ctx.json({ ...row, name: nextName });
   });
 
-  app.delete('/users/@me/memes/:meme_id', requireAuth, (ctx) => {
+  app.delete('/users/:user_id/memes/:meme_id', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
-    db.sqlite.query('DELETE FROM user_favorite_memes WHERE id = ? AND user_id = ?').run(ctx.req.param('meme_id'), user.id);
+    const targetUserId = resolveMemeUserId(ctx.req.param('user_id'), user.id);
+    db.sqlite.query('DELETE FROM user_favorite_memes WHERE id = ? AND user_id = ?').run(ctx.req.param('meme_id'), targetUserId);
     return ctx.body(null, 204);
   });
 
-  app.post('/users/@me/favorite-gifs/resolve', requireAuth, async (ctx) => {
+  app.post('/users/:user_id/favorite-gifs/resolve', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    resolveMemeUserId(ctx.req.param('user_id'), user.id);
     const body = await parseBodySchema(ctx.req.text(), z.object({ urls: z.array(z.string()).max(50).optional() }), true);
     return ctx.json({ gifs: (body.urls ?? []).map((url) => ({ url, resolved: url })) });
   });

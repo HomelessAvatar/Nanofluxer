@@ -36,6 +36,18 @@ const StreamPreviewUploadBodySchema = z.object({
   content_type: z.string().min(1).max(64).optional(),
 });
 
+const GuildVoiceStateParamsSchema = z.object({
+  guild_id: SnowflakeSchema,
+  user_id: z.union([z.literal('@me'), SnowflakeSchema]),
+});
+
+const GuildVoiceStatePatchSchema = z.object({
+  channel_id: SnowflakeSchema.nullish(),
+  mute: z.boolean().optional(),
+  deaf: z.boolean().optional(),
+  suppress: z.boolean().optional(),
+});
+
 const STREAM_PREVIEW_MAX_BYTES = 512 * 1024;
 const STREAM_PREVIEW_MAX_ENTRIES = 200;
 
@@ -191,6 +203,20 @@ export function VoiceController(app: Hono<AppEnv>, deps: VoiceControllerDeps): v
   app.delete('/streams/:stream_key/preview', requireAuth, (ctx) => {
     const streamKey = ctx.req.param('stream_key');
     streamPreviews.delete(streamKey);
+    return ctx.body(null, 204);
+  });
+
+  app.patch('/guilds/:guild_id/voice-states/:user_id', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const paramsParsed = GuildVoiceStateParamsSchema.safeParse({
+      guild_id: ctx.req.param('guild_id'),
+      user_id: ctx.req.param('user_id'),
+    });
+    if (!paramsParsed.success) {
+      throw ValidationError.fromZodError(paramsParsed.error);
+    }
+    const body = await parseOptionalJsonBody(ctx, GuildVoiceStatePatchSchema);
+    liveKitService.updateGuildVoiceState(user.id, paramsParsed.data.guild_id, paramsParsed.data.user_id, body);
     return ctx.body(null, 204);
   });
 }

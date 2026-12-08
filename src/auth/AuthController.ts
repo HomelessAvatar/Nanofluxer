@@ -171,6 +171,41 @@ const SessionsLogoutBodySchema = z.object({
   session_id_hashes: z.array(z.string().min(1)).max(200),
 });
 
+const FlowStartBodySchema = z.object({
+  password: z.string().min(1).max(256).optional(),
+});
+
+const FlowVerifyCodeBodySchema = z.object({
+  ticket: z.string().trim().min(1).max(256),
+  code: z.string().trim().min(1).max(32),
+});
+
+const FlowTicketBodySchema = z.object({
+  ticket: z.string().trim().min(1).max(256),
+});
+
+const EmailChangeRequestNewBodySchema = z.object({
+  ticket: z.string().trim().min(1).max(256),
+  email: z.string().trim().email().max(254),
+});
+
+const EmailChangeBouncedRequestNewBodySchema = z.object({
+  email: z.string().trim().email().max(254),
+  password: z.string().min(1).max(256).optional(),
+  ticket: z.string().trim().min(1).max(256).optional(),
+});
+
+const PasswordChangeCompleteBodySchema = z
+  .object({
+    ticket: z.string().trim().min(1).max(256),
+    new_password: z.string().min(8).max(256).optional(),
+    password: z.string().min(8).max(256).optional(),
+  })
+  .refine((v) => Boolean(v.new_password || v.password), {
+    message: 'New password is required',
+    path: ['new_password'],
+  });
+
 async function parseJsonBody<T extends z.ZodTypeAny>(
   ctx: Context<AppEnv>,
   schema: T,
@@ -270,6 +305,27 @@ export function AuthController(app: Hono<AppEnv>, deps: AuthControllerDeps): voi
       });
       return ctx.json(result);
     });
+
+    app.get('/users/@me/sso', requireAuth, (ctx) => {
+      const user = ctx.get('user')!;
+      return ctx.json(oidcService.getUserSsoStatus(user.id));
+    });
+
+    app.delete('/users/@me/sso', requireAuth, (ctx) => {
+      const user = ctx.get('user')!;
+      oidcService.unlinkUserSso(user.id);
+      return ctx.body(null, 204);
+    });
+
+    app.post('/users/@me/sso/link/start', requireAuth, async (ctx) => {
+      const user = ctx.get('user')!;
+      const body = await parseJsonBody(ctx, SsoStartBodySchema, { allowEmpty: true });
+      const result = await oidcService.startLogin(body.redirect_to ?? undefined, {
+        redirectUri: body.redirect_uri ?? undefined,
+        userId: user.id,
+      });
+      return ctx.json(result);
+    });
   }
 
   app.post('/auth/register', async (ctx) => {
@@ -351,6 +407,19 @@ export function AuthController(app: Hono<AppEnv>, deps: AuthControllerDeps): voi
     return ctx.json(authService.getUserProfile(viewer.id, targetUserId, { guildId }));
   });
 
+  app.get('/users/@me/guilds/:guild_id/settings', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const guildId = ctx.req.param('guild_id');
+    return ctx.json(authService.getUserGuildSettings(user.id, guildId));
+  });
+
+  app.put('/users/@me/guilds/:guild_id/settings', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const guildId = ctx.req.param('guild_id');
+    const body = await parseJsonBody(ctx, UserGuildSettingsPatchSchema, { allowEmpty: true });
+    return ctx.json(authService.updateUserGuildSettings(user.id, guildId, body));
+  });
+
   app.patch('/users/@me/guilds/:guild_id/settings', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const guildId = ctx.req.param('guild_id');
@@ -376,6 +445,89 @@ export function AuthController(app: Hono<AppEnv>, deps: AuthControllerDeps): voi
     const user = ctx.get('user')!;
     const body = await parseJsonBody(ctx, SessionsLogoutBodySchema);
     authService.logoutSessions(user.id, body.session_id_hashes);
+    return ctx.body(null, 204);
+  });
+
+  app.post('/users/@me/email-change/start', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJsonBody(ctx, FlowStartBodySchema, { allowEmpty: true });
+    return ctx.json(await authService.startEmailChange(user.id, body.password));
+  });
+
+  app.post('/users/@me/email-change/verify-original', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJsonBody(ctx, FlowVerifyCodeBodySchema);
+    return ctx.json(authService.verifyOriginalEmailChange(user.id, body.ticket, body.code));
+  });
+
+  app.post('/users/@me/email-change/resend-original', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJsonBody(ctx, FlowTicketBodySchema);
+    await authService.resendOriginalEmailChange(user.id, body.ticket);
+    return ctx.body(null, 204);
+  });
+
+  app.post('/users/@me/email-change/request-new', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJsonBody(ctx, EmailChangeRequestNewBodySchema);
+    return ctx.json(await authService.requestNewEmailChange(user.id, body.ticket, body.email));
+  });
+
+  app.post('/users/@me/email-change/resend-new', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJsonBody(ctx, FlowTicketBodySchema);
+    await authService.resendNewEmailChange(user.id, body.ticket);
+    return ctx.body(null, 204);
+  });
+
+  app.post('/users/@me/email-change/verify-new', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJsonBody(ctx, FlowVerifyCodeBodySchema);
+    return ctx.json(authService.verifyNewEmailChange(user.id, body.ticket, body.code));
+  });
+
+  app.post('/users/@me/email-change/bounced/request-new', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJsonBody(ctx, EmailChangeBouncedRequestNewBodySchema);
+    return ctx.json(await authService.requestBouncedNewEmailChange(user.id, body));
+  });
+
+  app.post('/users/@me/email-change/bounced/resend-new', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJsonBody(ctx, FlowTicketBodySchema);
+    await authService.resendNewEmailChange(user.id, body.ticket);
+    return ctx.body(null, 204);
+  });
+
+  app.post('/users/@me/email-change/bounced/verify-new', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJsonBody(ctx, FlowVerifyCodeBodySchema);
+    return ctx.json(authService.verifyNewEmailChange(user.id, body.ticket, body.code));
+  });
+
+  app.post('/users/@me/password-change/start', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJsonBody(ctx, FlowStartBodySchema, { allowEmpty: true });
+    return ctx.json(await authService.startPasswordChange(user.id, body.password));
+  });
+
+  app.post('/users/@me/password-change/verify', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJsonBody(ctx, FlowVerifyCodeBodySchema);
+    return ctx.json(authService.verifyPasswordChange(user.id, body.ticket, body.code));
+  });
+
+  app.post('/users/@me/password-change/resend', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJsonBody(ctx, FlowTicketBodySchema);
+    await authService.resendPasswordChange(user.id, body.ticket);
+    return ctx.body(null, 204);
+  });
+
+  app.post('/users/@me/password-change/complete', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJsonBody(ctx, PasswordChangeCompleteBodySchema);
+    await authService.completePasswordChange(user.id, body.ticket, (body.new_password ?? body.password)!);
     return ctx.body(null, 204);
   });
 }

@@ -1030,4 +1030,92 @@ describe('Voice, DM Calls & LiveKit Integration', () => {
     });
     expect(afterDel.status).toBe(404);
   });
+
+  test('Phase 1: PATCH /guilds/:guild_id/voice-states/:user_id supports server mute/deaf/move and @me suppress', async () => {
+    const harness = createVoiceHarness();
+    const alice = await registerUser(harness.baseUrl, 'mod_alice');
+    const bob = await registerUser(harness.baseUrl, 'mod_bob');
+    const carol = await registerUser(harness.baseUrl, 'mod_carol');
+
+    const { guildId, voiceChannelId } = await setupGuildWithVoice(harness.baseUrl, alice.token, bob.token);
+    const voice2Res = await fetch(`${harness.baseUrl}/v1/guilds/${guildId}/channels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ name: 'Voice 2', type: ChannelTypes.GUILD_VOICE }),
+    });
+    const voice2 = (await voice2Res.json()) as { id: string };
+
+    const aliceConn = await connectAndIdentify(harness, alice.token);
+    const bobConn = await connectAndIdentify(harness, bob.token);
+
+    // Carol is not in voice -> 404
+    const notInVoiceRes = await fetch(`${harness.baseUrl}/v1/guilds/${guildId}/voice-states/${carol.userId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ mute: true }),
+    });
+    expect(notInVoiceRes.status).toBe(404);
+
+    // Bob and Alice join voiceChannelId
+    bobConn.client.send({
+      op: GatewayOpcodes.VOICE_STATE_UPDATE,
+      d: { guild_id: guildId, channel_id: voiceChannelId },
+    });
+    await bobConn.client.waitFor((f) => f.t === 'VOICE_SERVER_UPDATE');
+
+    aliceConn.client.send({
+      op: GatewayOpcodes.VOICE_STATE_UPDATE,
+      d: { guild_id: guildId, channel_id: voiceChannelId },
+    });
+    await aliceConn.client.waitFor((f) => f.t === 'VOICE_SERVER_UPDATE');
+
+    // Bob lacks MUTE_MEMBERS -> 403
+    const unauthMute = await fetch(`${harness.baseUrl}/v1/guilds/${guildId}/voice-states/${alice.userId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: bob.token },
+      body: JSON.stringify({ mute: true }),
+    });
+    expect(unauthMute.status).toBe(403);
+
+    // Alice server-mutes and server-deafens Bob -> 204 + VOICE_STATE_UPDATE
+    bobConn.client.frames.length = 0;
+    const modMute = await fetch(`${harness.baseUrl}/v1/guilds/${guildId}/voice-states/${bob.userId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ mute: true, deaf: true }),
+    });
+    expect(modMute.status).toBe(204);
+    const muteEvent = await bobConn.client.waitFor(
+      (f) => f.t === 'VOICE_STATE_UPDATE' && f.d?.user_id === bob.userId && f.d?.mute === true,
+    );
+    expect(muteEvent.d.deaf).toBe(true);
+    expect(harness.store.getUserVoiceState(bob.userId)?.mute).toBe(true);
+    expect(harness.store.getUserVoiceState(bob.userId)?.deaf).toBe(true);
+
+    // Alice moves Bob to voice2 -> 204 + VOICE_STATE_UPDATE
+    const modMove = await fetch(`${harness.baseUrl}/v1/guilds/${guildId}/voice-states/${bob.userId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+      body: JSON.stringify({ channel_id: voice2.id }),
+    });
+    expect(modMove.status).toBe(204);
+    const moveEvent = await bobConn.client.waitFor(
+      (f) => f.t === 'VOICE_STATE_UPDATE' && f.d?.user_id === bob.userId && f.d?.channel_id === voice2.id,
+    );
+    expect(moveEvent.d.channel_id).toBe(voice2.id);
+    expect(harness.store.getUserVoiceState(bob.userId)?.channelId).toBe(voice2.id);
+
+    // Bob can update @me suppress without mod perms -> 204 + VOICE_STATE_UPDATE
+    const selfSuppress = await fetch(`${harness.baseUrl}/v1/guilds/${guildId}/voice-states/@me`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: bob.token },
+      body: JSON.stringify({ suppress: true }),
+    });
+    expect(selfSuppress.status).toBe(204);
+    const suppressEvent = await bobConn.client.waitFor(
+      (f) => f.t === 'VOICE_STATE_UPDATE' && f.d?.user_id === bob.userId && f.d?.suppress === true,
+    );
+    expect(suppressEvent.d.suppress).toBe(true);
+    expect(harness.store.getUserVoiceState(bob.userId)?.suppress).toBe(true);
+  });
 });

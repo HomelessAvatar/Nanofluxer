@@ -32,6 +32,10 @@ const GuildUpdateSchema = z.object({
   default_message_notifications: z.number().int().min(0).max(1).optional(),
 });
 
+const VanityUrlUpdateSchema = z.object({
+  code: z.string().regex(/^[a-zA-Z0-9_-]{2,32}$/).nullable(),
+});
+
 const RoleCreateSchema = z.object({
   name: z.string().trim().min(1).max(100).optional(),
   permissions: PermissionMaskSchema.optional(),
@@ -234,6 +238,23 @@ export function GuildController(app: Hono<AppEnv>, deps: GuildControllerDeps): v
     return ctx.body(null, 204);
   });
 
+  app.get('/guilds/:guild_id/vanity-url', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    return ctx.json(guildService.getGuildVanityUrl(user.id, ctx.req.param('guild_id')));
+  });
+
+  app.patch('/guilds/:guild_id/vanity-url', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJson(ctx, VanityUrlUpdateSchema);
+    return ctx.json(guildService.updateGuildVanityUrl(user.id, ctx.req.param('guild_id'), body.code));
+  });
+
+  app.delete('/guilds/:guild_id/vanity-url', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    guildService.deleteGuildVanityUrl(user.id, ctx.req.param('guild_id'));
+    return ctx.body(null, 204);
+  });
+
   // ---- Roles ----
   app.get('/guilds/:guild_id/roles', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
@@ -331,6 +352,11 @@ export function GuildController(app: Hono<AppEnv>, deps: GuildControllerDeps): v
   app.get('/channels/:channel_id', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
     return ctx.json(guildService.getChannel(user.id, ctx.req.param('channel_id')));
+  });
+
+  app.get('/channels/:channel_id/post-data', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    return ctx.json(guildService.getChannelPostData(user.id, ctx.req.param('channel_id')));
   });
 
   app.patch('/channels/:channel_id', requireAuth, async (ctx) => {

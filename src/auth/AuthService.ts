@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomInt } from 'node:crypto';
 import type { AppConfig } from '../config/Config';
 import { APIErrorCodes, InviteTypes } from '../core/Constants';
 import {
@@ -1191,6 +1191,26 @@ export class AuthService {
     return profile;
   }
 
+  getUserGuildSettings(userId: string, rawGuildId: string): UserGuildSettingsResponse {
+    const storageGuildId = rawGuildId === '@me' ? '@me' : rawGuildId;
+    const responseGuildId = storageGuildId === '@me' ? null : storageGuildId;
+    const defaults = createDefaultUserGuildSettings(responseGuildId);
+    const row = this.db.sqlite
+      .query('SELECT settings_json, version FROM user_guild_settings WHERE user_id = ? AND guild_id = ?')
+      .get(userId, storageGuildId) as { settings_json: string; version: number } | null;
+
+    if (!row) {
+      return defaults;
+    }
+
+    try {
+      const parsed = JSON.parse(row.settings_json) as Record<string, unknown>;
+      return { ...defaults, ...parsed, guild_id: responseGuildId, version: row.version };
+    } catch {
+      return { ...defaults, version: row.version };
+    }
+  }
+
   listUserGuildSettings(userId: string): UserGuildSettingsResponse[] {
     const rows = this.db.sqlite
       .query('SELECT guild_id, settings_json, version FROM user_guild_settings WHERE user_id = ?')
@@ -1403,5 +1423,367 @@ export class AuthService {
       subject: 'Verify your Nanofluxer email address',
       text: `Verify your email address with token: ${token}\n\nVerification link: ${baseUrl}/verify?token=${token}`,
     });
+  }
+
+  private generateVerificationCode(): string {
+    return String(randomInt(100000, 1000000));
+  }
+
+  private async verifyPasswordIfSet(user: UserRecord, password?: string): Promise<void> {
+    if (user.password_hash !== null) {
+      if (!password || !(await Bun.password.verify(password, user.password_hash))) {
+        throw ValidationError.fromPath('password', APIErrorCodes.INVALID_FORM_BODY, 'Current password is incorrect');
+      }
+    }
+  }
+
+  private async sendFlowCode(to: string, subject: string, code: string): Promise<void> {
+    if (this.config.email.driver !== 'none') {
+      await this.email.send({
+        to,
+        subject,
+        text: `Your verification code is: ${code}`,
+      });
+    }
+  }
+
+  async startEmailChange(
+    userId: string,
+    password?: string,
+  ): Promise<{ ticket: string; email: string | null; requires_original_verification: boolean }> {
+    const user = this.getUserById(userId);
+    if (!user) {
+      throw new NotFoundError({ message: 'User not found' });
+    }
+    await this.verifyPasswordIfSet(user, password);
+
+    const ticket = randomBytes(24).toString('base64url');
+    const requiresOriginal = Boolean(user.email);
+    let originalCodeHash: string | null = null;
+
+    if (user.email) {
+      const code = this.generateVerificationCode();
+      originalCodeHash = sha256Hex(code);
+      await this.sendFlowCode(user.email, 'Verify your current email address', code);
+    }
+
+    this.store.putFlowState(`email_change:${ticket}`, {
+      userId: user.id,
+      bounced: false,
+      originalVerified: !requiresOriginal,
+      originalCodeHash,
+      newEmail: null as string | null,
+      newCodeHash: null as string | null,
+    });
+
+    return {
+      ticket,
+      email: user.email,
+      requires_original_verification: requiresOriginal,
+    };
+  }
+
+  verifyOriginalEmailChange(userId: string, ticket: string, code: string): { ticket: string; verified: boolean } {
+    const key = `email_change:${ticket}`;
+    const flow = this.store.getFlowState<{
+      userId: string;
+      bounced: boolean;
+      originalVerified: boolean;
+      originalCodeHash: string | null;
+      newEmail: string | null;
+      newCodeHash: string | null;
+    }>(key);
+
+    if (!flow || flow.userId !== userId) {
+      throw ValidationError.fromPath('ticket', APIErrorCodes.INVALID_TOKEN, 'Invalid or expired email change ticket');
+    }
+    if (!flow.originalCodeHash || sha256Hex(code.trim()) !== flow.originalCodeHash) {
+      throw ValidationError.fromPath('code', APIErrorCodes.INVALID_TOKEN, 'Invalid verification code');
+    }
+
+    this.store.putFlowState(key, {
+      ...flow,
+      originalVerified: true,
+      originalCodeHash: null,
+    });
+
+    return { ticket, verified: true };
+  }
+
+  async resendOriginalEmailChange(userId: string, ticket: string): Promise<void> {
+    const user = this.getUserById(userId);
+    const key = `email_change:${ticket}`;
+    const flow = this.store.getFlowState<{
+      userId: string;
+      bounced: boolean;
+      originalVerified: boolean;
+      originalCodeHash: string | null;
+      newEmail: string | null;
+      newCodeHash: string | null;
+    }>(key);
+
+    if (!user || !user.email || !flow || flow.userId !== userId) {
+      throw ValidationError.fromPath('ticket', APIErrorCodes.INVALID_TOKEN, 'Invalid or expired email change ticket');
+    }
+
+    const code = this.generateVerificationCode();
+    this.store.putFlowState(key, {
+      ...flow,
+      originalCodeHash: sha256Hex(code),
+    });
+    await this.sendFlowCode(user.email, 'Verify your current email address', code);
+  }
+
+  async requestNewEmailChange(
+    userId: string,
+    ticket: string,
+    rawEmail: string,
+  ): Promise<{ ticket: string; email: string }> {
+    const key = `email_change:${ticket}`;
+    const flow = this.store.getFlowState<{
+      userId: string;
+      bounced: boolean;
+      originalVerified: boolean;
+      originalCodeHash: string | null;
+      newEmail: string | null;
+      newCodeHash: string | null;
+    }>(key);
+
+    if (!flow || flow.userId !== userId) {
+      throw ValidationError.fromPath('ticket', APIErrorCodes.INVALID_TOKEN, 'Invalid or expired email change ticket');
+    }
+    if (!flow.originalVerified) {
+      throw new BadRequestError({
+        code: APIErrorCodes.BAD_REQUEST,
+        message: 'Original email must be verified first',
+      });
+    }
+
+    const newEmail = rawEmail.trim().toLowerCase();
+    const existing = this.db.sqlite
+      .query('SELECT id FROM users WHERE LOWER(email) = LOWER(?) AND id != ?')
+      .get(newEmail, userId) as { id: string } | null;
+    if (existing) {
+      throw ValidationError.fromPath('email', 'EMAIL_ALREADY_IN_USE', 'Email is already in use');
+    }
+
+    const code = this.generateVerificationCode();
+    this.store.putFlowState(key, {
+      ...flow,
+      newEmail,
+      newCodeHash: sha256Hex(code),
+    });
+    await this.sendFlowCode(newEmail, 'Verify your new email address', code);
+
+    return { ticket, email: newEmail };
+  }
+
+  async requestBouncedNewEmailChange(
+    userId: string,
+    input: { email: string; password?: string; ticket?: string },
+  ): Promise<{ ticket: string; email: string }> {
+    const user = this.getUserById(userId);
+    if (!user) {
+      throw new NotFoundError({ message: 'User not found' });
+    }
+
+    let ticket = input.ticket;
+    if (ticket) {
+      const existingFlow = this.store.getFlowState<{ userId: string }>(`email_change:${ticket}`);
+      if (!existingFlow || existingFlow.userId !== userId) {
+        throw ValidationError.fromPath('ticket', APIErrorCodes.INVALID_TOKEN, 'Invalid or expired email change ticket');
+      }
+    } else {
+      await this.verifyPasswordIfSet(user, input.password);
+      ticket = randomBytes(24).toString('base64url');
+    }
+
+    const newEmail = input.email.trim().toLowerCase();
+    const existing = this.db.sqlite
+      .query('SELECT id FROM users WHERE LOWER(email) = LOWER(?) AND id != ?')
+      .get(newEmail, userId) as { id: string } | null;
+    if (existing) {
+      throw ValidationError.fromPath('email', 'EMAIL_ALREADY_IN_USE', 'Email is already in use');
+    }
+
+    const code = this.generateVerificationCode();
+    this.store.putFlowState(`email_change:${ticket}`, {
+      userId: user.id,
+      bounced: true,
+      originalVerified: true,
+      originalCodeHash: null,
+      newEmail,
+      newCodeHash: sha256Hex(code),
+    });
+    await this.sendFlowCode(newEmail, 'Verify your new email address', code);
+
+    return { ticket, email: newEmail };
+  }
+
+  async resendNewEmailChange(userId: string, ticket: string): Promise<void> {
+    const key = `email_change:${ticket}`;
+    const flow = this.store.getFlowState<{
+      userId: string;
+      bounced: boolean;
+      originalVerified: boolean;
+      originalCodeHash: string | null;
+      newEmail: string | null;
+      newCodeHash: string | null;
+    }>(key);
+
+    if (!flow || flow.userId !== userId || !flow.newEmail) {
+      throw ValidationError.fromPath('ticket', APIErrorCodes.INVALID_TOKEN, 'Invalid or expired email change ticket');
+    }
+
+    const code = this.generateVerificationCode();
+    this.store.putFlowState(key, {
+      ...flow,
+      newCodeHash: sha256Hex(code),
+    });
+    await this.sendFlowCode(flow.newEmail, 'Verify your new email address', code);
+  }
+
+  verifyNewEmailChange(userId: string, ticket: string, code: string): UserPrivateResponse {
+    const key = `email_change:${ticket}`;
+    const flow = this.store.getFlowState<{
+      userId: string;
+      bounced: boolean;
+      originalVerified: boolean;
+      originalCodeHash: string | null;
+      newEmail: string | null;
+      newCodeHash: string | null;
+    }>(key);
+
+    if (!flow || flow.userId !== userId || !flow.originalVerified || !flow.newEmail || !flow.newCodeHash) {
+      throw ValidationError.fromPath('ticket', APIErrorCodes.INVALID_TOKEN, 'Invalid or expired email change ticket');
+    }
+    if (sha256Hex(code.trim()) !== flow.newCodeHash) {
+      throw ValidationError.fromPath('code', APIErrorCodes.INVALID_TOKEN, 'Invalid verification code');
+    }
+
+    const nowIso = new Date().toISOString();
+    const updatedUser = this.db.writeTransaction(() => {
+      const taken = this.db.sqlite
+        .query('SELECT id FROM users WHERE LOWER(email) = LOWER(?) AND id != ?')
+        .get(flow.newEmail, userId) as { id: string } | null;
+      if (taken) {
+        throw ValidationError.fromPath('email', 'EMAIL_ALREADY_IN_USE', 'Email is already in use');
+      }
+
+      this.db.sqlite
+        .query('UPDATE users SET email = ?, email_verified = 1, updated_at = ? WHERE id = ?')
+        .run(flow.newEmail, nowIso, userId);
+
+      return this.getUserById(userId)!;
+    });
+
+    this.store.deleteFlowState(key);
+    const privateUser = this.toPrivateUser(updatedUser);
+    this.bus?.emit('USER_UPDATE', { ...privateUser });
+    return privateUser;
+  }
+
+  async startPasswordChange(
+    userId: string,
+    password?: string,
+  ): Promise<{ ticket: string; requires_verification: boolean }> {
+    const user = this.getUserById(userId);
+    if (!user) {
+      throw new NotFoundError({ message: 'User not found' });
+    }
+    await this.verifyPasswordIfSet(user, password);
+
+    const ticket = randomBytes(24).toString('base64url');
+    const requiresVerification = Boolean(user.email);
+    let codeHash: string | null = null;
+
+    if (user.email) {
+      const code = this.generateVerificationCode();
+      codeHash = sha256Hex(code);
+      await this.sendFlowCode(user.email, 'Verify your password change request', code);
+    }
+
+    this.store.putFlowState(`password_change:${ticket}`, {
+      userId: user.id,
+      verified: !requiresVerification,
+      codeHash,
+    });
+
+    return { ticket, requires_verification: requiresVerification };
+  }
+
+  verifyPasswordChange(userId: string, ticket: string, code: string): { ticket: string; verified: boolean } {
+    const key = `password_change:${ticket}`;
+    const flow = this.store.getFlowState<{
+      userId: string;
+      verified: boolean;
+      codeHash: string | null;
+    }>(key);
+
+    if (!flow || flow.userId !== userId) {
+      throw ValidationError.fromPath('ticket', APIErrorCodes.INVALID_TOKEN, 'Invalid or expired password change ticket');
+    }
+    if (!flow.codeHash || sha256Hex(code.trim()) !== flow.codeHash) {
+      throw ValidationError.fromPath('code', APIErrorCodes.INVALID_TOKEN, 'Invalid verification code');
+    }
+
+    this.store.putFlowState(key, {
+      ...flow,
+      verified: true,
+      codeHash: null,
+    });
+
+    return { ticket, verified: true };
+  }
+
+  async resendPasswordChange(userId: string, ticket: string): Promise<void> {
+    const user = this.getUserById(userId);
+    const key = `password_change:${ticket}`;
+    const flow = this.store.getFlowState<{
+      userId: string;
+      verified: boolean;
+      codeHash: string | null;
+    }>(key);
+
+    if (!user || !user.email || !flow || flow.userId !== userId) {
+      throw ValidationError.fromPath('ticket', APIErrorCodes.INVALID_TOKEN, 'Invalid or expired password change ticket');
+    }
+
+    const code = this.generateVerificationCode();
+    this.store.putFlowState(key, {
+      ...flow,
+      codeHash: sha256Hex(code),
+    });
+    await this.sendFlowCode(user.email, 'Verify your password change request', code);
+  }
+
+  async completePasswordChange(userId: string, ticket: string, newPassword: string): Promise<void> {
+    const key = `password_change:${ticket}`;
+    const flow = this.store.getFlowState<{
+      userId: string;
+      verified: boolean;
+      codeHash: string | null;
+    }>(key);
+
+    if (!flow || flow.userId !== userId) {
+      throw ValidationError.fromPath('ticket', APIErrorCodes.INVALID_TOKEN, 'Invalid or expired password change ticket');
+    }
+    if (!flow.verified) {
+      throw new BadRequestError({
+        code: APIErrorCodes.BAD_REQUEST,
+        message: 'Verification code must be verified first',
+      });
+    }
+
+    const passwordHash = await Bun.password.hash(newPassword, { algorithm: 'argon2id' });
+    const nowIso = new Date().toISOString();
+
+    this.db.writeTransaction(() => {
+      this.db.sqlite
+        .query('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?')
+        .run(passwordHash, nowIso, userId);
+    });
+
+    this.store.deleteFlowState(key);
   }
 }

@@ -324,6 +324,13 @@ export class GuildService {
       attachmentService: deps.attachmentService,
       store: deps.store,
     });
+    this.db.sqlite.exec(`
+      CREATE TABLE IF NOT EXISTS guild_vanity_urls (
+        guild_id TEXT PRIMARY KEY,
+        code TEXT NOT NULL UNIQUE,
+        updated_at TEXT NOT NULL
+      )
+    `);
   }
 
   private getUserOrThrow(userId: string): UserRow {
@@ -1531,13 +1538,171 @@ export class GuildService {
     return this.serializeInvite(row, true);
   }
 
+  private resolveVanityInvite(code: string): { guild: GuildRow; channel: ChannelRow | null; code: string } | null {
+    const vanity = this.db.sqlite
+      .query('SELECT guild_id, code FROM guild_vanity_urls WHERE code = ?')
+      .get(code) as { guild_id: string; code: string } | null;
+    if (!vanity) return null;
+
+    const guild = this.getGuildOrThrow(vanity.guild_id);
+    let channel: ChannelRow | null = null;
+    if (guild.system_channel_id) {
+      channel = this.db.sqlite
+        .query('SELECT * FROM channels WHERE id = ? AND guild_id = ?')
+        .get(guild.system_channel_id, guild.id) as ChannelRow | null;
+    }
+    if (!channel) {
+      channel = this.db.sqlite
+        .query('SELECT * FROM channels WHERE guild_id = ? AND type IN (?, ?) ORDER BY position ASC, id ASC LIMIT 1')
+        .get(guild.id, ChannelTypes.GUILD_TEXT, ChannelTypes.GUILD_ANNOUNCEMENT) as ChannelRow | null;
+    }
+    if (!channel) {
+      channel = this.db.sqlite
+        .query('SELECT * FROM channels WHERE guild_id = ? AND type != ? ORDER BY position ASC, id ASC LIMIT 1')
+        .get(guild.id, ChannelTypes.GUILD_CATEGORY) as ChannelRow | null;
+    }
+    return { guild, channel, code: vanity.code };
+  }
+
+  private serializeVanityInvite(vanity: { guild: GuildRow; channel: ChannelRow | null; code: string }): Record<string, unknown> {
+    const memberCount =
+      (
+        this.db.sqlite
+          .query('SELECT COUNT(*) AS count FROM guild_members WHERE guild_id = ?')
+          .get(vanity.guild.id) as { count: number }
+      ).count ?? 0;
+
+    return {
+      code: vanity.code,
+      type: InviteTypes.GUILD,
+      inviter: null,
+      expires_at: null,
+      temporary: false,
+      guild: {
+        id: vanity.guild.id,
+        name: vanity.guild.name,
+        icon: vanity.guild.icon_hash,
+        banner: vanity.guild.banner_hash,
+        splash: vanity.guild.splash_hash,
+        features: safeJsonParse<string[]>(vanity.guild.features_json, []),
+      },
+      channel: vanity.channel
+        ? { id: vanity.channel.id, name: vanity.channel.name, type: vanity.channel.type }
+        : null,
+      member_count: memberCount,
+      presence_count: memberCount,
+    };
+  }
+
+  getGuildVanityUrl(userId: string, guildId: string): { code: string | null; uses: number } {
+    this.assertGuildMember(guildId, userId);
+    assertPermission(this.db, guildId, null, userId, PermissionBits.MANAGE_GUILD);
+    const row = this.db.sqlite
+      .query('SELECT code FROM guild_vanity_urls WHERE guild_id = ?')
+      .get(guildId) as { code: string } | null;
+    return { code: row?.code ?? null, uses: 0 };
+  }
+
+  updateGuildVanityUrl(userId: string, guildId: string, code: string | null): { code: string | null; uses: number } {
+    this.assertGuildMember(guildId, userId);
+    assertPermission(this.db, guildId, null, userId, PermissionBits.MANAGE_GUILD);
+
+    if (code === null) {
+      this.db.writeTransaction(() => {
+        this.db.sqlite.query('DELETE FROM guild_vanity_urls WHERE guild_id = ?').run(guildId);
+        this.db.sqlite.query('UPDATE guilds SET vanity_url_code = NULL WHERE id = ?').run(guildId);
+      });
+      return { code: null, uses: 0 };
+    }
+
+    const existing = this.db.sqlite
+      .query('SELECT guild_id FROM guild_vanity_urls WHERE code = ?')
+      .get(code) as { guild_id: string } | null;
+    if (existing && existing.guild_id !== guildId) {
+      throw new ConflictError({ message: 'Vanity URL code is already in use' });
+    }
+
+    const nowIso = new Date().toISOString();
+    this.db.writeTransaction(() => {
+      this.db.sqlite
+        .query(
+          `INSERT INTO guild_vanity_urls (guild_id, code, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(guild_id) DO UPDATE SET code = excluded.code, updated_at = excluded.updated_at`,
+        )
+        .run(guildId, code, nowIso);
+      this.db.sqlite.query('UPDATE guilds SET vanity_url_code = ? WHERE id = ?').run(code, guildId);
+    });
+    return { code, uses: 0 };
+  }
+
+  deleteGuildVanityUrl(userId: string, guildId: string): void {
+    this.assertGuildMember(guildId, userId);
+    assertPermission(this.db, guildId, null, userId, PermissionBits.MANAGE_GUILD);
+    this.db.writeTransaction(() => {
+      this.db.sqlite.query('DELETE FROM guild_vanity_urls WHERE guild_id = ?').run(guildId);
+      this.db.sqlite.query('UPDATE guilds SET vanity_url_code = NULL WHERE id = ?').run(guildId);
+    });
+  }
+
   getInvite(code: string): Record<string, unknown> {
+    const existing = this.db.sqlite.query('SELECT * FROM invites WHERE code = ?').get(code) as InviteRow | null;
+    if (!existing) {
+      const vanity = this.resolveVanityInvite(code);
+      if (vanity) {
+        return this.serializeVanityInvite(vanity);
+      }
+    }
     const invite = this.getValidInviteOrThrow(code);
     return this.serializeInvite(invite, false);
   }
 
   acceptInvite(userId: string, code: string): Record<string, unknown> {
     const user = this.getUserOrThrow(userId);
+    const hasInviteRow = Boolean(this.db.sqlite.query('SELECT 1 FROM invites WHERE code = ?').get(code));
+    if (!hasInviteRow) {
+      const vanity = this.resolveVanityInvite(code);
+      if (vanity) {
+        const vanityResult = this.db.writeTransaction(() => {
+          const banned = this.db.sqlite
+            .query('SELECT 1 FROM guild_bans WHERE guild_id = ? AND user_id = ?')
+            .get(vanity.guild.id, userId);
+          if (banned) {
+            throw new ForbiddenError({
+              code: APIErrorCodes.USER_BANNED_FROM_GUILD,
+              message: 'You are banned from this guild',
+            });
+          }
+
+          const existingMember = this.db.sqlite
+            .query('SELECT * FROM guild_members WHERE guild_id = ? AND user_id = ?')
+            .get(vanity.guild.id, userId) as GuildMemberRow | null;
+
+          let joinedMember: GuildMemberRow | null = null;
+          if (!existingMember) {
+            const nowIso = new Date().toISOString();
+            this.db.sqlite
+              .query('INSERT INTO guild_members (guild_id, user_id, joined_at) VALUES (?, ?, ?)')
+              .run(vanity.guild.id, userId, nowIso);
+            joinedMember = this.db.sqlite
+              .query('SELECT * FROM guild_members WHERE guild_id = ? AND user_id = ?')
+              .get(vanity.guild.id, userId) as GuildMemberRow;
+          }
+
+          return { guild: vanity.guild, joinedMember };
+        });
+
+        if (vanityResult.joinedMember) {
+          const memberPayload = this.serializeMember(vanityResult.guild.id, vanityResult.joinedMember, user);
+          this.bus?.emit('GUILD_MEMBER_ADD', {
+            guild_id: vanityResult.guild.id,
+            ...memberPayload,
+          } as { guild_id: string; user: Record<string, unknown>; [key: string]: unknown });
+        }
+        return this.serializeVanityInvite(vanity);
+      }
+    }
+
     const result = this.db.writeTransaction(() => {
       const invite = this.getValidInviteOrThrow(code);
       if (invite.type !== InviteTypes.GUILD || !invite.guild_id) {
@@ -1871,16 +2036,15 @@ export class GuildService {
     return payload;
   }
 
-  getChannel(userId: string, channelId: string): Record<string, unknown> {
-    const channel = this.getChannelOrThrow(channelId);
+  private assertChannelViewAccess(userId: string, channel: ChannelRow): void {
     if (channel.type === ChannelTypes.DM || channel.type === ChannelTypes.GROUP_DM) {
       const recipient = this.db.sqlite
         .query('SELECT 1 FROM dm_recipients WHERE channel_id = ? AND user_id = ?')
-        .get(channelId, userId);
+        .get(channel.id, userId);
       if (!recipient) {
         throw new MissingAccessError();
       }
-      return this.serializeChannel(channel, userId);
+      return;
     }
 
     if (!channel.guild_id) {
@@ -1890,11 +2054,34 @@ export class GuildService {
     if (THREAD_CHANNEL_TYPES.has(channel.type)) {
       const ctx = this.buildThreadActorContext(channel, userId);
       assertThreadAllowed(canViewThread(ctx));
-      return this.serializeChannel(channel, userId);
+      return;
     }
 
     assertPermission(this.db, channel.guild_id, channel.id, userId, PermissionBits.VIEW_CHANNEL);
+  }
+
+  getChannel(userId: string, channelId: string): Record<string, unknown> {
+    const channel = this.getChannelOrThrow(channelId);
+    this.assertChannelViewAccess(userId, channel);
     return this.serializeChannel(channel, userId);
+  }
+
+  getChannelPostData(userId: string, channelId: string): { starter_message: Record<string, unknown> | null; message_count: number } {
+    const channel = this.getChannelOrThrow(channelId);
+    this.assertChannelViewAccess(userId, channel);
+
+    const countRow = this.db.sqlite
+      .query('SELECT COUNT(*) AS count FROM messages WHERE channel_id = ?')
+      .get(channelId) as { count: number };
+
+    const starterRow = channel.starter_message_id
+      ? (this.db.sqlite.query('SELECT * FROM messages WHERE id = ?').get(channel.starter_message_id) as MessageRow | null)
+      : (this.db.sqlite.query('SELECT * FROM messages WHERE channel_id = ? ORDER BY id ASC LIMIT 1').get(channelId) as MessageRow | null);
+
+    return {
+      starter_message: starterRow ? this.serializeMessage(starterRow) : null,
+      message_count: countRow.count,
+    };
   }
 
   updateChannel(

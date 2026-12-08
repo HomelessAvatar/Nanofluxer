@@ -45,6 +45,14 @@ export interface OidcStartOptions {
   userId?: string;
 }
 
+export interface UserSsoStatus {
+  linked: boolean;
+  provider_name: string | null;
+  subject: string | null;
+  email: string | null;
+  can_unlink: boolean;
+}
+
 export interface OidcCompleteOptions {
   clientBinding?: string;
   origin?: SessionOrigin;
@@ -237,6 +245,51 @@ export class OidcService {
       button_label: null,
       redirect_uri: this.getDefaultRedirectUri(),
     };
+  }
+
+  getUserSsoStatus(userId: string): UserSsoStatus {
+    const user = this.authService.getUserById(userId);
+    const link = this.db.sqlite
+      .query(
+        `SELECT issuer, subject, email
+         FROM user_oidc_links
+         WHERE user_id = ?
+         ORDER BY created_at DESC
+         LIMIT 1`,
+      )
+      .get(userId) as { issuer: string; subject: string; email: string | null } | null;
+
+    if (!link) {
+      return {
+        linked: false,
+        provider_name: null,
+        subject: null,
+        email: null,
+        can_unlink: false,
+      };
+    }
+
+    return {
+      linked: true,
+      provider_name: this.config.oidc.providerName || link.issuer,
+      subject: link.subject,
+      email: link.email ?? null,
+      can_unlink: user?.password_hash !== null && user?.password_hash !== undefined,
+    };
+  }
+
+  unlinkUserSso(userId: string): void {
+    const user = this.authService.getUserById(userId);
+    if (!user || user.password_hash === null) {
+      throw new BadRequestError({
+        code: APIErrorCodes.BAD_REQUEST,
+        message: 'Cannot unlink SSO without a local password set',
+      });
+    }
+
+    this.db.writeTransaction(() => {
+      this.db.sqlite.query('DELETE FROM user_oidc_links WHERE user_id = ?').run(userId);
+    });
   }
 
   private assertConfigured(): string {

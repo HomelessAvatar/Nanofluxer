@@ -7,6 +7,8 @@ import { AdminController } from './admin/AdminController';
 import { AuthController } from './auth/AuthController';
 import { type AppEnv, createAuthMiddleware, requireAuth } from './auth/AuthMiddleware';
 import { AuthService } from './auth/AuthService';
+import { MfaController } from './auth/MfaController';
+import { MfaService } from './auth/MfaService';
 import { OidcService } from './auth/OidcService';
 import type { AppConfig } from './config/Config';
 import { APIErrorCodes } from './core/Constants';
@@ -219,6 +221,14 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
     pushConfigProvider: deps.pushConfigProvider ?? (() => pushDispatcher.getPushDiscoveryConfig()),
   });
   AuthController(routes, { authService, oidcService, config: deps.config });
+  const mfaService = new MfaService({
+    db: deps.db,
+    snowflakes: deps.snowflakes,
+    store: deps.store,
+    config: deps.config,
+    email: emailDriver,
+  });
+  MfaController(routes, { mfaService });
   const socialService = new SocialService({
     db: deps.db,
     config: deps.config,

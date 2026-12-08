@@ -15,6 +15,7 @@ import {
   ApiError,
   BadRequestError,
   MissingAccessError,
+  MissingPermissionsError,
   NotFoundError,
   UnauthorizedError,
 } from '../core/Errors';
@@ -529,6 +530,107 @@ export class LiveKitService {
     }
 
     return existing;
+  }
+
+  /** Updates a guild member's voice state (server mute/deaf/move or self-suppress) and broadcasts VOICE_STATE_UPDATE. */
+  updateGuildVoiceState(
+    actorId: string,
+    guildId: string,
+    targetUserIdParam: string,
+    input: {
+      channel_id?: string | null;
+      mute?: boolean;
+      deaf?: boolean;
+      suppress?: boolean;
+    },
+  ): void {
+    const guild = this.db.sqlite.query('SELECT id FROM guilds WHERE id = ?').get(guildId);
+    if (!guild) {
+      throw new NotFoundError({ code: APIErrorCodes.UNKNOWN_GUILD, message: 'Unknown guild' });
+    }
+    const actorMember = this.getGuildMember(guildId, actorId);
+    if (!actorMember) {
+      throw new MissingAccessError();
+    }
+
+    const targetUserId = targetUserIdParam === '@me' ? actorId : targetUserIdParam;
+    const existing = this.store.getUserVoiceState(targetUserId);
+    if (!existing || existing.guildId !== guildId) {
+      throw new NotFoundError({ message: 'User is not connected to voice in this guild' });
+    }
+
+    const perms = computeChannelPermissions(this.db, guildId, existing.channelId, actorId);
+    if (input.mute !== undefined && !hasPermission(perms, PermissionBits.MUTE_MEMBERS)) {
+      throw new MissingPermissionsError();
+    }
+    if (input.deaf !== undefined && !hasPermission(perms, PermissionBits.DEAFEN_MEMBERS)) {
+      throw new MissingPermissionsError();
+    }
+    if (input.channel_id !== undefined) {
+      if (!hasPermission(perms, PermissionBits.MOVE_MEMBERS)) {
+        throw new MissingPermissionsError();
+      }
+      if (input.channel_id !== null) {
+        const targetChannel = this.db.sqlite
+          .query('SELECT id, type, guild_id FROM channels WHERE id = ?')
+          .get(input.channel_id) as { id: string; type: number; guild_id: string | null } | null;
+        if (!targetChannel || targetChannel.guild_id !== guildId) {
+          throw new NotFoundError({ code: APIErrorCodes.UNKNOWN_CHANNEL, message: 'Unknown voice channel' });
+        }
+        if (targetChannel.type !== ChannelTypes.GUILD_VOICE) {
+          throw new BadRequestError({
+            code: APIErrorCodes.INVALID_CHANNEL_TYPE,
+            message: 'Channel is not a guild voice channel',
+          });
+        }
+      }
+    }
+    if (input.suppress !== undefined && targetUserId !== actorId && !hasPermission(perms, PermissionBits.MUTE_MEMBERS)) {
+      throw new MissingPermissionsError();
+    }
+
+    if (input.channel_id === null) {
+      this.cleanupUserVoiceState(targetUserId);
+      return;
+    }
+
+    const nextChannelId = input.channel_id ?? existing.channelId;
+    const nextMute = input.mute ?? existing.mute;
+    const nextDeaf = input.deaf ?? existing.deaf;
+    const nextSuppress = input.suppress ?? existing.suppress;
+
+    if (input.mute !== undefined || input.deaf !== undefined) {
+      this.db.sqlite
+        .query('UPDATE guild_members SET mute = ?, deaf = ? WHERE guild_id = ? AND user_id = ?')
+        .run(nextMute ? 1 : 0, nextDeaf ? 1 : 0, guildId, targetUserId);
+    }
+
+    const entry = this.store.setVoiceState({
+      userId: targetUserId,
+      guildId,
+      channelId: nextChannelId,
+      sessionId: existing.sessionId,
+      deaf: nextDeaf,
+      mute: nextMute,
+      selfDeaf: existing.selfDeaf,
+      selfMute: existing.selfMute,
+      selfStream: existing.selfStream,
+      selfVideo: existing.selfVideo,
+      suppress: nextSuppress,
+    })!;
+
+    const connectionId = this.connectionIdsByUser.get(targetUserId);
+    const memberRow = this.getGuildMember(guildId, targetUserId);
+    const memberPayload = memberRow ? this.serializeGuildMember(guildId, memberRow) : undefined;
+    this.bus?.emit(
+      'VOICE_STATE_UPDATE',
+      serializeVoiceState(entry, connectionId, memberPayload) as {
+        user_id: string;
+        guild_id: string | null;
+        channel_id: string | null;
+        session_id: string;
+      },
+    );
   }
 
   /** Checks whether `userId` can initiate/ring a call in DM or Group DM `channelId`. */
