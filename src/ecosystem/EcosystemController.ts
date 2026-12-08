@@ -90,11 +90,22 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
     }>;
 
     return ctx.json({
-      guilds: rows.map((r) => ({
-        ...r,
-        keywords: JSON.parse(r.keywords_json || '[]'),
-      })),
+      guilds: rows.map((r) => {
+        const keywords = JSON.parse(r.keywords_json || '[]') as string[];
+        return {
+          ...r,
+          keywords,
+          category_type: r.category_id,
+          custom_tags: keywords,
+          member_count: r.approximate_member_count,
+          online_count: r.approximate_member_count,
+          features: [],
+          badge_ids: [],
+          verification_level: 0,
+        };
+      }),
       total: rows.length,
+      category_counts: [],
     });
   });
 
@@ -122,24 +133,111 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
   app.get('/guilds/:guild_id/discovery', requireAuth, (ctx) => {
     const guildId = ctx.req.param('guild_id');
     const row = db.sqlite
-      .query('SELECT guild_id, listed, category_id, description, keywords_json FROM guild_discovery WHERE guild_id = ?')
+      .query(
+        'SELECT guild_id, listed, category_id, description, keywords_json, updated_at FROM guild_discovery WHERE guild_id = ?',
+      )
       .get(guildId) as {
       guild_id: string;
       listed: number;
       category_id: number;
       description: string | null;
       keywords_json: string;
+      updated_at: string;
     } | null;
     if (!row) {
-      return ctx.json({ guild_id: guildId, listed: false, category_id: 0, description: null, keywords: [] });
+      return ctx.json({
+        guild_id: guildId,
+        listed: false,
+        category_id: 0,
+        description: null,
+        keywords: [],
+        eligible: true,
+        min_member_count: 1,
+        application: null,
+      });
     }
+    const keywords = JSON.parse(row.keywords_json || '[]') as string[];
+    const hasApplication = Boolean(row.listed) || (row.description !== null && row.description.length > 0);
     return ctx.json({
       guild_id: row.guild_id,
       listed: Boolean(row.listed),
       category_id: row.category_id,
       description: row.description,
-      keywords: JSON.parse(row.keywords_json || '[]'),
+      keywords,
+      eligible: true,
+      min_member_count: 1,
+      application: hasApplication
+        ? {
+            guild_id: row.guild_id,
+            status: row.listed ? 'approved' : 'pending',
+            description: row.description ?? '',
+            category_type: row.category_id,
+            primary_language: 'en',
+            custom_tags: keywords,
+            applied_at: row.updated_at,
+          }
+        : null,
     });
+  });
+
+  app.post('/guilds/:guild_id/discovery', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const guildId = ctx.req.param('guild_id');
+    const guild = db.sqlite.query('SELECT owner_id FROM guilds WHERE id = ?').get(guildId) as { owner_id: string } | null;
+    if (!guild) throw new NotFoundError({ message: 'Guild not found' });
+    if (guild.owner_id !== user.id) {
+      throw new ForbiddenError({ message: 'Only the guild owner can submit discovery application' });
+    }
+    const body = await parseJson(
+      ctx.req.text(),
+      z.object({
+        description: z.string().min(1).max(500),
+        category_type: z.number().int().min(0).optional(),
+        category_id: z.number().int().min(0).optional(),
+        primary_language: z.string().max(16).optional(),
+        custom_tags: z.array(z.string().max(32)).max(10).optional(),
+        keywords: z.array(z.string().max(32)).max(10).optional(),
+      }),
+      true,
+    );
+    const categoryId = body.category_type ?? body.category_id ?? 0;
+    const tags = body.custom_tags ?? body.keywords ?? [];
+    const nowIso = new Date().toISOString();
+    db.sqlite
+      .query(
+        `INSERT INTO guild_discovery (guild_id, listed, category_id, description, keywords_json, updated_at)
+         VALUES (?, 1, ?, ?, ?, ?)
+         ON CONFLICT(guild_id) DO UPDATE SET
+           listed = 1,
+           category_id = excluded.category_id,
+           description = excluded.description,
+           keywords_json = excluded.keywords_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(guildId, categoryId, body.description, JSON.stringify(tags), nowIso);
+
+    return ctx.json({
+      guild_id: guildId,
+      status: 'approved',
+      description: body.description,
+      category_type: categoryId,
+      primary_language: body.primary_language ?? 'en',
+      custom_tags: tags,
+      applied_at: nowIso,
+      reviewed_at: nowIso,
+    });
+  });
+
+  app.delete('/guilds/:guild_id/discovery', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const guildId = ctx.req.param('guild_id');
+    const guild = db.sqlite.query('SELECT owner_id FROM guilds WHERE id = ?').get(guildId) as { owner_id: string } | null;
+    if (!guild) throw new NotFoundError({ message: 'Guild not found' });
+    if (guild.owner_id !== user.id) {
+      throw new ForbiddenError({ message: 'Only the guild owner can withdraw discovery application' });
+    }
+    db.sqlite.query('DELETE FROM guild_discovery WHERE guild_id = ?').run(guildId);
+    return ctx.body(null, 204);
   });
 
   app.patch('/guilds/:guild_id/discovery', requireAuth, async (ctx) => {
@@ -153,8 +251,11 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
       z.object({
         listed: z.boolean().optional(),
         category_id: z.number().int().min(0).optional(),
+        category_type: z.number().int().min(0).optional(),
         description: z.string().max(500).nullable().optional(),
         keywords: z.array(z.string().max(32)).max(10).optional(),
+        custom_tags: z.array(z.string().max(32)).max(10).optional(),
+        primary_language: z.string().max(16).optional(),
       }),
       true,
     );
@@ -168,9 +269,9 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
     } | null;
 
     const listed = body.listed !== undefined ? (body.listed ? 1 : 0) : (existing?.listed ?? 0);
-    const categoryId = body.category_id ?? existing?.category_id ?? 0;
+    const categoryId = body.category_type ?? body.category_id ?? existing?.category_id ?? 0;
     const description = body.description !== undefined ? body.description : (existing?.description ?? null);
-    const keywords = body.keywords ?? JSON.parse(existing?.keywords_json || '[]');
+    const keywords = body.custom_tags ?? body.keywords ?? JSON.parse(existing?.keywords_json || '[]');
 
     db.sqlite
       .query(

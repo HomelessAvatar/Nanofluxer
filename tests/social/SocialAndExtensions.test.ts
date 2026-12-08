@@ -201,6 +201,27 @@ describe('Social, Guild Extensions & Ecosystem Modules', () => {
       expect(((await execWh.json()) as { content: string }).content).toBe('Deploy succeeded!');
 
       // Discovery
+      const getDiscBefore = await app.request(`/v1/guilds/${guild.id}/discovery`, {
+        headers: { Authorization: owner.token },
+      });
+      expect(getDiscBefore.status).toBe(200);
+      const discBeforeJson = (await getDiscBefore.json()) as {
+        eligible: boolean;
+        min_member_count: number;
+        application: unknown;
+      };
+      expect(discBeforeJson.eligible).toBe(true);
+      expect(discBeforeJson.min_member_count).toBe(1);
+      expect(discBeforeJson.application).toBeNull();
+
+      const postDisc = await app.request(`/v1/guilds/${guild.id}/discovery`, {
+        method: 'POST',
+        headers: { Authorization: owner.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ category_type: 4, description: 'Tech community', custom_tags: ['tech'] }),
+      });
+      expect(postDisc.status).toBe(200);
+      expect(((await postDisc.json()) as { status: string }).status).toBe('approved');
+
       const patchDisc = await app.request(`/v1/guilds/${guild.id}/discovery`, {
         method: 'PATCH',
         headers: { Authorization: owner.token, 'Content-Type': 'application/json' },
