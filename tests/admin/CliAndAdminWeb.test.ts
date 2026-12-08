@@ -380,6 +380,7 @@ describe('Supervisor config generation', () => {
     expect(caddyfile).toContain('/livekit*');
     expect(caddyfile).toContain('/auth/callback');
     expect(caddyfile).toContain('/brand/*');
+    expect(caddyfile).not.toContain('/auth/sso/callback');
     expect(caddyfile).not.toContain('/auth/*');
   });
 

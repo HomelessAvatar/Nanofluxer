@@ -33,7 +33,7 @@ Use `--no-livekit` or `--no-caddy` if you manage either service externally.
 
 Ready-to-use templates live in [`deploy/`](../deploy):
 
-- [`deploy/Caddyfile.template`](../deploy/Caddyfile.template): Proxies `/.well-known/*`, `/_health`, `/v1/*`, `/gateway*`, `/auth/callback`, `/auth/sso/callback`, `/admin*`, `/brand/*`, `/media*`, `/internal/*` to Nanofluxer (`127.0.0.1:18080`), `/livekit*` to LiveKit (`127.0.0.1:17880`), and falls through to `/srv/fluxer_app/index.html`.
+- [`deploy/Caddyfile.template`](../deploy/Caddyfile.template): Proxies `/.well-known/*`, `/_health`, `/v1/*`, `/gateway*`, `/auth/callback`, `/admin*`, `/brand/*`, `/media*`, `/internal/*` to Nanofluxer (`127.0.0.1:18080`), `/livekit*` to LiveKit (`127.0.0.1:17880`), and falls through to `/srv/fluxer_app/index.html` (including `/auth/sso/callback` for browser OIDC).
 - [`deploy/livekit.yaml.template`](../deploy/livekit.yaml.template): Configures `rtc.tcp_port: 7881`, `rtc.udp_port: 7882`, `room.dynacast: true`, and webhook delivery to `http://127.0.0.1:18080/internal/livekit/webhook`.
 - [`deploy/systemd/nanofluxer.service`](../deploy/systemd/nanofluxer.service): Hardened `systemd` unit running `nanofluxer supervisor`.
 
