@@ -441,7 +441,20 @@ export function AuthController(app: Hono<AppEnv>, deps: AuthControllerDeps): voi
     return ctx.json(authService.listAuthSessions(user.id, currentSession?.id));
   });
 
+  app.get('/users/@me/sessions', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const currentSession = ctx.get('authSession');
+    return ctx.json(authService.listAuthSessions(user.id, currentSession?.id));
+  });
+
   app.post('/auth/sessions/logout', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJsonBody(ctx, SessionsLogoutBodySchema);
+    authService.logoutSessions(user.id, body.session_id_hashes);
+    return ctx.body(null, 204);
+  });
+
+  app.post('/users/@me/sessions/logout', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const body = await parseJsonBody(ctx, SessionsLogoutBodySchema);
     authService.logoutSessions(user.id, body.session_id_hashes);

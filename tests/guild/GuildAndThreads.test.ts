@@ -1104,5 +1104,19 @@ describe('Guilds, Channels, Roles, Invites, Threads, Forums & DMs', () => {
     expect(membersSearchBody.members[0]?.joined_at).toBeGreaterThan(1_700_000_000);
     expect(Array.isArray(membersSearchBody.members[0]?.role_ids)).toBe(true);
     expect(membersSearchBody.members[0]?.supplemental.join_source_type).toBe(5);
+
+    const sessionsAliasRes = await app.request('/v1/users/@me/sessions', {
+      headers: { Authorization: owner.token },
+    });
+    expect(sessionsAliasRes.status).toBe(200);
+    const sessionsAlias = (await sessionsAliasRes.json()) as Array<{ approx_last_used_at: string; current: boolean }>;
+    expect(sessionsAlias.length).toBeGreaterThanOrEqual(1);
+    expect(sessionsAlias[0]?.approx_last_used_at).toContain('T');
+
+    const appsAliasRes = await app.request('/v1/oauth2/applications', {
+      headers: { Authorization: owner.token },
+    });
+    expect(appsAliasRes.status).toBe(200);
+    expect(Array.isArray(await appsAliasRes.json())).toBe(true);
   });
 });

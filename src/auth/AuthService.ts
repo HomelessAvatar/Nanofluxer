@@ -1373,15 +1373,19 @@ export class AuthService {
       last_used_at: string | null;
     }>;
 
-    return rows.map((row) => ({
-      id_hash: hashSessionId(row.id),
-      client_info: row.user_agent
-        ? { os: null, browser: row.user_agent.slice(0, 64), device: null }
-        : null,
-      masked_ip: maskIpAddress(row.ip_address),
-      approx_last_used_at: row.last_used_at ?? row.created_at,
-      current: Boolean(currentSessionId && row.id === currentSessionId),
-    }));
+    return rows.map((row) => {
+      const rawDate = row.last_used_at ?? row.created_at;
+      const isoDate = rawDate.includes('T') ? rawDate : `${rawDate.replace(' ', 'T')}Z`;
+      return {
+        id_hash: hashSessionId(row.id),
+        client_info: row.user_agent
+          ? { os: null, platform: null, browser: row.user_agent.slice(0, 64), device: null }
+          : null,
+        masked_ip: maskIpAddress(row.ip_address),
+        approx_last_used_at: isoDate,
+        current: Boolean(currentSessionId && row.id === currentSessionId),
+      };
+    });
   }
 
   logoutSessions(userId: string, sessionIdHashes: string[]): number {

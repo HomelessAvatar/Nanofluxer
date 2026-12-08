@@ -366,13 +366,19 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
   });
 
   // --- OAuth2 Applications & Authorizations ---
+  const listMyApplications = (userId: string) =>
+    db.sqlite
+      .query('SELECT id, owner_id, bot_user_id, name, description, icon_hash AS icon, public_key, flags, intents, created_at FROM bot_applications WHERE owner_id = ?')
+      .all(userId);
+
+  app.get('/oauth2/applications', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    return ctx.json(listMyApplications(user.id));
+  });
+
   app.get('/oauth2/applications/@me', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
-    return ctx.json(
-      db.sqlite
-        .query('SELECT id, owner_id, bot_user_id, name, description, icon_hash AS icon, public_key, flags, intents, created_at FROM bot_applications WHERE owner_id = ?')
-        .all(user.id),
-    );
+    return ctx.json(listMyApplications(user.id));
   });
 
   app.post('/oauth2/applications', requireAuth, async (ctx) => {

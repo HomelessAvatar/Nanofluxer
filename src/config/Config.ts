@@ -20,7 +20,7 @@ const SmtpConfigSchema = z.object({
 });
 
 const AppConfigSchema = z.object({
-  version: z.string().min(1).default('0.3.18'),
+  version: z.string().min(1).default('0.3.19'),
   server: z
     .object({
       host: z.string().min(1).default('127.0.0.1'),
