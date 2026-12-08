@@ -171,6 +171,57 @@ export function registerAdminModerationRoutes(
     return ctx.json({ voice_states: voiceStates });
   });
 
+  app.patch('/admin/api/voice/users/:user_id', async (ctx) => {
+    const userId = ctx.req.param('user_id');
+    const current = deps.store?.getUserVoiceState(userId);
+    if (!current || !deps.store) {
+      throw new NotFoundError({
+        code: APIErrorCodes.NOT_FOUND,
+        message: 'User is not connected to voice',
+      });
+    }
+    const body = await parseJsonBody(
+      ctx,
+      z.object({
+        mute: z.boolean().optional(),
+        deaf: z.boolean().optional(),
+      }),
+    );
+    const nextMute = body.mute !== undefined ? body.mute : current.mute;
+    const nextDeaf = body.deaf !== undefined ? body.deaf : current.deaf;
+    const updated = deps.store.setVoiceState({
+      ...current,
+      mute: nextMute,
+      deaf: nextDeaf,
+    });
+    if (!updated) {
+      throw new NotFoundError({
+        code: APIErrorCodes.NOT_FOUND,
+        message: 'User is not connected to voice',
+      });
+    }
+    if (updated.guildId) {
+      deps.db.sqlite
+        .query('UPDATE guild_members SET mute = ?, deaf = ? WHERE guild_id = ? AND user_id = ?')
+        .run(nextMute ? 1 : 0, nextDeaf ? 1 : 0, updated.guildId, userId);
+    }
+    deps.bus?.emit('VOICE_STATE_UPDATE', {
+      user_id: userId,
+      guild_id: updated.guildId,
+      channel_id: updated.channelId,
+      session_id: updated.sessionId,
+      deaf: updated.deaf,
+      mute: updated.mute,
+      self_deaf: updated.selfDeaf,
+      self_mute: updated.selfMute,
+      self_stream: updated.selfStream,
+      self_video: updated.selfVideo,
+      suppress: updated.suppress,
+      ...(updated.guildId === null ? { _dmChannelId: updated.channelId } : {}),
+    });
+    return ctx.json({ user_id: userId, mute: updated.mute, deaf: updated.deaf });
+  });
+
   app.delete('/admin/api/voice/users/:user_id', async (ctx) => {
     const userId = ctx.req.param('user_id');
 

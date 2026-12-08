@@ -755,6 +755,16 @@ describe('Admin Panel v2 API — Part 2 (Voice, Messages, Bans, Reports, System 
     expect(listBody.voice_states[0]?.guild_name).toBe('Voice Guild');
     expect(listBody.voice_states[0]?.dm_call).toBe(false);
 
+    // Server mute/deafen via PATCH /admin/api/voice/users/:user_id
+    const muteRes = await app.request(`/admin/api/voice/users/${alice.userId}`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mute: true, deaf: true }),
+    });
+    expect(muteRes.status).toBe(200);
+    expect(store.getUserVoiceState(alice.userId)?.mute).toBe(true);
+    expect(store.getUserVoiceState(alice.userId)?.deaf).toBe(true);
+
     const emitted: Array<{ channel_id: string | null; user_id: string }> = [];
     const unsub = bus.on('VOICE_STATE_UPDATE', (payload) => {
       emitted.push({ channel_id: payload.channel_id, user_id: payload.user_id });
@@ -776,6 +786,46 @@ describe('Admin Panel v2 API — Part 2 (Voice, Messages, Bans, Reports, System 
       headers: { Authorization: `Bearer ${admin.token}` },
     });
     expect(kickMissing.status).toBe(404);
+
+    // MFA reset + OIDC unlink + Guild Vanity URL admin routes
+    db.sqlite
+      .query(
+        `INSERT INTO user_oidc_links (id, user_id, issuer, subject, email, created_at)
+         VALUES ('link_1', ?, 'https://idp.example.com', 'sub_alice', 'alice@example.com', datetime('now'))`,
+      )
+      .run(alice.userId);
+    const unlinkRes = await app.request(`/admin/api/users/${alice.userId}/oidc/link_1`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(unlinkRes.status).toBe(204);
+
+    const mfaResetRes = await app.request(`/admin/api/users/${alice.userId}/mfa/reset`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(mfaResetRes.status).toBe(200);
+
+    const vanityPatch = await app.request(`/admin/api/guilds/${guild.id}/vanity-url`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: 'voice-lounge' }),
+    });
+    expect(vanityPatch.status).toBe(200);
+    expect(((await vanityPatch.json()) as { code: string | null }).code).toBe('voice-lounge');
+
+    const guildDetail = (await (
+      await app.request(`/admin/api/guilds/${guild.id}`, {
+        headers: { Authorization: `Bearer ${admin.token}` },
+      })
+    ).json()) as { vanity_code: string | null };
+    expect(guildDetail.vanity_code).toBe('voice-lounge');
+
+    const vanityDel = await app.request(`/admin/api/guilds/${guild.id}/vanity-url`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(vanityDel.status).toBe(204);
   });
 
   test('DELETE /admin/api/voice/users/:user_id sends full user_<id>_<connectionId> identity to LiveKit RemoveParticipant', async () => {

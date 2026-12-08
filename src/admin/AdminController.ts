@@ -541,12 +541,66 @@ export function AdminController(app: Hono<AppEnv>, deps: AdminControllerDeps): v
       )
       .all(userId);
 
+    let mfaTotpEnabled = false;
+    let mfaWebauthnCount = 0;
+    try {
+      const mfaRow = db.sqlite
+        .query('SELECT totp_enabled FROM user_mfa WHERE user_id = ?')
+        .get(userId) as { totp_enabled: number } | null;
+      mfaTotpEnabled = Boolean(mfaRow?.totp_enabled);
+      const passkeyRow = db.sqlite
+        .query('SELECT COUNT(*) AS count FROM user_webauthn_credentials WHERE user_id = ?')
+        .get(userId) as { count: number } | null;
+      mfaWebauthnCount = passkeyRow?.count ?? 0;
+    } catch {
+      // MFA tables may not be initialized in standalone harnesses.
+    }
+
     return ctx.json({
       user: mapUserRow(row),
+      mfa: {
+        totp_enabled: mfaTotpEnabled,
+        webauthn_count: mfaWebauthnCount,
+      },
       oidc_links: oidcLinks,
       sessions,
       guilds,
     });
+  });
+
+  app.post('/admin/api/users/:id/mfa/reset', (ctx) => {
+    const userId = ctx.req.param('id');
+    const existing = db.sqlite.query('SELECT id FROM users WHERE id = ?').get(userId);
+    if (!existing) {
+      throw new NotFoundError({ code: APIErrorCodes.NOT_FOUND, message: 'User not found' });
+    }
+    try {
+      db.writeTransaction(() => {
+        db.sqlite
+          .query(
+            `UPDATE user_mfa
+             SET totp_enabled = 0, totp_secret = NULL, backup_codes_json = '[]', updated_at = ?
+             WHERE user_id = ?`,
+          )
+          .run(new Date().toISOString(), userId);
+        db.sqlite.query('DELETE FROM user_webauthn_credentials WHERE user_id = ?').run(userId);
+      });
+    } catch {
+      // Ignore if MFA tables have not been created yet.
+    }
+    return ctx.json({ reset: true });
+  });
+
+  app.delete('/admin/api/users/:id/oidc/:link_id', (ctx) => {
+    const userId = ctx.req.param('id');
+    const linkId = ctx.req.param('link_id');
+    const result = db.sqlite
+      .query('DELETE FROM user_oidc_links WHERE id = ? AND user_id = ?')
+      .run(linkId, userId);
+    if (result.changes === 0) {
+      throw new NotFoundError({ code: APIErrorCodes.NOT_FOUND, message: 'OIDC link not found' });
+    }
+    return ctx.body(null, HttpStatus.NO_CONTENT);
   });
 
   app.patch('/admin/api/users/:id', async (ctx) => {
@@ -788,6 +842,15 @@ export function AdminController(app: Hono<AppEnv>, deps: AdminControllerDeps): v
     const discoveryRow = db.sqlite
       .query('SELECT listed FROM guild_discovery WHERE guild_id = ?')
       .get(guildId) as { listed: number } | null;
+    let vanityCode: string | null = null;
+    try {
+      const vanityRow = db.sqlite
+        .query('SELECT code FROM guild_vanity_urls WHERE guild_id = ?')
+        .get(guildId) as { code: string } | null;
+      vanityCode = vanityRow?.code ?? null;
+    } catch {
+      // Vanity table may not be initialized in standalone harnesses.
+    }
 
     return ctx.json({
       guild,
@@ -798,7 +861,65 @@ export function AdminController(app: Hono<AppEnv>, deps: AdminControllerDeps): v
       bans,
       message_count: messageCountRow?.count ?? 0,
       discovery_listed: Boolean(discoveryRow?.listed),
+      vanity_code: vanityCode,
     });
+  });
+
+  app.patch('/admin/api/guilds/:id/vanity-url', async (ctx) => {
+    const guildId = ctx.req.param('id');
+    const guild = db.sqlite.query('SELECT id FROM guilds WHERE id = ?').get(guildId);
+    if (!guild) {
+      throw new NotFoundError({ code: APIErrorCodes.NOT_FOUND, message: 'Guild not found' });
+    }
+    const body = await parseJsonBody(
+      ctx,
+      z.object({
+        code: z
+          .string()
+          .trim()
+          .regex(/^[a-zA-Z0-9_-]{2,32}$/, 'Vanity code must be 2-32 alphanumeric, _ or - characters')
+          .nullable(),
+      }),
+    );
+    db.sqlite.exec(
+      `CREATE TABLE IF NOT EXISTS guild_vanity_urls (
+         guild_id TEXT PRIMARY KEY,
+         code TEXT NOT NULL UNIQUE,
+         updated_at TEXT NOT NULL
+       )`,
+    );
+    if (body.code === null) {
+      db.sqlite.query('DELETE FROM guild_vanity_urls WHERE guild_id = ?').run(guildId);
+      return ctx.json({ guild_id: guildId, code: null });
+    }
+    const conflict = db.sqlite
+      .query('SELECT guild_id FROM guild_vanity_urls WHERE lower(code) = lower(?) AND guild_id != ?')
+      .get(body.code, guildId) as { guild_id: string } | null;
+    if (conflict) {
+      throw new BadRequestError({ code: APIErrorCodes.BAD_REQUEST, message: 'Vanity code is already in use' });
+    }
+    db.sqlite
+      .query(
+        `INSERT INTO guild_vanity_urls (guild_id, code, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(guild_id) DO UPDATE SET code = excluded.code, updated_at = excluded.updated_at`,
+      )
+      .run(guildId, body.code, new Date().toISOString());
+    return ctx.json({ guild_id: guildId, code: body.code });
+  });
+
+  app.delete('/admin/api/guilds/:id/vanity-url', (ctx) => {
+    const guildId = ctx.req.param('id');
+    const guild = db.sqlite.query('SELECT id FROM guilds WHERE id = ?').get(guildId);
+    if (!guild) {
+      throw new NotFoundError({ code: APIErrorCodes.NOT_FOUND, message: 'Guild not found' });
+    }
+    try {
+      db.sqlite.query('DELETE FROM guild_vanity_urls WHERE guild_id = ?').run(guildId);
+    } catch {
+      // Ignore if table not created yet.
+    }
+    return ctx.body(null, HttpStatus.NO_CONTENT);
   });
 
   app.patch('/admin/api/guilds/:id/discovery', async (ctx) => {

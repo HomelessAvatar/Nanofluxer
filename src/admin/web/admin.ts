@@ -76,6 +76,7 @@ interface AdminUserItem {
 
 interface AdminUserDetailResponse {
   user: AdminUserItem;
+  mfa?: { totp_enabled: boolean; webauthn_count: number };
   oidc_links: Array<{ id: string; issuer: string; subject: string; email: string | null; created_at: string }>;
   sessions: Array<{
     id: string;
@@ -112,6 +113,8 @@ interface AdminGuildDetailResponse {
   invites: Array<{ code: string; uses: number; max_uses: number; expires_at: string | null }>;
   bans: Array<{ user_id: string; username: string; reason: string | null; created_at: string }>;
   message_count: number;
+  discovery_listed?: boolean;
+  vanity_code?: string | null;
 }
 
 interface AdminInviteItem {
@@ -650,6 +653,7 @@ async function openUserDrawer(userId: string): Promise<void> {
               <strong>${escapeHtml(l.issuer)}</strong>
               <span class="cell-sub mono">${escapeHtml(l.subject)}${l.email ? ` · ${escapeHtml(l.email)}` : ''}</span>
             </div>
+            <button type="button" class="danger sm" data-unlink-oidc="${escapeHtml(l.id)}">Unlink</button>
           </div>`,
           )
           .join('');
@@ -720,8 +724,19 @@ async function openUserDrawer(userId: string): Promise<void> {
     </div>
 
     <div class="drawer-section">
+      <div class="drawer-section-title">Security & MFA</div>
+      <div class="inline-row" style="justify-content: space-between;">
+        <div class="inline-row">
+          <span class="badge ${detail.mfa?.totp_enabled ? 'ok' : ''}">TOTP: ${detail.mfa?.totp_enabled ? 'Enabled' : 'Off'}</span>
+          <span class="badge">Passkeys: ${detail.mfa?.webauthn_count ?? 0}</span>
+        </div>
+        <button id="drawer-reset-mfa" type="button" class="danger sm">Reset MFA</button>
+      </div>
+    </div>
+
+    <div class="drawer-section">
       <div class="drawer-section-title">OIDC Links (${detail.oidc_links.length})</div>
-      <div class="drawer-list">${oidcHtml}</div>
+      <div class="drawer-list" id="drawer-oidc-list">${oidcHtml}</div>
     </div>
 
     <div class="drawer-section">
@@ -773,6 +788,35 @@ async function openUserDrawer(userId: string): Promise<void> {
     const pwd = byId<HTMLInputElement>('drawer-new-password').value;
     await patchAndRefresh({ password: pwd }, 'Password updated');
   };
+
+  byId<HTMLButtonElement>('drawer-reset-mfa').onclick = async () => {
+    setDashboardError(null);
+    try {
+      await apiFetch(`/admin/api/users/${encodeURIComponent(u.id)}/mfa/reset`, { method: 'POST' });
+      showToast('User MFA reset');
+      await openUserDrawer(u.id);
+    } catch (err) {
+      setDashboardError(err instanceof Error ? err.message : 'Failed to reset MFA');
+    }
+  };
+
+  byId('drawer-oidc-list')
+    .querySelectorAll<HTMLButtonElement>('[data-unlink-oidc]')
+    .forEach((btn) => {
+      btn.onclick = async () => {
+        setDashboardError(null);
+        try {
+          const linkId = btn.dataset.unlinkOidc ?? '';
+          await apiFetch(`/admin/api/users/${encodeURIComponent(u.id)}/oidc/${encodeURIComponent(linkId)}`, {
+            method: 'DELETE',
+          });
+          showToast('OIDC link removed');
+          await openUserDrawer(u.id);
+        } catch (err) {
+          setDashboardError(err instanceof Error ? err.message : 'Failed to unlink OIDC');
+        }
+      };
+    });
 
   const revokeOthersBtn = document.getElementById('drawer-revoke-other-sessions') as HTMLButtonElement | null;
   if (revokeOthersBtn) {
@@ -933,7 +977,8 @@ async function openGuildDrawer(guildId: string): Promise<void> {
         <div class="kv-key">Messages</div><div class="kv-val tabular">${detail.message_count}</div>
         <div class="kv-key">Invites / Bans</div><div class="kv-val tabular">${detail.invites.length} invites · ${detail.bans.length} bans</div>
         <div class="kv-key">Created</div><div class="kv-val tabular">${escapeHtml(formatTime(g.created_at))}</div>
-        <div class="kv-key">Discovery</div><div class="kv-val">${(detail as unknown as { discovery_listed?: boolean }).discovery_listed ? 'Listed' : 'Unlisted'}</div>
+        <div class="kv-key">Discovery</div><div class="kv-val">${detail.discovery_listed ? 'Listed' : 'Unlisted'}</div>
+        <div class="kv-key">Vanity URL</div><div class="kv-val mono">${detail.vanity_code ? `/invite/${escapeHtml(detail.vanity_code)}` : '-'}</div>
       </div>
     </div>
 
@@ -941,8 +986,13 @@ async function openGuildDrawer(guildId: string): Promise<void> {
       <div class="drawer-section-title">Admin Actions</div>
       <div class="inline-row" style="margin-bottom: 10px;">
         <button type="button" class="secondary sm" id="drawer-toggle-discovery">
-          ${(detail as unknown as { discovery_listed?: boolean }).discovery_listed ? 'Unlist from Discovery' : 'List in Discovery'}
+          ${detail.discovery_listed ? 'Unlist from Discovery' : 'List in Discovery'}
         </button>
+      </div>
+      <div class="inline-row" style="margin-bottom: 10px;">
+        <input id="drawer-vanity-code" type="text" value="${escapeHtml(detail.vanity_code ?? '')}" placeholder="Vanity code (2-32 chars)" style="max-width: 220px;" />
+        <button type="button" class="secondary sm" id="drawer-save-vanity-btn">Save Vanity</button>
+        ${detail.vanity_code ? '<button type="button" class="danger sm" id="drawer-clear-vanity-btn">Clear</button>' : ''}
       </div>
       <div class="inline-row">
         <input id="drawer-transfer-owner-id" type="text" placeholder="New Owner User ID" style="max-width: 220px;" />
@@ -987,6 +1037,37 @@ async function openGuildDrawer(guildId: string): Promise<void> {
         await openGuildDrawer(g.id);
       } catch (err) {
         setDashboardError(err instanceof Error ? err.message : 'Failed to update discovery');
+      }
+    };
+  }
+
+  const saveVanityBtn = document.getElementById('drawer-save-vanity-btn');
+  if (saveVanityBtn) {
+    saveVanityBtn.onclick = async () => {
+      const codeInput = document.getElementById('drawer-vanity-code') as HTMLInputElement | null;
+      const code = codeInput?.value.trim() ?? '';
+      try {
+        await apiFetch(`/admin/api/guilds/${encodeURIComponent(g.id)}/vanity-url`, {
+          method: 'PATCH',
+          body: JSON.stringify({ code: code.length > 0 ? code : null }),
+        });
+        showToast(code.length > 0 ? 'Vanity URL updated' : 'Vanity URL cleared');
+        await openGuildDrawer(g.id);
+      } catch (err) {
+        setDashboardError(err instanceof Error ? err.message : 'Failed to update vanity URL');
+      }
+    };
+  }
+
+  const clearVanityBtn = document.getElementById('drawer-clear-vanity-btn');
+  if (clearVanityBtn) {
+    clearVanityBtn.onclick = async () => {
+      try {
+        await apiFetch(`/admin/api/guilds/${encodeURIComponent(g.id)}/vanity-url`, { method: 'DELETE' });
+        showToast('Vanity URL cleared');
+        await openGuildDrawer(g.id);
+      } catch (err) {
+        setDashboardError(err instanceof Error ? err.message : 'Failed to clear vanity URL');
       }
     };
   }
@@ -1308,11 +1389,51 @@ async function loadVoice(): Promise<void> {
           <td><div class="inline-row">${flags.join('')}</div></td>
           <td class="tabular">${escapeHtml(formatTime(v.updated_at))}</td>
           <td>
-            <button type="button" class="danger sm" data-disconnect-voice="${escapeHtml(v.user_id)}">Disconnect</button>
+            <div class="inline-row">
+              <button type="button" class="secondary sm" data-voice-mute="${escapeHtml(v.user_id)}" data-next-mute="${v.mute ? '0' : '1'}">${v.mute ? 'Unmute' : 'Mute'}</button>
+              <button type="button" class="secondary sm" data-voice-deaf="${escapeHtml(v.user_id)}" data-next-deaf="${v.deaf ? '0' : '1'}">${v.deaf ? 'Undeafen' : 'Deafen'}</button>
+              <button type="button" class="danger sm" data-disconnect-voice="${escapeHtml(v.user_id)}">Disconnect</button>
+            </div>
           </td>
         </tr>`;
     })
     .join('');
+
+  tbody.querySelectorAll<HTMLButtonElement>('[data-voice-mute]').forEach((btn) => {
+    btn.onclick = async () => {
+      setDashboardError(null);
+      try {
+        const uid = btn.dataset.voiceMute ?? '';
+        const mute = btn.dataset.nextMute === '1';
+        await apiFetch(`/admin/api/voice/users/${encodeURIComponent(uid)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ mute }),
+        });
+        showToast(mute ? 'Participant server-muted' : 'Participant unmuted');
+        await loadVoice();
+      } catch (err) {
+        setDashboardError(err instanceof Error ? err.message : 'Failed to update voice mute');
+      }
+    };
+  });
+
+  tbody.querySelectorAll<HTMLButtonElement>('[data-voice-deaf]').forEach((btn) => {
+    btn.onclick = async () => {
+      setDashboardError(null);
+      try {
+        const uid = btn.dataset.voiceDeaf ?? '';
+        const deaf = btn.dataset.nextDeaf === '1';
+        await apiFetch(`/admin/api/voice/users/${encodeURIComponent(uid)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ deaf }),
+        });
+        showToast(deaf ? 'Participant server-deafened' : 'Participant undeafened');
+        await loadVoice();
+      } catch (err) {
+        setDashboardError(err instanceof Error ? err.message : 'Failed to update voice deafen');
+      }
+    };
+  });
 
   attachInlineConfirm(tbody, '[data-disconnect-voice]', 'Confirm', async (btn) => {
     setDashboardError(null);
