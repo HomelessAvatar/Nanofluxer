@@ -1213,6 +1213,56 @@ export class GuildService {
     return payload;
   }
 
+  modifyGuildRolePositions(
+    userId: string,
+    guildId: string,
+    positions: Array<{ id: string; position?: number }>,
+    auditLogReason?: string | null,
+  ): Array<Record<string, unknown>> {
+    const guild = this.assertGuildMember(guildId, userId);
+    assertPermission(this.db, guildId, null, userId, PermissionBits.MANAGE_ROLES);
+    const isOwner = guild.owner_id === userId;
+    const actorTop = isOwner ? Number.MAX_SAFE_INTEGER : this.getHighestRolePosition(guildId, userId);
+
+    const updatedRoles: RoleRow[] = [];
+    for (const item of positions) {
+      if (item.id === guildId || item.position === undefined) {
+        continue;
+      }
+      const role = this.db.sqlite
+        .query('SELECT * FROM roles WHERE id = ? AND guild_id = ?')
+        .get(item.id, guildId) as RoleRow | null;
+      if (!role) {
+        throw new NotFoundError({ code: APIErrorCodes.UNKNOWN_ROLE, message: 'Unknown role' });
+      }
+      if (!isOwner && (role.position >= actorTop || item.position >= actorTop)) {
+        throw new MissingPermissionsError('Cannot reorder roles at or above your highest role');
+      }
+      if (role.position === item.position) {
+        continue;
+      }
+      this.db.sqlite
+        .query('UPDATE roles SET position = ? WHERE id = ? AND guild_id = ?')
+        .run(item.position, role.id, guildId);
+      const updated = this.db.sqlite.query('SELECT * FROM roles WHERE id = ?').get(role.id) as RoleRow;
+      updatedRoles.push(updated);
+      this.auditLog.record({
+        guild_id: guildId,
+        actor_id: userId,
+        action_type: AuditLogActionType.ROLE_UPDATE,
+        target_id: role.id,
+        target_type: 'role',
+        changes: computeAuditLogChanges({ position: role.position }, { position: updated.position }),
+        reason: auditLogReason ?? null,
+      });
+    }
+
+    for (const updated of updatedRoles) {
+      this.bus?.emit('GUILD_ROLE_UPDATE', { guild_id: guildId, role: this.serializeRole(updated) });
+    }
+    return this.listRoles(userId, guildId);
+  }
+
   deleteRole(userId: string, guildId: string, roleId: string, auditLogReason?: string | null): void {
     const guild = this.assertGuildMember(guildId, userId);
     assertPermission(this.db, guildId, null, userId, PermissionBits.MANAGE_ROLES);

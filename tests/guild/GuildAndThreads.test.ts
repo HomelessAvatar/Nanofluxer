@@ -945,4 +945,138 @@ describe('Guilds, Channels, Roles, Invites, Threads, Forums & DMs', () => {
     const afterDelInv = await app.request('/v1/invites/cool-guild');
     expect(afterDelInv.status).toBe(404);
   });
+
+  test('supports Fluxer client route/method counterparts (PATCH roles, DELETE hoist-positions, GET slowmode, POST post-data, bulk messages, crosspost, attachment abort, preload-messages, entrance-sound)', async () => {
+    const { app } = createHarness();
+    const owner = await registerUser(app, 'route_owner');
+    const guildRes = await app.request('/v1/guilds', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ name: 'Routes Guild' }),
+    });
+    expect(guildRes.status).toBe(200);
+    const guild = (await guildRes.json()) as { id: string; channels: Array<{ id: string; name: string }> };
+    const channelId = guild.channels.find((c) => c.name === 'general')!.id;
+
+    // Create two roles and reorder via PATCH /v1/guilds/:guild_id/roles
+    const r1Res = await app.request(`/v1/guilds/${guild.id}/roles`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ name: 'Alpha' }),
+    });
+    const r2Res = await app.request(`/v1/guilds/${guild.id}/roles`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ name: 'Beta' }),
+    });
+    const r1 = (await r1Res.json()) as { id: string };
+    const r2 = (await r2Res.json()) as { id: string };
+
+    const patchRolesRes = await app.request(`/v1/guilds/${guild.id}/roles`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify([
+        { id: r1.id, position: 5 },
+        { id: r2.id, position: 2 },
+      ]),
+    });
+    expect(patchRolesRes.status).toBe(200);
+    const reorderedRoles = (await patchRolesRes.json()) as Array<{ id: string; position: number }>;
+    expect(reorderedRoles.find((r) => r.id === r1.id)?.position).toBe(5);
+    expect(reorderedRoles.find((r) => r.id === r2.id)?.position).toBe(2);
+
+    const delHoistRes = await app.request(`/v1/guilds/${guild.id}/roles/hoist-positions`, {
+      method: 'DELETE',
+      headers: { Authorization: owner.token },
+    });
+    expect(delHoistRes.status).toBe(204);
+
+    // GET slowmode & POST post-data
+    const slowRes = await app.request(`/v1/channels/${channelId}/slowmode`, {
+      headers: { Authorization: owner.token },
+    });
+    expect(slowRes.status).toBe(200);
+    expect(((await slowRes.json()) as { rate_limit_per_user: number }).rate_limit_per_user).toBe(0);
+
+    const postDataRes = await app.request(`/v1/channels/${channelId}/post-data`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ thread_ids: [] }),
+    });
+    expect(postDataRes.status).toBe(200);
+
+    // Send a message, then test bulk messages, crosspost, crosspost-source
+    const msgRes = await app.request(`/v1/channels/${channelId}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ content: 'Hello bulk' }),
+    });
+    const msg = (await msgRes.json()) as { id: string };
+
+    const bulkRes = await app.request('/v1/channels/messages/bulk', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ requests: [{ channel_id: channelId, limit: 10 }] }),
+    });
+    expect(bulkRes.status).toBe(200);
+    const bulkBody = (await bulkRes.json()) as { channels: Array<{ channel_id: string; messages: unknown[] }> };
+    expect(bulkBody.channels).toHaveLength(1);
+    expect(bulkBody.channels[0]?.messages.length).toBeGreaterThanOrEqual(1);
+
+    const crosspostRes = await app.request(`/v1/channels/${channelId}/messages/${msg.id}/crosspost`, {
+      method: 'POST',
+      headers: { Authorization: owner.token },
+    });
+    expect(crosspostRes.status).toBe(200);
+
+    const crosspostSrcRes = await app.request(`/v1/channels/${channelId}/messages/${msg.id}/crosspost-source`, {
+      headers: { Authorization: owner.token },
+    });
+    expect(crosspostSrcRes.status).toBe(200);
+
+    // Abort attachment, preload-messages, entrance sound PATCH & POST, webauthn two-factor PUT
+    const abortRes = await app.request(`/v1/channels/${channelId}/attachments/abort`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ uploads: [] }),
+    });
+    expect(abortRes.status).toBe(204);
+
+    const preloadRes = await app.request('/v1/users/@me/preload-messages', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ channels: [channelId] }),
+    });
+    expect(preloadRes.status).toBe(200);
+
+    const createSoundRes = await app.request('/v1/users/@me/entrance-sounds', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ name: 'Ding', url: 'https://example.com/ding.mp3' }),
+    });
+    expect(createSoundRes.status).toBe(201);
+    const sound = (await createSoundRes.json()) as { id: string; name: string };
+
+    const patchSoundRes = await app.request(`/v1/users/@me/entrance-sounds/${sound.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ name: 'Chime' }),
+    });
+    expect(patchSoundRes.status).toBe(200);
+    expect(((await patchSoundRes.json()) as { name: string }).name).toBe('Chime');
+
+    const playSoundRes = await app.request(`/v1/voice/channels/${channelId}/entrance-sound`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ sound_id: sound.id }),
+    });
+    expect(playSoundRes.status).toBe(204);
+
+    const webauthnPutRes = await app.request('/v1/users/@me/mfa/webauthn/two-factor', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify({ enabled: false }),
+    });
+    expect(webauthnPutRes.status).toBe(200);
+  });
 });

@@ -192,6 +192,40 @@ export function MessageController(app: Hono<AppEnv>, deps: MessageControllerDeps
   const { messageService } = deps;
 
   // ---- Messages ----
+  app.post('/channels/messages/bulk', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJson(
+      ctx,
+      z.object({
+        requests: z
+          .array(
+            z.object({
+              channel_id: z.string().min(1),
+              limit: z.number().int().min(1).max(100).optional(),
+              before: z.string().optional(),
+              after: z.string().optional(),
+              around: z.string().optional(),
+            }),
+          )
+          .max(50),
+      }),
+    );
+    const channels = body.requests.map((req) => {
+      try {
+        const messages = messageService.listMessages(user.id, req.channel_id, {
+          limit: req.limit ?? 50,
+          before: req.before,
+          after: req.after,
+          around: req.around,
+        });
+        return { channel_id: req.channel_id, messages };
+      } catch {
+        return { channel_id: req.channel_id, messages: [] };
+      }
+    });
+    return ctx.json({ channels });
+  });
+
   app.get('/channels/:channel_id/messages', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
     const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
@@ -248,6 +282,30 @@ export function MessageController(app: Hono<AppEnv>, deps: MessageControllerDeps
     const reason = parseAuditLogReasonHeader(ctx.req.header('X-Audit-Log-Reason'));
     await messageService.deleteMessage(user.id, channelId, messageId, { reason });
     return ctx.body(null, 204);
+  });
+
+  app.delete('/channels/:channel_id/messages/:message_id/attachments/:attachment_id', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
+    const messageId = requireSnowflakeParam(ctx.req.param('message_id'), 'message_id');
+    const attachmentId = requireSnowflakeParam(ctx.req.param('attachment_id'), 'attachment_id');
+    await messageService.deleteMessageAttachment(user.id, channelId, messageId, attachmentId);
+    return ctx.body(null, 204);
+  });
+
+  app.post('/channels/:channel_id/messages/:message_id/crosspost', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
+    const messageId = requireSnowflakeParam(ctx.req.param('message_id'), 'message_id');
+    return ctx.json(messageService.getMessage(user.id, channelId, messageId));
+  });
+
+  app.get('/channels/:channel_id/messages/:message_id/crosspost-source', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
+    const messageId = requireSnowflakeParam(ctx.req.param('message_id'), 'message_id');
+    const msg = messageService.getMessage(user.id, channelId, messageId);
+    return ctx.json({ message: msg, source_guild: null, source_channel: null });
   });
 
   app.post('/channels/:channel_id/messages/:message_id/ack', requireAuth, async (ctx) => {

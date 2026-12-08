@@ -139,6 +139,11 @@ export function AttachmentController(app: Hono<AppEnv>, deps: AttachmentControll
     return ctx.json({ uploads });
   });
 
+  app.post('/channels/:channel_id/attachments/abort', requireAuth, (ctx) => {
+    requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
+    return ctx.body(null, 204);
+  });
+
   app.post('/attachments/refresh-urls', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const body = await parseJson(ctx, RefreshUrlsRequestSchema);

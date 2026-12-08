@@ -188,6 +188,10 @@ export function SocialController(app: Hono<AppEnv>, deps: SocialControllerDeps):
     return ctx.json({ messages: {} });
   });
 
+  app.post('/users/@me/preload-messages', requireAuth, (ctx) => {
+    return ctx.json({ messages: {} });
+  });
+
   // Username & tag checks
   app.get('/auth/username-availability', (ctx) => {
     const username = ctx.req.query('username') ?? '';

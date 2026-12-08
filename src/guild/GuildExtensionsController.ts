@@ -540,19 +540,6 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
     });
   });
 
-  app.patch('/guilds/:guild_id/roles/hoist-positions', requireAuth, async (ctx) => {
-    const user = ctx.get('user')!;
-    const guildId = ctx.req.param('guild_id');
-    assertGuildManager(db, guildId, user.id, PermissionBits.MANAGE_ROLES);
-    const body = await parseBody(ctx.req.text(), z.array(z.object({ id: z.string(), position: z.number().int() })));
-    db.writeTransaction(() => {
-      for (const item of body) {
-        db.sqlite.query('UPDATE roles SET position = ? WHERE id = ? AND guild_id = ?').run(item.position, item.id, guildId);
-      }
-    });
-    return ctx.json(db.sqlite.query('SELECT * FROM roles WHERE guild_id = ? ORDER BY position ASC').all(guildId));
-  });
-
   app.post('/invites/:code/visit', (ctx) => {
     return ctx.json({ code: ctx.req.param('code'), visited: true });
   });
@@ -586,6 +573,18 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
 
   app.get('/channels/:channel_id/follower-stats', requireAuth, (ctx) => {
     return ctx.json({ channels_following: 0, followers: 0 });
+  });
+
+  app.get('/channels/:channel_id/slowmode', requireAuth, (ctx) => {
+    const channelId = ctx.req.param('channel_id');
+    const ch = db.sqlite
+      .query('SELECT rate_limit_per_user FROM channels WHERE id = ?')
+      .get(channelId) as { rate_limit_per_user: number | null } | null;
+    if (!ch) throw new NotFoundError({ message: 'Channel not found' });
+    return ctx.json({
+      rate_limit_per_user: ch.rate_limit_per_user ?? 0,
+      cooldown_expires_at: null,
+    });
   });
 
   app.patch('/channels/:channel_id/slowmode', requireAuth, async (ctx) => {

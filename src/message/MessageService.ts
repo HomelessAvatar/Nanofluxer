@@ -1191,6 +1191,42 @@ export class MessageService {
     });
   }
 
+  async deleteMessageAttachment(
+    userId: string,
+    channelId: string,
+    messageId: string,
+    attachmentId: string,
+  ): Promise<void> {
+    const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
+    assertThreadMutable(access);
+
+    const existing = this.getMessageRowOrThrow(channelId, messageId);
+    const isAuthor = existing.author_id === userId;
+    if (!isAuthor) {
+      if (!access.isGuild || (!access.isOwner && !hasPermission(access.permissions, PermissionBits.MANAGE_MESSAGES))) {
+        throw new MissingPermissionsError();
+      }
+    }
+
+    const att = this.db.sqlite
+      .query('SELECT id, storage_key FROM attachments WHERE id = ? AND message_id = ?')
+      .get(attachmentId, messageId) as { id: string; storage_key: string } | null;
+    if (!att) {
+      throw new NotFoundError({ message: 'Unknown attachment' });
+    }
+
+    this.db.sqlite.query('DELETE FROM attachments WHERE id = ? AND message_id = ?').run(attachmentId, messageId);
+    if (att.storage_key && this.attachmentService) {
+      await this.attachmentService.deleteAttachmentFiles([att.storage_key]);
+    }
+
+    const updated = this.getMessage(userId, channelId, messageId);
+    this.bus?.emit('MESSAGE_UPDATE', {
+      ...updated,
+      guild_id: access.channel.guild_id,
+    });
+  }
+
   /** Bulk-deletes multiple messages in a guild channel, requiring `MANAGE_MESSAGES`. */
   async bulkDeleteMessages(
     userId: string,

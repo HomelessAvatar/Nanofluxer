@@ -195,6 +195,12 @@ export function MfaController(app: Hono<AppEnv>, deps: MfaControllerDeps): void 
     return ctx.json(mfaService.handleWebAuthnTwoFactor(user.id, body));
   });
 
+  app.put('/users/@me/mfa/webauthn/two-factor', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJsonBody(ctx, WebAuthnTwoFactorBodySchema, { allowEmpty: true });
+    return ctx.json(mfaService.handleWebAuthnTwoFactor(user.id, body));
+  });
+
   app.post('/users/@me/sudo/email-code', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const body = await parseJsonBody(ctx, SudoEmailCodeBodySchema, { allowEmpty: true });

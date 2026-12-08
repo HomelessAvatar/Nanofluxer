@@ -694,6 +694,35 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
     return ctx.json({ id, name: body.name, emoji_name: body.emoji_name ?? null, emoji_id: body.emoji_id ?? null, volume, url: body.url }, 201);
   });
 
+  app.patch('/users/@me/entrance-sounds/:sound_id', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const soundId = ctx.req.param('sound_id');
+    const existing = db.sqlite
+      .query('SELECT * FROM user_entrance_sounds WHERE id = ? AND user_id = ?')
+      .get(soundId, user.id) as Record<string, unknown> | null;
+    if (!existing) {
+      throw new NotFoundError({ message: 'Entrance sound not found' });
+    }
+    const body = await parseBodySchema(
+      ctx.req.text(),
+      z.object({
+        name: z.string().trim().min(1).max(64).optional(),
+        volume: z.number().min(0).max(1).optional(),
+        emoji_name: z.string().nullable().optional(),
+        emoji_id: z.string().nullable().optional(),
+      }),
+    );
+    const nextName = body.name ?? String(existing.name);
+    const nextVolume = body.volume ?? Number(existing.volume ?? 1.0);
+    const nextEmojiName = body.emoji_name !== undefined ? body.emoji_name : (existing.emoji_name as string | null);
+    const nextEmojiId = body.emoji_id !== undefined ? body.emoji_id : (existing.emoji_id as string | null);
+    db.sqlite
+      .query('UPDATE user_entrance_sounds SET name = ?, volume = ?, emoji_name = ?, emoji_id = ? WHERE id = ? AND user_id = ?')
+      .run(nextName, nextVolume, nextEmojiName, nextEmojiId, soundId, user.id);
+    const updated = db.sqlite.query('SELECT * FROM user_entrance_sounds WHERE id = ?').get(soundId);
+    return ctx.json(updated);
+  });
+
   app.delete('/users/@me/entrance-sounds/:sound_id', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
     db.sqlite
@@ -704,6 +733,7 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
 
   app.put('/users/@me/entrance-sound-selections', requireAuth, (ctx) => ctx.json({ ok: true }));
   app.put('/voice/channels/:channel_id/entrance-sound', requireAuth, (ctx) => ctx.json({ ok: true }));
+  app.post('/voice/channels/:channel_id/entrance-sound', requireAuth, (ctx) => ctx.body(null, 204));
   app.post('/voice/p2p/connection-reports', requireAuth, (ctx) => ctx.body(null, 204));
 }
 

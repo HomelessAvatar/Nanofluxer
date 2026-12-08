@@ -268,6 +268,33 @@ export function GuildController(app: Hono<AppEnv>, deps: GuildControllerDeps): v
     return ctx.json(guildService.createRole(user.id, ctx.req.param('guild_id'), body, reason));
   });
 
+  app.patch('/guilds/:guild_id/roles', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const reason = parseAuditLogReasonHeader(ctx.req.header('X-Audit-Log-Reason'));
+    const body = await parseJson(
+      ctx,
+      z.array(z.object({ id: z.string().min(1), position: z.number().int().optional() })),
+    );
+    return ctx.json(guildService.modifyGuildRolePositions(user.id, ctx.req.param('guild_id'), body, reason));
+  });
+
+  app.patch('/guilds/:guild_id/roles/hoist-positions', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const reason = parseAuditLogReasonHeader(ctx.req.header('X-Audit-Log-Reason'));
+    const body = await parseJson(
+      ctx,
+      z.array(z.object({ id: z.string().min(1), position: z.number().int().optional() })),
+    );
+    return ctx.json(guildService.modifyGuildRolePositions(user.id, ctx.req.param('guild_id'), body, reason));
+  });
+
+  app.delete('/guilds/:guild_id/roles/hoist-positions', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const guildId = ctx.req.param('guild_id');
+    guildService.modifyGuildRolePositions(user.id, guildId, []);
+    return ctx.body(null, 204);
+  });
+
   app.patch('/guilds/:guild_id/roles/:role_id', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const reason = parseAuditLogReasonHeader(ctx.req.header('X-Audit-Log-Reason'));
@@ -374,6 +401,11 @@ export function GuildController(app: Hono<AppEnv>, deps: GuildControllerDeps): v
   });
 
   app.get('/channels/:channel_id/post-data', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    return ctx.json(guildService.getChannelPostData(user.id, ctx.req.param('channel_id')));
+  });
+
+  app.post('/channels/:channel_id/post-data', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     return ctx.json(guildService.getChannelPostData(user.id, ctx.req.param('channel_id')));
   });
