@@ -1412,6 +1412,33 @@ export class GatewayServer {
     for (const peerId of peerIds) {
       this.sendToUser(peerId, 'PRESENCE_UPDATE', peerRecord);
     }
+
+    for (const guildId of this.getUserGuildIds(userId)) {
+      this.refreshGuildMemberListsAndCounts(guildId);
+    }
+  }
+
+  private refreshGuildMemberListsAndCounts(guildId: string): void {
+    for (const memberId of this.getGuildMemberUserIds(guildId)) {
+      const sessions = this.sessionsByUser.get(memberId);
+      if (!sessions || sessions.size === 0) continue;
+      const summary = this.computeGuildPresenceSummary(guildId, memberId);
+      for (const session of sessions) {
+        this.dispatchToSession(session, 'GUILD_COUNTS_UPDATE', {
+          counts: [
+            {
+              guild_id: guildId,
+              member_count: summary.memberCount,
+              online_count: summary.onlineMembers.length,
+            },
+          ],
+        });
+        const sub = session.subscriptions.get(guildId);
+        if (sub) {
+          this.dispatchLazyMemberLists(session, memberId, guildId, sub);
+        }
+      }
+    }
   }
 
   // ==================== EventBus Fan-Out ====================
@@ -1483,6 +1510,7 @@ export class GatewayServer {
 
       case 'GUILD_MEMBER_ADD':
         this.fanOutGuildMemberAdd(event.payload);
+        this.refreshGuildMemberListsAndCounts(event.payload.guild_id);
         return;
 
       case 'GUILD_MEMBER_UPDATE':
@@ -1491,6 +1519,7 @@ export class GatewayServer {
 
       case 'GUILD_MEMBER_REMOVE':
         this.fanOutGuildMemberRemove(event.payload);
+        this.refreshGuildMemberListsAndCounts(event.payload.guild_id);
         return;
 
       case 'GUILD_BAN_ADD':

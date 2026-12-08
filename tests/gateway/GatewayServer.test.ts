@@ -594,7 +594,9 @@ describe('Real-Time WebSocket Gateway (Bun.serve)', () => {
       op: GatewayOpcodes.REQUEST_GUILD_COUNTS,
       d: { guild_ids: [guild.id] },
     });
-    const guildCounts = await aliceConn.client.waitFor((f) => f.t === 'GUILD_COUNTS_UPDATE');
+    const guildCounts = await aliceConn.client.waitFor(
+      (f) => f.t === 'GUILD_COUNTS_UPDATE' && f.d?.counts?.[0]?.online_count === 2,
+    );
     expect(guildCounts.d.counts).toEqual([{ guild_id: guild.id, member_count: 2, online_count: 2 }]);
 
     // REQUEST_CHANNEL_MEMBER_COUNTS -> CHANNEL_MEMBER_COUNTS_UPDATE
