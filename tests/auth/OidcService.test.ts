@@ -353,10 +353,11 @@ describe('OidcService & SSO Routes', () => {
       headers: { Authorization: completeBody.token },
     });
     expect(meRes.status).toBe(200);
-    const meBody = (await meRes.json()) as { id: string; email: string; verified: boolean };
+    const meBody = (await meRes.json()) as { id: string; email: string; verified: boolean; traits: string[] };
     expect(meBody.id).toBe(completeBody.user_id);
     expect(meBody.email).toBe('bob@example.com');
     expect(meBody.verified).toBe(true);
+    expect(meBody.traits).toContain('sso');
 
     // user_oidc_links row was persisted
     const linkRow = db.sqlite

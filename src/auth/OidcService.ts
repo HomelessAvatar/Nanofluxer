@@ -290,6 +290,7 @@ export class OidcService {
     this.db.writeTransaction(() => {
       this.db.sqlite.query('DELETE FROM user_oidc_links WHERE user_id = ?').run(userId);
     });
+    this.authService.emitUserUpdate(userId);
   }
 
   private assertConfigured(): string {
@@ -505,6 +506,7 @@ export class OidcService {
 
     if (stateEntry.userId) {
       this.linkAuthenticatedUser(stateEntry.userId, canonicalIssuer, claims);
+      this.authService.emitUserUpdate(stateEntry.userId);
       return { linked: true, redirect_to: redirectTo };
     }
 

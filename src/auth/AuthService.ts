@@ -451,11 +451,19 @@ export class AuthService {
   }
 
   toPrivateUser(user: UserRecord): UserPrivateResponse {
+    const traits: string[] = [];
+    if (this.db.sqlite.query('SELECT 1 FROM user_oidc_links WHERE user_id = ? LIMIT 1').get(user.id)) {
+      traits.push('sso');
+    }
+    if (this.db.sqlite.query('SELECT 1 FROM user_webauthn_credentials WHERE user_id = ? LIMIT 1').get(user.id)) {
+      traits.push('passkey');
+    }
+
     return {
       ...this.toPartialUser(user),
       is_staff: Boolean(user.is_instance_admin),
       acls: user.is_instance_admin ? ['*'] : [],
-      traits: [],
+      traits,
       email: user.email,
       email_bounced: false,
       has_verified_phone: false,
@@ -499,6 +507,12 @@ export class AuthService {
       date_of_birth_required: false,
       is_instance_admin: Boolean(user.is_instance_admin),
     };
+  }
+
+  emitUserUpdate(userId: string): void {
+    const user = this.getUserById(userId);
+    if (!user) return;
+    this.bus?.emit('USER_UPDATE', { ...this.toPrivateUser(user) });
   }
 
   getUserById(userId: string): UserRecord | null {
