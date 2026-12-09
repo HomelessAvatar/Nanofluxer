@@ -358,6 +358,7 @@ describe('OidcService & SSO Routes', () => {
     expect(meBody.email).toBe('bob@example.com');
     expect(meBody.verified).toBe(true);
     expect(meBody.traits).toContain('sso');
+    expect(meBody.traits).toContain('sso_identity:oidc');
 
     // user_oidc_links row was persisted
     const linkRow = db.sqlite

@@ -1,6 +1,6 @@
 # Deployment & Packaging Guide
 
-Nanofluxer `v0.3.23` is designed for single-host deployment with **Caddy** (TLS + `fluxer_app` SPA), **LiveKit** (WebRTC SFU), and the compiled **Nanofluxer** binary.
+Nanofluxer `v0.3.24` is designed for single-host deployment with **Caddy** (TLS + `fluxer_app` SPA), **LiveKit** (WebRTC SFU), and the compiled **Nanofluxer** binary.
 
 ---
 
@@ -42,7 +42,7 @@ Ready-to-use templates live in [`deploy/`](../deploy):
 ## Option 3: Docker & Docker Compose
 
 A ready-to-use multi-service template is provided in [`deploy/compose.yaml`](../deploy/compose.yaml), which runs:
-- `nanofluxer` (`ghcr.io/homelessavatar/nanofluxer:0.3.23`)
+- `nanofluxer` (`ghcr.io/homelessavatar/nanofluxer:0.3.24`)
 - `livekit` (`livekit/livekit-server:latest` on `7881/tcp` + `7882/udp`)
 - `fluxer-app` (`ghcr.io/fluxerapp/fluxer-app-proxy:latest` serving the official Fluxer web client)
 

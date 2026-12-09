@@ -453,7 +453,7 @@ export class AuthService {
   toPrivateUser(user: UserRecord): UserPrivateResponse {
     const traits: string[] = [];
     if (this.db.sqlite.query('SELECT 1 FROM user_oidc_links WHERE user_id = ? LIMIT 1').get(user.id)) {
-      traits.push('sso');
+      traits.push('sso', 'sso_identity:oidc');
     }
     if (this.db.sqlite.query('SELECT 1 FROM user_webauthn_credentials WHERE user_id = ? LIMIT 1').get(user.id)) {
       traits.push('passkey');
