@@ -6,7 +6,7 @@ Guidance for AI coding agents working on **Nanofluxer**.
 
 - **Name:** Nanofluxer (`AGPL-3.0-or-later`)
 - **Purpose:** Ultra-lightweight, single-binary Bun + SQLite + Hono backend compatible with the official Fluxer clients (`fluxer-app-proxy` Web, Desktop, Android) and paired with LiveKit SFU for voice/video/screen sharing.
-- **Stack:** Bun (`^1.4.4`), TypeScript (strict), Hono (`^4.7.0`), Zod (`^3.24.0`), `jose` (`^6.0.0`), `bun:sqlite` (WAL + FTS5).
+- **Stack:** Bun (`^1.4.4`), TypeScript (strict), Hono (`^4.13.24`), Zod (`^3.25.76`), `jose` (`^6.3.1`), `bun:sqlite` (WAL + FTS5).
 - **No external DB/broker:** All persistent state lives in one SQLite file (`nanofluxer.db`). Ephemeral state (presences, typing, voice states, OIDC PKCE state) lives in memory (`EphemeralStore`).
 
 ## Commands
