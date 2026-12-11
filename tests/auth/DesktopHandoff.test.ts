@@ -299,5 +299,18 @@ describe('Desktop Browser Handoff (/auth/handoff/*)', () => {
     const statusBody = (await statusRes.json()) as { status: string; token?: string };
     expect(statusBody.status).toBe('completed');
     expect(statusBody.token).toBeTruthy();
+
+    // Verify default client_info is populated even when Desktop sends no User-Agent
+    const sessionsRes = await app.request('/v1/auth/sessions', {
+      headers: { Authorization: statusBody.token! },
+    });
+    expect(sessionsRes.status).toBe(200);
+    const sessions = (await sessionsRes.json()) as Array<{
+      current: boolean;
+      client_info: { platform: string | null; device: string } | null;
+    }>;
+    const currentSession = sessions.find((s) => s.current);
+    expect(currentSession?.client_info?.platform).toBe('Nanofluxer Desktop');
+    expect(currentSession?.client_info?.device).toBe('desktop');
   });
 });

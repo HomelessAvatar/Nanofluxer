@@ -241,7 +241,13 @@ export function parseSessionClientInfo(userAgent: string | null | undefined): Se
           : /safari\//i.test(ua)
             ? 'Safari'
             : ua.slice(0, 32);
-  const platform = isNativeFluxer ? (os ? `Nanofluxer ${os}` : 'Nanofluxer') : browser ?? os;
+  const platform = isNativeFluxer
+    ? os
+      ? `Nanofluxer ${os}`
+      : /^Fluxer Desktop(?=[/ ]|$)/i.test(ua)
+        ? 'Nanofluxer Desktop'
+        : 'Nanofluxer'
+    : browser ?? os;
 
   return {
     platform,

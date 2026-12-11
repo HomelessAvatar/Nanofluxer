@@ -140,10 +140,15 @@ export class DesktopHandoffService {
     const expiresAt = now + HANDOFF_TTL_MS;
     const returnUri = args.returnUri ?? null;
 
+    const normalizedOrigin: SessionOrigin = {
+      ...args.origin,
+      userAgent: args.origin.userAgent?.trim() || 'Fluxer Desktop',
+    };
+
     const data: HandoffCodeData = {
       createdAt: now,
       expiresAt,
-      origin: args.origin,
+      origin: normalizedOrigin,
       infoLookupCount: 0,
       pollSecretHash: sha256Hex(pollSecret),
       returnUri,
