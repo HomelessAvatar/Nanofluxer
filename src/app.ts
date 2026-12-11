@@ -360,6 +360,8 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
   const app = new Hono<AppEnv>({ strict: true });
   app.onError(errorHandler);
   app.notFound(notFoundHandler);
+  // Desktop clients append /v{api_code_version} to endpoints.api (which ends with /v1), producing /v1/v1/*
+  app.route('/v1/v1', routes);
   app.route('/v1', routes);
   app.route('/', routes);
 

@@ -1,11 +1,12 @@
 # Project Status
 
-- **Current Version:** `0.3.25`
-- **Test Baseline:** `141 pass, 0 fail` across 21 test files (`tests/`), `0` TypeScript errors (`bunx tsc --noEmit`).
+- **Current Version:** `0.3.26`
+- **Test Baseline:** `142 pass, 0 fail` across 21 test files (`tests/`), `0` TypeScript errors (`bunx tsc --noEmit`).
 - **Build & CI:** Automated CI (`.github/workflows/ci.yml`) and tag-driven multi-platform releases (`.github/workflows/release.yml` for Linux x64/arm64, Windows x64, and multi-arch GHCR Docker images).
 
 ## Recent Compatibility Milestones
 
+- **`v0.3.26`:** Mounted `/v1/v1` route prefix alongside `/v1` and `/` in `src/app.ts` so Fluxer Desktop (`BrowserHandoff` / `InstanceHTTP`) requests that append `/v1` to `endpoints.api` resolve without HTTP 404.
 - **`v0.3.25`:** Implemented desktop browser-login handoff endpoints (`POST /auth/handoff/initiate`, `POST /auth/handoff/complete`, `GET /auth/handoff/:code/info`, `POST /auth/handoff/:code/deny`, `GET/POST /auth/handoff/:code/status`, `DELETE /auth/handoff/:code`) supporting both code and `fluxer://handoff` deep-link flows for Fluxer Desktop; updated dependencies (`hono@4.13.24`, `jose@6.3.1`, `zod@3.25.76`).
 
 - **`v0.3.24` / `v0.3.23`:** Populated `user.traits` dynamically (`'sso'`, `'sso_identity:oidc'`, `'passkey'`) and emitted `USER_UPDATE` on SSO link/unlink so the Account settings UI accurately reflects connected OIDC providers (Disconnect vs Connect).

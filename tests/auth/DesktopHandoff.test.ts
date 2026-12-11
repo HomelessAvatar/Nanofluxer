@@ -273,4 +273,31 @@ describe('Desktop Browser Handoff (/auth/handoff/*)', () => {
     const cancelledStatus = await app.request(`/v1/auth/handoff/${init2.code}/status`);
     expect(await cancelledStatus.json()).toEqual({ status: 'expired' });
   });
+
+  test('supports /v1/v1/* prefix used when Desktop appends /v1 to endpoints.api', async () => {
+    const { app } = createHarness();
+    const { token: browserToken } = await registerUser(app, 'v1v1user');
+
+    const initRes = await app.request('/v1/v1/auth/handoff/initiate', { method: 'POST' });
+    expect(initRes.status).toBe(200);
+    const initBody = (await initRes.json()) as { code: string; poll_secret: string };
+
+    expect((await app.request(`/v1/v1/auth/handoff/${initBody.code}/info`)).status).toBe(200);
+    const completeRes = await app.request('/v1/v1/auth/handoff/complete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: browserToken },
+      body: JSON.stringify({ code: initBody.code }),
+    });
+    expect(completeRes.status).toBe(204);
+
+    const statusRes = await app.request(`/v1/v1/auth/handoff/${initBody.code}/status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ poll_secret: initBody.poll_secret }),
+    });
+    expect(statusRes.status).toBe(200);
+    const statusBody = (await statusRes.json()) as { status: string; token?: string };
+    expect(statusBody.status).toBe('completed');
+    expect(statusBody.token).toBeTruthy();
+  });
 });

@@ -1,6 +1,6 @@
 {
   "name": "nanofluxer",
-  "version": "0.3.25",
+  "version": "0.3.26",
   "description": "Ultra-lightweight AGPLv3 single-binary Bun + SQLite server compatible with fluxer_app",
   "license": "AGPL-3.0-or-later",
   "type": "module",

@@ -160,7 +160,7 @@ describe('Optional /admin Web Panel', () => {
       counts: { users: number; guilds: number };
       server: { webEnabled: boolean };
     };
-    expect(statusJson.version).toBe('0.3.25');
+    expect(statusJson.version).toBe('0.3.26');
     expect(statusJson.counts.users).toBe(2);
     expect(statusJson.counts.guilds).toBe(1);
     expect(statusJson.server.webEnabled).toBe(true);
@@ -197,10 +197,10 @@ describe('Optional /admin Web Panel', () => {
 });
 
 describe('Admin CLI (nanofluxer ctl & --version)', () => {
-  test('--version prints 0.3.25 and exits 0', async () => {
+  test('--version prints 0.3.26 and exits 0', async () => {
     const result = await runCli(['--version']);
     expect(result.exitCode).toBe(0);
-    expect(result.stdout.trim()).toBe('0.3.25');
+    expect(result.stdout.trim()).toBe('0.3.26');
   });
 
   test('ctl init, setup-token, users, status, and backup create valid SQLite backup', async () => {
@@ -250,7 +250,7 @@ describe('Admin CLI (nanofluxer ctl & --version)', () => {
       version: string;
       counts: { users: number };
     };
-    expect(statusPayload.version).toBe('0.3.25');
+    expect(statusPayload.version).toBe('0.3.26');
     expect(statusPayload.counts.users).toBe(1);
 
     const backupResult = await runCli(['ctl', 'backup', backupPath, '--config', configPath], {
@@ -449,7 +449,7 @@ describe('Supervisor config generation', () => {
         expect(html).toContain(`id="view-${tab}"`);
       }
       expect(html).toContain('id="version-badge"');
-      expect(html).toContain('v0.3.25');
+      expect(html).toContain('v0.3.26');
       expect(html).toContain('id="detail-drawer"');
 
       const jsRes = await app.request('/admin/admin.js');
