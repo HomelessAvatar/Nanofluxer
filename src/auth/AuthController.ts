@@ -7,6 +7,7 @@ import { APIErrorCodes } from '../core/Constants';
 import { BadRequestError, ValidationError } from '../core/Errors';
 import { type AppEnv, requireAuth } from './AuthMiddleware';
 import type { AuthService, SessionOrigin } from './AuthService';
+import { DesktopHandoffService } from './DesktopHandoffService';
 import type { OidcService } from './OidcService';
 
 const USERNAME_REGEX = /^[a-zA-Z0-9_]+$/;
@@ -68,6 +69,35 @@ const SsoCompleteBodySchema = z.object({
   code: z.string().min(1).max(4096),
   state: z.string().min(1).max(4096),
   client_binding: z.string().min(1).max(128).nullish(),
+});
+
+const DESKTOP_HANDOFF_RETURN_URI_PATTERN = /^fluxer(?:-canary|-development)?:\/\/handoff$/u;
+
+const HandoffInitiateBodySchema = z
+  .object({
+    return_uri: z
+      .string()
+      .min(1)
+      .max(64)
+      .regex(DESKTOP_HANDOFF_RETURN_URI_PATTERN, 'Invalid handoff return_uri')
+      .optional(),
+  })
+  .nullish();
+
+const HandoffCompleteBodySchema = z.object({
+  code: z.string().min(1).max(64),
+  token: z.string().min(1).max(4096).nullish(),
+  user_id: z.string().min(1).max(64).nullish(),
+  return_method: z.enum(['deep_link', 'code']).optional(),
+});
+
+const HandoffStatusBodySchema = z.object({
+  poll_secret: z.string().min(1).max(256),
+  grant: z.string().min(1).max(256).optional(),
+});
+
+const HandoffCancelBodySchema = z.object({
+  poll_secret: z.string().min(1).max(256),
 });
 
 const REGIONAL_FORMAT_REGEX = /^(?:system|[a-z]{2,3}-(?:[A-Z]{2}|\d{3}))$/;
@@ -261,6 +291,7 @@ export interface AuthControllerDeps {
 export function AuthController(app: Hono<AppEnv>, deps: AuthControllerDeps): void {
   const { authService, oidcService, config } = deps;
   const trustProxy = config.server.trustProxy;
+  const handoffService = new DesktopHandoffService(authService);
 
   if (oidcService) {
     app.get('/auth/sso/status', (ctx) => {
@@ -345,6 +376,54 @@ export function AuthController(app: Hono<AppEnv>, deps: AuthControllerDeps): voi
     if (token) {
       authService.logout(token);
     }
+    return ctx.body(null, 204);
+  });
+
+  // Desktop browser-login handoff routes (static paths before :code parameterized routes)
+  app.post('/auth/handoff/initiate', async (ctx) => {
+    const body = await parseJsonBody(ctx, HandoffInitiateBodySchema, { allowEmpty: true });
+    const result = handoffService.initiateHandoff({
+      origin: resolveOrigin(ctx, trustProxy),
+      returnUri: body?.return_uri ?? null,
+    });
+    return ctx.json(result);
+  });
+
+  app.post('/auth/handoff/complete', async (ctx) => {
+    const body = await parseJsonBody(ctx, HandoffCompleteBodySchema);
+    const result = handoffService.completeHandoff({
+      code: body.code,
+      sessionToken: body.token ?? ctx.get('authToken'),
+      expectedUserId: body.user_id,
+      returnMethod: body.return_method,
+    });
+    return result ? ctx.json(result) : ctx.body(null, 204);
+  });
+
+  app.get('/auth/handoff/:code/info', (ctx) => {
+    const result = handoffService.getHandoffInfo(ctx.req.param('code'));
+    return ctx.json(result);
+  });
+
+  app.post('/auth/handoff/:code/deny', (ctx) => {
+    handoffService.denyHandoff(ctx.req.param('code'));
+    return ctx.body(null, 204);
+  });
+
+  app.get('/auth/handoff/:code/status', (ctx) => {
+    const result = handoffService.getHandoffStatus(ctx.req.param('code'));
+    return ctx.json(result);
+  });
+
+  app.post('/auth/handoff/:code/status', async (ctx) => {
+    const body = await parseJsonBody(ctx, HandoffStatusBodySchema);
+    const result = handoffService.getHandoffStatus(ctx.req.param('code'), body.poll_secret, body.grant);
+    return ctx.json(result);
+  });
+
+  app.delete('/auth/handoff/:code', async (ctx) => {
+    const body = await parseJsonBody(ctx, HandoffCancelBodySchema);
+    handoffService.cancelHandoff(ctx.req.param('code'), body.poll_secret);
     return ctx.body(null, 204);
   });
 

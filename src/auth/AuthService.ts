@@ -201,13 +201,60 @@ export interface UserProfileWireResponse {
   connected_accounts: unknown[];
 }
 
+export interface SessionClientInfo {
+  platform: string | null;
+  os: string | null;
+  browser: string | null;
+  device: 'mobile' | 'desktop';
+  location: {
+    city?: string | null;
+    region?: string | null;
+    country?: string | null;
+  } | null;
+}
+
+export function parseSessionClientInfo(userAgent: string | null | undefined): SessionClientInfo | null {
+  const ua = (userAgent ?? '').trim();
+  if (!ua) return null;
+
+  const isMobile = /android|iphone|ipad|ipod|mobile|flutter/i.test(ua);
+  const os = /android/i.test(ua)
+    ? 'Android'
+    : /iphone|ipad|ipod|ios/i.test(ua)
+      ? 'iOS'
+      : /windows/i.test(ua)
+        ? 'Windows'
+        : /mac os|macos/i.test(ua)
+          ? 'macOS'
+          : /linux/i.test(ua)
+            ? 'Linux'
+            : null;
+  const isNativeFluxer = /^Fluxer (Android|iOS|Linux|Desktop|Client)(?=[/ ]|$)/i.test(ua);
+  const browser = isNativeFluxer
+    ? null
+    : /edg\//i.test(ua)
+      ? 'Edge'
+      : /firefox\//i.test(ua)
+        ? 'Firefox'
+        : /chrome\//i.test(ua)
+          ? 'Chrome'
+          : /safari\//i.test(ua)
+            ? 'Safari'
+            : ua.slice(0, 32);
+  const platform = isNativeFluxer ? (os ? `Nanofluxer ${os}` : 'Nanofluxer') : browser ?? os;
+
+  return {
+    platform,
+    os,
+    browser,
+    device: isMobile ? 'mobile' : 'desktop',
+    location: null,
+  };
+}
+
 export interface AuthSessionSummary {
   id_hash: string;
-  client_info: {
-    os: string | null;
-    browser: string | null;
-    device: string | null;
-  } | null;
+  client_info: SessionClientInfo | null;
   masked_ip: string | null;
   approx_last_used_at: string | null;
   current: boolean;
@@ -831,6 +878,10 @@ export class AuthService {
     return { session: { ...session, last_used_at: nowIso, expires_at: nextExpiresAt }, user };
   }
 
+  getEphemeralStore(): EphemeralStore {
+    return this.store;
+  }
+
   logout(token: string): void {
     if (!token) return;
     const tokenHash = sha256Hex(token);
@@ -1390,49 +1441,9 @@ export class AuthService {
     return rows.map((row) => {
       const rawDate = row.last_used_at ?? row.created_at;
       const isoDate = rawDate.includes('T') ? rawDate : `${rawDate.replace(' ', 'T')}Z`;
-      const ua = (row.user_agent ?? '').trim();
-      const isMobile = /android|iphone|ipad|ipod|mobile|flutter/i.test(ua);
-      const os = /android/i.test(ua)
-        ? 'Android'
-        : /iphone|ipad|ipod|ios/i.test(ua)
-          ? 'iOS'
-          : /windows/i.test(ua)
-            ? 'Windows'
-            : /mac os|macos/i.test(ua)
-              ? 'macOS'
-              : /linux/i.test(ua)
-                ? 'Linux'
-                : null;
-      const isNativeFluxer = /^Fluxer (Android|iOS|Linux|Desktop|Client)(?=[/ ]|$)/i.test(ua);
-      const browser = isNativeFluxer
-        ? null
-        : /edg\//i.test(ua)
-          ? 'Edge'
-          : /firefox\//i.test(ua)
-            ? 'Firefox'
-            : /chrome\//i.test(ua)
-              ? 'Chrome'
-              : /safari\//i.test(ua)
-                ? 'Safari'
-                : ua
-                  ? ua.slice(0, 32)
-                  : null;
-      const platform = isNativeFluxer
-        ? os
-          ? `Nanofluxer ${os}`
-          : 'Nanofluxer'
-        : browser ?? os;
       return {
         id_hash: hashSessionId(row.id),
-        client_info: ua
-          ? {
-              platform,
-              os,
-              browser,
-              device: isMobile ? 'mobile' : 'desktop',
-              location: null,
-            }
-          : null,
+        client_info: parseSessionClientInfo(row.user_agent),
         masked_ip: maskIpAddress(row.ip_address),
         approx_last_used_at: isoDate,
         current: Boolean(currentSessionId && row.id === currentSessionId),

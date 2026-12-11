@@ -1,10 +1,12 @@
 # Project Status
 
-- **Current Version:** `0.3.24`
-- **Test Baseline:** `138 pass, 0 fail` across 20 test files (`tests/`), `0` TypeScript errors (`bunx tsc --noEmit`).
+- **Current Version:** `0.3.25`
+- **Test Baseline:** `141 pass, 0 fail` across 21 test files (`tests/`), `0` TypeScript errors (`bunx tsc --noEmit`).
 - **Build & CI:** Automated CI (`.github/workflows/ci.yml`) and tag-driven multi-platform releases (`.github/workflows/release.yml` for Linux x64/arm64, Windows x64, and multi-arch GHCR Docker images).
 
 ## Recent Compatibility Milestones
+
+- **`v0.3.25`:** Implemented desktop browser-login handoff endpoints (`POST /auth/handoff/initiate`, `POST /auth/handoff/complete`, `GET /auth/handoff/:code/info`, `POST /auth/handoff/:code/deny`, `GET/POST /auth/handoff/:code/status`, `DELETE /auth/handoff/:code`) supporting both code and `fluxer://handoff` deep-link flows for Fluxer Desktop; updated dependencies (`hono@4.13.24`, `jose@6.3.1`, `zod@3.25.76`).
 
 - **`v0.3.24` / `v0.3.23`:** Populated `user.traits` dynamically (`'sso'`, `'sso_identity:oidc'`, `'passkey'`) and emitted `USER_UPDATE` on SSO link/unlink so the Account settings UI accurately reflects connected OIDC providers (Disconnect vs Connect).
 - **`v0.3.22`:** Added `auth_session_id_hash` to Gateway `READY` payload (matching `GET /v1/auth/sessions` `id_hash`), resolving "Network error" in the Devices / Linked devices views on both Web and Android; added `POST /users/@me/profile-badges/preview`.
