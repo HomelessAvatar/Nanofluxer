@@ -330,11 +330,48 @@ export function GuildController(app: Hono<AppEnv>, deps: GuildControllerDeps): v
     return ctx.json(guildService.getMember(user.id, ctx.req.param('guild_id'), user.id));
   });
 
+  app.put('/guilds/:guild_id/self-assignable-roles', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJson(
+      ctx,
+      z.object({
+        sections: z.array(
+          z.object({
+            id: z.string().optional(),
+            content: z.string().optional(),
+            name: z.string().optional(),
+            roles: z.array(z.object({ role_id: z.string().min(1) }).passthrough()),
+            max_roles: z.number().int().nonnegative().nullable().optional(),
+            required_role_ids: z.array(z.string()).optional(),
+          }),
+        ),
+      }),
+    );
+    const normalizedInput = body.sections.map((s) => ({
+      ...s,
+      content: s.content ?? s.name ?? '',
+    }));
+    return ctx.json(guildService.updateSelfAssignableRoles(user.id, ctx.req.param('guild_id'), normalizedInput));
+  });
+
   app.get('/guilds/:guild_id/members/:user_id', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
     return ctx.json(
       guildService.getMember(user.id, ctx.req.param('guild_id'), ctx.req.param('user_id')),
     );
+  });
+
+  // Static @me role routes must precede /:user_id/roles/:role_id
+  app.put('/guilds/:guild_id/members/@me/roles/:role_id', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    guildService.toggleSelfAssignableRole(user.id, ctx.req.param('guild_id'), ctx.req.param('role_id'), true);
+    return ctx.body(null, 204);
+  });
+
+  app.delete('/guilds/:guild_id/members/@me/roles/:role_id', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    guildService.toggleSelfAssignableRole(user.id, ctx.req.param('guild_id'), ctx.req.param('role_id'), false);
+    return ctx.body(null, 204);
   });
 
   app.put('/guilds/:guild_id/members/:user_id/roles/:role_id', requireAuth, (ctx) => {
@@ -587,6 +624,16 @@ export function GuildController(app: Hono<AppEnv>, deps: GuildControllerDeps): v
     const user = ctx.get('user')!;
     guildService.leaveThread(user.id, ctx.req.param('channel_id'));
     return ctx.body(null, 204);
+  });
+
+  app.get('/channels/:channel_id/thread-members/:user_id', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const withMember = ctx.req.query('with_member') === 'true';
+    return ctx.json(
+      guildService.getThreadMember(user.id, ctx.req.param('channel_id'), ctx.req.param('user_id'), {
+        withMember,
+      }),
+    );
   });
 
   app.put('/channels/:channel_id/thread-members/:user_id', requireAuth, (ctx) => {

@@ -132,30 +132,141 @@ function assertGuildManager(db: AppDatabase, guildId: string, userId: string, pe
 export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensionsControllerDeps): void {
   const { db, snowflakes, bus } = deps;
 
-  // --- Guild Emojis ---
-  app.get('/guilds/:guild_id/emojis', requireAuth, (ctx) => {
-    const user = ctx.get('user')!;
-    const guildId = ctx.req.param('guild_id');
-    assertGuildMember(db, guildId, user.id);
+  const listGuildEmojisSerialized = (guildId: string) => {
     const rows = db.sqlite
-      .query('SELECT id, name, animated, available, creator_id, created_at FROM guild_emojis WHERE guild_id = ? ORDER BY created_at ASC')
+      .query('SELECT id, name, animated, available FROM guild_emojis WHERE guild_id = ? ORDER BY created_at ASC')
       .all(guildId) as Array<{
       id: string;
       name: string;
       animated: number;
       available: number;
-      creator_id: string | null;
-      created_at: string;
     }>;
-    return ctx.json(
-      rows.map((r) => ({
-        id: r.id,
-        name: r.name,
-        animated: Boolean(r.animated),
-        available: Boolean(r.available),
-        roles: [],
-      })),
-    );
+    return rows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      animated: Boolean(r.animated),
+      available: Boolean(r.available),
+      roles: [],
+    }));
+  };
+
+  const emitGuildEmojisUpdate = (guildId: string) => {
+    bus?.emit('GUILD_EMOJIS_UPDATE', {
+      guild_id: guildId,
+      emojis: listGuildEmojisSerialized(guildId),
+    });
+  };
+
+  const listGuildStickersSerialized = (guildId: string) => {
+    const rows = db.sqlite
+      .query('SELECT id, guild_id, name, description, tags, format_type, available FROM guild_stickers WHERE guild_id = ? ORDER BY created_at ASC')
+      .all(guildId) as Array<{
+      id: string;
+      guild_id: string;
+      name: string;
+      description: string;
+      tags: string;
+      format_type: number;
+      available: number;
+    }>;
+    return rows.map((r) => ({ ...r, available: Boolean(r.available) }));
+  };
+
+  const emitGuildStickersUpdate = (guildId: string) => {
+    bus?.emit('GUILD_STICKERS_UPDATE', {
+      guild_id: guildId,
+      stickers: listGuildStickersSerialized(guildId),
+    });
+  };
+
+  const formatWebhookAuthor = (wh: { id: string; name: string; avatar_hash: string | null }, overrideUsername?: string) => ({
+    id: wh.id,
+    username: overrideUsername ?? wh.name,
+    discriminator: '0000',
+    global_name: overrideUsername ?? wh.name,
+    avatar: wh.avatar_hash,
+    avatar_color: null,
+    bot: true,
+    flags: 0,
+  });
+
+  const requireWebhookByToken = (webhookId: string, token: string) => {
+    const wh = db.sqlite
+      .query('SELECT id, guild_id, channel_id, name, avatar_hash, token, type FROM webhooks WHERE id = ? AND token = ?')
+      .get(webhookId, token) as {
+      id: string;
+      guild_id: string | null;
+      channel_id: string;
+      name: string;
+      avatar_hash: string | null;
+      token: string;
+      type: number;
+    } | null;
+    if (!wh) throw new NotFoundError({ message: 'Webhook not found' });
+    return wh;
+  };
+
+  const resolveWebhookTargetChannel = (baseChannelId: string, threadId?: string): string => {
+    if (!threadId) return baseChannelId;
+    const thread = db.sqlite
+      .query('SELECT id, parent_id FROM channels WHERE id = ?')
+      .get(threadId) as { id: string; parent_id: string | null } | null;
+    if (!thread) throw new NotFoundError({ message: 'Thread not found' });
+    if (thread.parent_id !== baseChannelId) {
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_FORM_BODY,
+        message: 'Thread does not belong to webhook channel',
+      });
+    }
+    return thread.id;
+  };
+
+  const executeWebhookMessage = (
+    wh: { id: string; guild_id: string | null; channel_id: string; name: string; avatar_hash: string | null },
+    targetChannelId: string,
+    opts: { content?: string; embeds?: unknown[]; username?: string },
+  ) => {
+    const msgId = snowflakes.generateString();
+    const nowIso = new Date().toISOString();
+    const content = opts.content ?? '';
+    const embeds = opts.embeds ?? [];
+    db.sqlite
+      .query(
+        `INSERT INTO messages (id, channel_id, guild_id, author_id, webhook_id, content, embeds_json, created_at)
+         VALUES (?, ?, ?, NULL, ?, ?, ?, ?)`,
+      )
+      .run(msgId, targetChannelId, wh.guild_id, wh.id, content, JSON.stringify(embeds), nowIso);
+
+    const payload = {
+      id: msgId,
+      channel_id: targetChannelId,
+      guild_id: wh.guild_id,
+      webhook_id: wh.id,
+      type: 0,
+      flags: 0,
+      tts: false,
+      pinned: false,
+      mention_everyone: false,
+      mentions: [],
+      mention_roles: [],
+      attachments: [],
+      reactions: [],
+      content,
+      embeds,
+      timestamp: nowIso,
+      edited_timestamp: null,
+      author: formatWebhookAuthor(wh, opts.username),
+    };
+    bus?.emit('MESSAGE_CREATE', payload);
+    return payload;
+  };
+
+  // --- Guild Emojis ---
+  app.get('/guilds/:guild_id/emojis', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const guildId = ctx.req.param('guild_id');
+    assertGuildMember(db, guildId, user.id);
+    return ctx.json(listGuildEmojisSerialized(guildId));
   });
 
   app.post('/guilds/:guild_id/emojis', requireAuth, async (ctx) => {
@@ -168,7 +279,38 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
     db.sqlite
       .query('INSERT INTO guild_emojis (id, guild_id, name, creator_id, animated) VALUES (?, ?, ?, ?, ?)')
       .run(id, guildId, body.name, user.id, animated);
+    emitGuildEmojisUpdate(guildId);
     return ctx.json({ id, name: body.name, animated: Boolean(animated), available: true, roles: [] }, 201);
+  });
+
+  app.post('/guilds/:guild_id/emojis/bulk', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const guildId = ctx.req.param('guild_id');
+    assertGuildManager(db, guildId, user.id, PermissionBits.MANAGE_EXPRESSIONS);
+    const body = await parseBody(
+      ctx.req.text(),
+      z.object({ emojis: z.array(z.record(z.unknown())).max(100) }),
+    );
+    const success: Array<{ id: string; name: string; animated: boolean; available: boolean; roles: string[] }> = [];
+    const failed: Array<{ name?: string; error: string }> = [];
+    for (const rawItem of body.emojis) {
+      const parsedItem = CreateEmojiSchema.safeParse(rawItem);
+      if (!parsedItem.success) {
+        failed.push({
+          name: typeof rawItem.name === 'string' ? rawItem.name : undefined,
+          error: parsedItem.error.issues[0]?.message ?? 'Invalid emoji payload',
+        });
+        continue;
+      }
+      const id = snowflakes.generateString();
+      const animated = parsedItem.data.animated ? 1 : 0;
+      db.sqlite
+        .query('INSERT INTO guild_emojis (id, guild_id, name, creator_id, animated) VALUES (?, ?, ?, ?, ?)')
+        .run(id, guildId, parsedItem.data.name, user.id, animated);
+      success.push({ id, name: parsedItem.data.name, animated: Boolean(animated), available: true, roles: [] });
+    }
+    if (success.length > 0) emitGuildEmojisUpdate(guildId);
+    return ctx.json({ success, failed });
   });
 
   app.patch('/guilds/:guild_id/emojis/:emoji_id', requireAuth, async (ctx) => {
@@ -183,6 +325,7 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
     if (!row) throw new NotFoundError({ message: 'Emoji not found' });
     const nextName = body.name ?? row.name;
     db.sqlite.query('UPDATE guild_emojis SET name = ? WHERE id = ?').run(nextName, emojiId);
+    emitGuildEmojisUpdate(guildId);
     return ctx.json({ id: row.id, name: nextName, animated: Boolean(row.animated), available: Boolean(row.available), roles: [] });
   });
 
@@ -193,6 +336,7 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
     assertGuildManager(db, guildId, user.id, PermissionBits.MANAGE_EXPRESSIONS);
     const res = db.sqlite.query('DELETE FROM guild_emojis WHERE id = ? AND guild_id = ?').run(emojiId, guildId);
     if (res.changes === 0) throw new NotFoundError({ message: 'Emoji not found' });
+    emitGuildEmojisUpdate(guildId);
     return ctx.body(null, 204);
   });
 
@@ -206,6 +350,7 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
     const id = snowflakes.generateString();
     const nextName = body.name ?? src.name;
     db.sqlite.query('INSERT INTO guild_emojis (id, guild_id, name, creator_id, animated) VALUES (?, ?, ?, ?, ?)').run(id, guildId, nextName, user.id, src.animated);
+    emitGuildEmojisUpdate(guildId);
     return ctx.json({ id, name: nextName, animated: Boolean(src.animated), available: true, roles: [] }, 201);
   });
 
@@ -222,18 +367,7 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
     const user = ctx.get('user')!;
     const guildId = ctx.req.param('guild_id');
     assertGuildMember(db, guildId, user.id);
-    const rows = db.sqlite
-      .query('SELECT id, guild_id, name, description, tags, format_type, available FROM guild_stickers WHERE guild_id = ? ORDER BY created_at ASC')
-      .all(guildId) as Array<{
-      id: string;
-      guild_id: string;
-      name: string;
-      description: string;
-      tags: string;
-      format_type: number;
-      available: number;
-    }>;
-    return ctx.json(rows.map((r) => ({ ...r, available: Boolean(r.available) })));
+    return ctx.json(listGuildStickersSerialized(guildId));
   });
 
   app.post('/guilds/:guild_id/stickers', requireAuth, async (ctx) => {
@@ -246,6 +380,7 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
     db.sqlite
       .query('INSERT INTO guild_stickers (id, guild_id, name, description, tags, format_type, creator_id) VALUES (?, ?, ?, ?, ?, ?, ?)')
       .run(id, guildId, body.name, body.description ?? '', body.tags ?? '', formatType, user.id);
+    emitGuildStickersUpdate(guildId);
     return ctx.json(
       {
         id,
@@ -258,6 +393,54 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
       },
       201,
     );
+  });
+
+  app.post('/guilds/:guild_id/stickers/bulk', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const guildId = ctx.req.param('guild_id');
+    assertGuildManager(db, guildId, user.id, PermissionBits.MANAGE_EXPRESSIONS);
+    const body = await parseBody(
+      ctx.req.text(),
+      z.object({ stickers: z.array(z.record(z.unknown())).max(100) }),
+    );
+    const success: Array<{
+      id: string;
+      guild_id: string;
+      name: string;
+      description: string;
+      tags: string;
+      format_type: number;
+      available: boolean;
+    }> = [];
+    const failed: Array<{ name?: string; error: string }> = [];
+    for (const rawItem of body.stickers) {
+      const parsedItem = CreateStickerSchema.safeParse(rawItem);
+      if (!parsedItem.success) {
+        failed.push({
+          name: typeof rawItem.name === 'string' ? rawItem.name : undefined,
+          error: parsedItem.error.issues[0]?.message ?? 'Invalid sticker payload',
+        });
+        continue;
+      }
+      const id = snowflakes.generateString();
+      const formatType = parsedItem.data.format_type ?? 1;
+      const description = parsedItem.data.description ?? '';
+      const tags = parsedItem.data.tags ?? '';
+      db.sqlite
+        .query('INSERT INTO guild_stickers (id, guild_id, name, description, tags, format_type, creator_id) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(id, guildId, parsedItem.data.name, description, tags, formatType, user.id);
+      success.push({
+        id,
+        guild_id: guildId,
+        name: parsedItem.data.name,
+        description,
+        tags,
+        format_type: formatType,
+        available: true,
+      });
+    }
+    if (success.length > 0) emitGuildStickersUpdate(guildId);
+    return ctx.json({ success, failed });
   });
 
   app.patch('/guilds/:guild_id/stickers/:sticker_id', requireAuth, async (ctx) => {
@@ -284,6 +467,7 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
     db.sqlite
       .query('UPDATE guild_stickers SET name = ?, description = ?, tags = ? WHERE id = ?')
       .run(nextName, nextDesc, nextTags, stickerId);
+    emitGuildStickersUpdate(guildId);
     return ctx.json({ ...row, name: nextName, description: nextDesc, tags: nextTags, available: Boolean(row.available) });
   });
 
@@ -294,6 +478,7 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
     assertGuildManager(db, guildId, user.id, PermissionBits.MANAGE_EXPRESSIONS);
     const res = db.sqlite.query('DELETE FROM guild_stickers WHERE id = ? AND guild_id = ?').run(stickerId, guildId);
     if (res.changes === 0) throw new NotFoundError({ message: 'Sticker not found' });
+    emitGuildStickersUpdate(guildId);
     return ctx.body(null, 204);
   });
 
@@ -314,6 +499,7 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
     db.sqlite
       .query('INSERT INTO guild_stickers (id, guild_id, name, description, tags, format_type, creator_id) VALUES (?, ?, ?, ?, ?, ?, ?)')
       .run(id, guildId, nextName, src.description, src.tags, src.format_type, user.id);
+    emitGuildStickersUpdate(guildId);
     return ctx.json({ id, guild_id: guildId, name: nextName, description: src.description, tags: src.tags, format_type: src.format_type, available: true }, 201);
   });
 
@@ -358,6 +544,7 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
     db.sqlite
       .query('INSERT INTO webhooks (id, guild_id, channel_id, creator_id, name, avatar_hash, token, type) VALUES (?, ?, ?, ?, ?, ?, ?, 1)')
       .run(id, ch.guild_id, channelId, user.id, body.name, body.avatar ?? null, token);
+    bus?.emit('WEBHOOKS_UPDATE', { guild_id: ch.guild_id, channel_id: channelId });
     return ctx.json(
       { id, guild_id: ch.guild_id, channel_id: channelId, name: body.name, avatar: body.avatar ?? null, token, type: 1 },
       201,
@@ -408,6 +595,10 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
     db.sqlite
       .query('UPDATE webhooks SET name = ?, channel_id = ?, avatar_hash = ? WHERE id = ?')
       .run(nextName, nextChannel, nextAvatar, webhookId);
+    bus?.emit('WEBHOOKS_UPDATE', { guild_id: row.guild_id, channel_id: nextChannel });
+    if (nextChannel !== row.channel_id) {
+      bus?.emit('WEBHOOKS_UPDATE', { guild_id: row.guild_id, channel_id: row.channel_id });
+    }
     return ctx.json({
       id: row.id,
       guild_id: row.guild_id,
@@ -422,59 +613,276 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
   app.delete('/webhooks/:webhook_id', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
     const webhookId = ctx.req.param('webhook_id');
-    const row = db.sqlite.query('SELECT guild_id FROM webhooks WHERE id = ?').get(webhookId) as { guild_id: string | null } | null;
+    const row = db.sqlite
+      .query('SELECT guild_id, channel_id FROM webhooks WHERE id = ?')
+      .get(webhookId) as { guild_id: string | null; channel_id: string } | null;
     if (!row || !row.guild_id) throw new NotFoundError({ message: 'Webhook not found' });
     assertGuildManager(db, row.guild_id, user.id, PermissionBits.MANAGE_WEBHOOKS);
     db.sqlite.query('DELETE FROM webhooks WHERE id = ?').run(webhookId);
+    bus?.emit('WEBHOOKS_UPDATE', { guild_id: row.guild_id, channel_id: row.channel_id });
+    return ctx.body(null, 204);
+  });
+
+  app.get('/webhooks/:webhook_id/:token', (ctx) => {
+    const wh = requireWebhookByToken(ctx.req.param('webhook_id'), ctx.req.param('token'));
+    return ctx.json({
+      id: wh.id,
+      guild_id: wh.guild_id,
+      channel_id: wh.channel_id,
+      name: wh.name,
+      avatar: wh.avatar_hash,
+      token: wh.token,
+      type: wh.type,
+    });
+  });
+
+  app.patch('/webhooks/:webhook_id/:token', async (ctx) => {
+    const wh = requireWebhookByToken(ctx.req.param('webhook_id'), ctx.req.param('token'));
+    const body = await parseBody(
+      ctx.req.text(),
+      z.object({
+        name: z.string().trim().min(1).max(80).optional(),
+        avatar: z.string().nullable().optional(),
+      }),
+      true,
+    );
+    const nextName = body.name ?? wh.name;
+    const nextAvatar = body.avatar !== undefined ? body.avatar : wh.avatar_hash;
+    db.sqlite
+      .query('UPDATE webhooks SET name = ?, avatar_hash = ? WHERE id = ?')
+      .run(nextName, nextAvatar, wh.id);
+    if (wh.guild_id) {
+      bus?.emit('WEBHOOKS_UPDATE', { guild_id: wh.guild_id, channel_id: wh.channel_id });
+    }
+    return ctx.json({
+      id: wh.id,
+      guild_id: wh.guild_id,
+      channel_id: wh.channel_id,
+      name: nextName,
+      avatar: nextAvatar,
+      token: wh.token,
+      type: wh.type,
+    });
+  });
+
+  app.delete('/webhooks/:webhook_id/:token', (ctx) => {
+    const wh = requireWebhookByToken(ctx.req.param('webhook_id'), ctx.req.param('token'));
+    db.sqlite.query('DELETE FROM webhooks WHERE id = ?').run(wh.id);
+    if (wh.guild_id) {
+      bus?.emit('WEBHOOKS_UPDATE', { guild_id: wh.guild_id, channel_id: wh.channel_id });
+    }
     return ctx.body(null, 204);
   });
 
   app.post('/webhooks/:webhook_id/:token', async (ctx) => {
-    const webhookId = ctx.req.param('webhook_id');
-    const token = ctx.req.param('token');
-    const wh = db.sqlite
-      .query('SELECT id, guild_id, channel_id, name, avatar_hash, token FROM webhooks WHERE id = ? AND token = ?')
-      .get(webhookId, token) as {
-      id: string;
-      guild_id: string | null;
-      channel_id: string;
-      name: string;
-      avatar_hash: string | null;
-      token: string;
-    } | null;
-    if (!wh) throw new NotFoundError({ message: 'Webhook not found' });
+    const wh = requireWebhookByToken(ctx.req.param('webhook_id'), ctx.req.param('token'));
+    const targetChannelId = resolveWebhookTargetChannel(wh.channel_id, ctx.req.query('thread_id'));
     const body = await parseBody(ctx.req.text(), ExecuteWebhookSchema);
-    const msgId = snowflakes.generateString();
-    const nowIso = new Date().toISOString();
-    const content = body.content ?? '';
-    db.sqlite
+    const payload = executeWebhookMessage(wh, targetChannelId, body);
+    return ctx.json(payload);
+  });
+
+  app.get('/webhooks/:webhook_id/:token/messages/:message_id', (ctx) => {
+    const wh = requireWebhookByToken(ctx.req.param('webhook_id'), ctx.req.param('token'));
+    const targetChannelId = resolveWebhookTargetChannel(wh.channel_id, ctx.req.query('thread_id'));
+    const msgId = ctx.req.param('message_id');
+    const msg = db.sqlite
       .query(
-        `INSERT INTO messages (id, channel_id, guild_id, author_id, webhook_id, content, embeds_json, created_at)
-         VALUES (?, ?, ?, NULL, ?, ?, ?, ?)`,
+        `SELECT id, channel_id, guild_id, webhook_id, type, content, flags, tts, pinned,
+                mention_everyone, embeds_json, created_at, edited_timestamp
+         FROM messages
+         WHERE id = ? AND channel_id = ? AND webhook_id = ?`,
       )
-      .run(msgId, wh.channel_id, wh.guild_id, wh.id, content, JSON.stringify(body.embeds ?? []), nowIso);
+      .get(msgId, targetChannelId, wh.id) as {
+      id: string;
+      channel_id: string;
+      guild_id: string | null;
+      webhook_id: string;
+      type: number;
+      content: string;
+      flags: number;
+      tts: number;
+      pinned: number;
+      mention_everyone: number;
+      embeds_json: string;
+      created_at: string;
+      edited_timestamp: string | null;
+    } | null;
+    if (!msg) throw new NotFoundError({ message: 'Webhook message not found' });
+    return ctx.json({
+      id: msg.id,
+      channel_id: msg.channel_id,
+      guild_id: msg.guild_id,
+      webhook_id: msg.webhook_id,
+      type: msg.type,
+      flags: msg.flags,
+      tts: Boolean(msg.tts),
+      pinned: Boolean(msg.pinned),
+      mention_everyone: Boolean(msg.mention_everyone),
+      mentions: [],
+      mention_roles: [],
+      attachments: [],
+      reactions: [],
+      content: msg.content,
+      embeds: JSON.parse(msg.embeds_json || '[]'),
+      timestamp: msg.created_at,
+      edited_timestamp: msg.edited_timestamp,
+      author: formatWebhookAuthor(wh),
+    });
+  });
+
+  app.patch('/webhooks/:webhook_id/:token/messages/:message_id', async (ctx) => {
+    const wh = requireWebhookByToken(ctx.req.param('webhook_id'), ctx.req.param('token'));
+    const targetChannelId = resolveWebhookTargetChannel(wh.channel_id, ctx.req.query('thread_id'));
+    const msgId = ctx.req.param('message_id');
+    const msg = db.sqlite
+      .query(
+        'SELECT id, channel_id, guild_id, webhook_id, type, content, flags, tts, pinned, mention_everyone, embeds_json, created_at FROM messages WHERE id = ? AND channel_id = ? AND webhook_id = ?',
+      )
+      .get(msgId, targetChannelId, wh.id) as {
+      id: string;
+      channel_id: string;
+      guild_id: string | null;
+      webhook_id: string;
+      type: number;
+      content: string;
+      flags: number;
+      tts: number;
+      pinned: number;
+      mention_everyone: number;
+      embeds_json: string;
+      created_at: string;
+    } | null;
+    if (!msg) throw new NotFoundError({ message: 'Webhook message not found' });
+
+    const body = await parseBody(
+      ctx.req.text(),
+      z.object({
+        content: z.string().max(4000).nullable().optional(),
+        embeds: z.array(z.unknown()).max(10).optional(),
+      }),
+      true,
+    );
+    const nextContent = body.content !== undefined ? (body.content ?? '') : msg.content;
+    const nextEmbeds = body.embeds !== undefined ? body.embeds : (JSON.parse(msg.embeds_json || '[]') as unknown[]);
+    const nowIso = new Date().toISOString();
+    db.sqlite
+      .query('UPDATE messages SET content = ?, embeds_json = ?, edited_timestamp = ? WHERE id = ?')
+      .run(nextContent, JSON.stringify(nextEmbeds), nowIso, msgId);
 
     const payload = {
-      id: msgId,
-      channel_id: wh.channel_id,
-      guild_id: wh.guild_id,
-      webhook_id: wh.id,
-      content,
-      embeds: body.embeds ?? [],
-      timestamp: nowIso,
-      author: {
-        id: wh.id,
-        username: body.username ?? wh.name,
-        discriminator: '0000',
-        global_name: body.username ?? wh.name,
-        avatar: wh.avatar_hash,
-        avatar_color: null,
-        bot: true,
-        flags: 0,
-      },
+      id: msg.id,
+      channel_id: msg.channel_id,
+      guild_id: msg.guild_id,
+      webhook_id: msg.webhook_id,
+      type: msg.type,
+      flags: msg.flags,
+      tts: Boolean(msg.tts),
+      pinned: Boolean(msg.pinned),
+      mention_everyone: Boolean(msg.mention_everyone),
+      mentions: [],
+      mention_roles: [],
+      attachments: [],
+      reactions: [],
+      content: nextContent,
+      embeds: nextEmbeds,
+      timestamp: msg.created_at,
+      edited_timestamp: nowIso,
+      author: formatWebhookAuthor(wh),
     };
-    bus?.emit('MESSAGE_CREATE', payload);
+    bus?.emit('MESSAGE_UPDATE', payload);
     return ctx.json(payload);
+  });
+
+  app.delete('/webhooks/:webhook_id/:token/messages/:message_id', (ctx) => {
+    const wh = requireWebhookByToken(ctx.req.param('webhook_id'), ctx.req.param('token'));
+    const targetChannelId = resolveWebhookTargetChannel(wh.channel_id, ctx.req.query('thread_id'));
+    const msgId = ctx.req.param('message_id');
+    const res = db.sqlite
+      .query('DELETE FROM messages WHERE id = ? AND channel_id = ? AND webhook_id = ?')
+      .run(msgId, targetChannelId, wh.id);
+    if (res.changes === 0) throw new NotFoundError({ message: 'Webhook message not found' });
+    bus?.emit('MESSAGE_DELETE', { id: msgId, channel_id: targetChannelId, guild_id: wh.guild_id });
+    return ctx.body(null, 204);
+  });
+
+  app.post('/webhooks/:webhook_id/:token/github', async (ctx) => {
+    const wh = requireWebhookByToken(ctx.req.param('webhook_id'), ctx.req.param('token'));
+    const targetChannelId = resolveWebhookTargetChannel(wh.channel_id, ctx.req.query('thread_id'));
+    const body = await parseBody(ctx.req.text(), z.record(z.unknown()), true);
+    const eventName = ctx.req.header('x-github-event') ?? 'event';
+    const repoName =
+      typeof body.repository === 'object' && body.repository !== null && typeof (body.repository as Record<string, unknown>).full_name === 'string'
+        ? ((body.repository as Record<string, unknown>).full_name as string)
+        : undefined;
+    const action = typeof body.action === 'string' ? body.action : undefined;
+    const title = `GitHub${repoName ? ` (${repoName})` : ''}: ${eventName}${action ? ` [${action}]` : ''}`;
+    executeWebhookMessage(wh, targetChannelId, {
+      content: '',
+      embeds: [{ title, description: `Received GitHub ${eventName} event.` }],
+    });
+    return ctx.body(null, 204);
+  });
+
+  app.post('/webhooks/:webhook_id/:token/slack', async (ctx) => {
+    const wh = requireWebhookByToken(ctx.req.param('webhook_id'), ctx.req.param('token'));
+    const targetChannelId = resolveWebhookTargetChannel(wh.channel_id, ctx.req.query('thread_id'));
+    const body = await parseBody(
+      ctx.req.text(),
+      z.object({
+        text: z.string().max(4000).optional(),
+        username: z.string().max(80).optional(),
+        icon_url: z.string().max(2048).optional(),
+        attachments: z.array(z.record(z.unknown())).max(10).optional(),
+      }),
+      true,
+    );
+    const embeds = (body.attachments ?? []).map((att) => ({
+      title: typeof att.title === 'string' ? att.title : undefined,
+      description: typeof att.text === 'string' ? att.text : typeof att.fallback === 'string' ? att.fallback : undefined,
+      url: typeof att.title_link === 'string' ? att.title_link : undefined,
+    }));
+    executeWebhookMessage(wh, targetChannelId, {
+      content: body.text ?? '',
+      username: body.username,
+      embeds,
+    });
+    return ctx.text('ok', 200);
+  });
+
+  app.post('/webhooks/:webhook_id/:token/instatus', async (ctx) => {
+    const wh = requireWebhookByToken(ctx.req.param('webhook_id'), ctx.req.param('token'));
+    const targetChannelId = resolveWebhookTargetChannel(wh.channel_id, ctx.req.query('thread_id'));
+    const body = await parseBody(ctx.req.text(), z.record(z.unknown()), true);
+    const incident = typeof body.incident === 'object' && body.incident !== null ? (body.incident as Record<string, unknown>) : undefined;
+    const maintenance =
+      typeof body.maintenance === 'object' && body.maintenance !== null ? (body.maintenance as Record<string, unknown>) : undefined;
+    const title =
+      (typeof incident?.name === 'string' ? incident.name : undefined) ??
+      (typeof maintenance?.name === 'string' ? maintenance.name : undefined) ??
+      'Instatus update';
+    const description =
+      (typeof incident?.status === 'string' ? `Status: ${incident.status}` : undefined) ??
+      (typeof maintenance?.status === 'string' ? `Status: ${maintenance.status}` : undefined) ??
+      'Status page update received.';
+    executeWebhookMessage(wh, targetChannelId, {
+      content: '',
+      embeds: [{ title, description }],
+    });
+    return ctx.body(null, 204);
+  });
+
+  app.post('/webhooks/:webhook_id/:token/libredesk', async (ctx) => {
+    const wh = requireWebhookByToken(ctx.req.param('webhook_id'), ctx.req.param('token'));
+    const targetChannelId = resolveWebhookTargetChannel(wh.channel_id, ctx.req.query('thread_id'));
+    const body = await parseBody(ctx.req.text(), z.record(z.unknown()), true);
+    const eventName = typeof body.event === 'string' ? body.event : 'event';
+    const title = `LibreDesk: ${eventName}`;
+    executeWebhookMessage(wh, targetChannelId, {
+      content: '',
+      embeds: [{ title, description: `LibreDesk webhook ${eventName}` }],
+    });
+    return ctx.body(null, 204);
   });
 
   // --- Guild & Channel Misc Extensions ---
@@ -587,7 +995,16 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
     return ctx.json({ code: ctx.req.param('code'), visited: true });
   });
 
-  app.post('/channels/:channel_id/pins/ack', requireAuth, (ctx) => ctx.body(null, 204));
+  app.post('/channels/:channel_id/pins/ack', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const channelId = ctx.req.param('channel_id');
+    bus?.emit('CHANNEL_PINS_ACK', {
+      user_id: user.id,
+      channel_id: channelId,
+      timestamp: new Date().toISOString(),
+    });
+    return ctx.body(null, 204);
+  });
 
   app.post('/channels/:channel_id/messages/purge', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;

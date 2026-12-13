@@ -1,6 +1,6 @@
 {
   "name": "nanofluxer",
-  "version": "0.3.27",
+  "version": "0.4.0",
   "description": "Ultra-lightweight AGPLv3 single-binary Bun + SQLite server compatible with fluxer_app",
   "license": "AGPL-3.0-or-later",
   "type": "module",
@@ -12,7 +12,8 @@
     "start": "bun src/index.ts serve",
     "test": "bun test",
     "typecheck": "bunx tsc --noEmit",
-    "build": "bun build --compile src/index.ts --outfile dist/nanofluxer"
+    "build": "bun build --compile src/index.ts --outfile dist/nanofluxer",
+    "upstream:check": "bun scripts/check-upstream.ts"
   },
   "dependencies": {
     "hono": "^4.13.24",

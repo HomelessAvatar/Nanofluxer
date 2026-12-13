@@ -1529,7 +1529,7 @@ export class GatewayServer {
         return;
 
       case 'AUDIT_LOG_ENTRY_CREATE':
-        this.broadcastToGuild(event.payload.guild_id, 'AUDIT_LOG_ENTRY_CREATE', event.payload, (userId) => {
+        this.broadcastToGuild(event.payload.guild_id, 'GUILD_AUDIT_LOG_ENTRY_CREATE', event.payload, (userId) => {
           const perms = computeBasePermissions(this.db, event.payload.guild_id, userId);
           return hasPermission(perms, PermissionBits.VIEW_AUDIT_LOG);
         });
@@ -1632,6 +1632,66 @@ export class GatewayServer {
         return;
 
       case 'CALL_RING':
+        return;
+
+      case 'GUILD_EMOJIS_UPDATE':
+      case 'GUILD_STICKERS_UPDATE':
+      case 'GUILD_ROLE_UPDATE_BULK':
+      case 'CHANNEL_UPDATE_BULK':
+      case 'WEBHOOKS_UPDATE':
+      case 'STAGE_INSTANCE_CREATE':
+      case 'STAGE_INSTANCE_UPDATE':
+      case 'STAGE_INSTANCE_DELETE':
+        this.broadcastToGuild(event.payload.guild_id, event.type, event.payload);
+        return;
+
+      case 'INVITE_CREATE':
+      case 'INVITE_DELETE':
+        if (event.payload.guild_id) {
+          this.broadcastToGuild(event.payload.guild_id, event.type, event.payload);
+        }
+        return;
+
+      case 'CHANNEL_RECIPIENT_ADD':
+      case 'CHANNEL_RECIPIENT_REMOVE': {
+        this.fanOutToDmRecipients(event.payload.channel_id, event.type, event.payload);
+        const targetUserId = typeof event.payload.user?.id === 'string' ? event.payload.user.id : null;
+        if (targetUserId) {
+          this.sendToUser(targetUserId, event.type, event.payload);
+        }
+        return;
+      }
+
+      case 'USER_PINNED_DMS_UPDATE':
+        this.sendToUser(event.payload.user_id, 'USER_PINNED_DMS_UPDATE', {
+          pinned_dm_channel_ids: event.payload.pinned_dm_channel_ids,
+        });
+        return;
+
+      case 'SESSIONS_REPLACE':
+        this.sendToUser(event.payload.user_id, 'SESSIONS_REPLACE', event.payload.sessions);
+        return;
+
+      case 'AUTH_SESSION_CHANGE':
+        this.sendToUser(event.payload.user_id, 'AUTH_SESSION_CHANGE', {
+          auth_session_id_hash: event.payload.auth_session_id_hash,
+        });
+        return;
+
+      case 'CHANNEL_PINS_ACK':
+        this.sendToUser(event.payload.user_id, 'CHANNEL_PINS_ACK', {
+          channel_id: event.payload.channel_id,
+          timestamp: event.payload.timestamp,
+        });
+        return;
+
+      case 'ENTRANCE_SOUND_PLAY':
+        this.broadcastToGuild(event.payload.guild_id, 'ENTRANCE_SOUND_PLAY', event.payload);
+        return;
+
+      case 'MESSAGE_POLL_VOTE_ADD':
+      case 'MESSAGE_POLL_VOTE_REMOVE':
+        this.fanOutChannelScopedEvent(event.type, event.payload);
         return;
     }
   }

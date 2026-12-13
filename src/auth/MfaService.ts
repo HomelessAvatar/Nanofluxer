@@ -600,6 +600,174 @@ export class MfaService {
     return { authorized_ips: rows };
   }
 
+  /** Verifies a TOTP code or unconsumed backup code for an active user (e.g. during MFA login). */
+  verifyTotpOrBackupForUser(userId: string, code: string): void {
+    const row = this.getMfaRow(userId);
+    if (!row || !row.totp_enabled || !row.totp_secret) {
+      throw new BadRequestError({
+        code: APIErrorCodes.BAD_REQUEST,
+        message: 'TOTP is not enabled for this account',
+      });
+    }
+    const normalized = code.trim();
+    if (verifyTotpCode(row.totp_secret, normalized)) {
+      return;
+    }
+    const codes = this.parseBackupCodes(row.backup_codes_json);
+    const match = codes.find((entry) => !entry.consumed && entry.code.toUpperCase() === normalized.toUpperCase());
+    if (!match) {
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_FORM_BODY,
+        message: 'Invalid MFA or backup code',
+      });
+    }
+    match.consumed = true;
+    this.db.writeTransaction(() => {
+      this.db.sqlite
+        .query('UPDATE user_mfa SET backup_codes_json = ?, updated_at = ? WHERE user_id = ?')
+        .run(JSON.stringify(codes), new Date().toISOString(), userId);
+    });
+  }
+
+  /** Consumes an MFA login ticket and returns userId + session origin. */
+  consumeMfaTicket(ticket: string): { userId: string; origin: { ipAddress?: string | null; userAgent?: string | null } } {
+    const data = this.peekMfaTicket(ticket);
+    this.store.deleteFlowState(`mfa_ticket:${ticket}`);
+    return data;
+  }
+
+  peekMfaTicket(ticket: string): { userId: string; origin: { ipAddress?: string | null; userAgent?: string | null } } {
+    const data = this.store.getFlowState<{
+      userId: string;
+      origin: { ipAddress?: string | null; userAgent?: string | null };
+    }>(`mfa_ticket:${ticket}`);
+    if (!data) {
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_TOKEN,
+        message: 'Invalid or expired MFA ticket',
+      });
+    }
+    return data;
+  }
+
+  /** Generates WebAuthn authentication options for passwordless, MFA, or sudo flows. */
+  getWebAuthnAuthenticationOptions(options: { userId?: string; rpId?: string; ticket?: string } = {}) {
+    const challenge = randomBytes(32).toString('base64url');
+    const allowCredentials = options.userId
+      ? this.listWebAuthnCredentials(options.userId).map((c) => ({ id: c.credential_id, type: 'public-key' as const }))
+      : [];
+
+    this.store.putFlowState(
+      `webauthn_auth:${challenge}`,
+      { userId: options.userId ?? null, ticket: options.ticket ?? null },
+      5 * 60 * 1000,
+    );
+
+    return {
+      challenge,
+      timeout: 60000,
+      rpId: options.rpId?.trim() || this.resolveRpId(),
+      allowCredentials,
+      userVerification: 'preferred' as const,
+    };
+  }
+
+  /** Verifies a WebAuthn assertion response + challenge and returns the owning user_id. */
+  verifyWebAuthnAuthentication(args: {
+    challenge: string;
+    credentialId: string;
+    expectedUserId?: string;
+    expectedTicket?: string;
+  }): { userId: string; credentialId: string } {
+    const state = this.store.getFlowState<{ userId: string | null; ticket: string | null }>(
+      `webauthn_auth:${args.challenge}`,
+    );
+    if (!state) {
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_TOKEN,
+        message: 'Invalid or expired WebAuthn challenge',
+      });
+    }
+    if (args.expectedTicket && state.ticket && state.ticket !== args.expectedTicket) {
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_TOKEN,
+        message: 'WebAuthn challenge does not match MFA ticket',
+      });
+    }
+
+    const row = (this.db.sqlite
+      .query('SELECT user_id, credential_id FROM user_webauthn_credentials WHERE credential_id = ? OR id = ? LIMIT 1')
+      .get(args.credentialId, args.credentialId) ?? null) as { user_id: string; credential_id: string } | null;
+
+    if (!row) {
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_FORM_BODY,
+        message: 'Unknown WebAuthn credential',
+      });
+    }
+    if (args.expectedUserId && row.user_id !== args.expectedUserId) {
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_FORM_BODY,
+        message: 'Credential does not belong to this account',
+      });
+    }
+
+    this.store.deleteFlowState(`webauthn_auth:${args.challenge}`);
+    return { userId: row.user_id, credentialId: row.credential_id };
+  }
+
+  /** Returns available MFA/sudo verification methods for the current user. */
+  getSudoMfaMethods(user: UserRecord): {
+    totp: boolean;
+    webauthn: boolean;
+    backup_codes: boolean;
+    has_mfa: boolean;
+    email_code: boolean;
+    password: boolean;
+  } {
+    const row = this.getMfaRow(user.id);
+    const totp = Boolean(row?.totp_enabled);
+    const webauthn = this.listWebAuthnCredentials(user.id).length > 0;
+    const backupCodes = this.parseBackupCodes(row?.backup_codes_json).some((c) => !c.consumed);
+    const hasMfa = totp || webauthn;
+    const emailCode = Boolean(user.email && this.email && this.email.kind !== 'none');
+    const password = user.password_hash !== null;
+    return {
+      totp,
+      webauthn,
+      backup_codes: backupCodes,
+      has_mfa: hasMfa,
+      email_code: emailCode,
+      password,
+    };
+  }
+
+  verifyBackupCodesChallenge(userId: string, ticket: string, code: string): {
+    backup_codes: BackupCodeEntry[];
+    verification_proof: string;
+  } {
+    this.verifyBackupCode(userId, code);
+    const proof = randomBytes(24).toString('base64url');
+    this.store.putFlowState(`backup_challenge:${userId}:${ticket}`, { proof }, 5 * 60 * 1000);
+    return {
+      ...this.getBackupCodes(userId),
+      verification_proof: proof,
+    };
+  }
+
+  regenerateBackupCodesWithProof(userId: string, ticket: string, proof: string): { backup_codes: BackupCodeEntry[] } {
+    const key = `backup_challenge:${userId}:${ticket}`;
+    const stored = this.store.getFlowState<{ proof: string }>(key);
+    if (!stored || stored.proof !== proof) {
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_TOKEN,
+        message: 'Invalid or expired backup code verification proof',
+      });
+    }
+    this.store.deleteFlowState(key);
+    return this.regenerateBackupCodes(userId);
+  }
+
   /** Revokes other active sessions (or sessions matching a specific IP address) for the user. */
   clearAuthorizedIps(userId: string, options: { currentSessionId?: string; ipAddress?: string } = {}): void {
     const now = new Date().toISOString();

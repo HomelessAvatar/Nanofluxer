@@ -19,7 +19,7 @@ bun run dev
 # Typecheck
 bunx tsc --noEmit
 
-# Run full test suite (20 files, in-memory SQLite)
+# Run full test suite (25 files, in-memory SQLite)
 bun test
 
 # Run a single test file
@@ -44,7 +44,7 @@ On Windows PowerShell, `.\dist\nanofluxer.exe --version` verifies the compiled b
 When adding an endpoint or debugging a client error (Web, Desktop, or Android):
 
 1. **Check official Fluxer schemas:** The official Fluxer repository (`fluxerapp/fluxer`) is public on GitHub. You can inspect exact request/response Zod schemas and UI expectations directly via `gh api`:
-   - `packages/schema/src/domains/...` (authoritative REST & Gateway schemas)
+   - `fluxer_common/js/schema/src/domains/...` (authoritative REST & Gateway schemas)
    - `fluxer_api/src/api/...` (reference server behavior)
    - `fluxer_app/src/features/...` (web/desktop client request paths and field parsing)
 2. **Watch for strict client parsing:**
@@ -53,8 +53,8 @@ When adding an endpoint or debugging a client error (Web, Desktop, or Android):
 
 ## Adding Database Migrations
 
-1. Add a new sequentially numbered SQL file under `src/db/migrations/` (next available: `0006_<name>.sql`).
-2. Never make breaking edits to already-released migration files (`0001`..`0005`).
+1. Add a new sequentially numbered SQL file under `src/db/migrations/` (next available: `0007_<name>.sql`).
+2. Never make breaking edits to already-released migration files (`0001`..`0006`).
 3. Verify that both fresh `:memory:` databases and upgrades from previous schemas pass `bun test tests/db/Database.test.ts`.
 
 ## Release Checklist

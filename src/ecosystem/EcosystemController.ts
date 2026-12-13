@@ -8,10 +8,16 @@ import { APIErrorCodes } from '../core/Constants';
 import { BadRequestError, ForbiddenError, NotFoundError, ValidationError } from '../core/Errors';
 import type { SnowflakeGenerator } from '../core/Snowflake';
 import type { AppDatabase } from '../db/Database';
+import type { GuildRow, GuildService } from '../guild/GuildService';
+import type { EphemeralStore } from '../runtime/EphemeralStore';
+import type { EventBus } from '../runtime/EventBus';
 
 export interface EcosystemControllerDeps {
   db: AppDatabase;
   snowflakes: SnowflakeGenerator;
+  bus?: EventBus;
+  store?: EphemeralStore;
+  guildService?: GuildService;
 }
 
 const DISCOVERY_CATEGORIES = [
@@ -57,7 +63,21 @@ async function parseJson<T extends z.ZodTypeAny>(
 
 /** Registers instance badges, guild discovery, GIFs, unfurl, OAuth2 apps, memes, connections, and entrance sounds. */
 export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemControllerDeps): void {
-  const { db, snowflakes } = deps;
+  const { db, snowflakes, bus, guildService } = deps;
+  const pendingConnections = new Map<
+    string,
+    {
+      id: string;
+      userId: string;
+      type: string;
+      name: string;
+      providerId: string;
+      url: string | null;
+      visibilityFlags: number;
+      token: string;
+      expiresAt: number;
+    }
+  >();
 
   // --- Instance & Discovery ---
   app.get('/instance/badges', (ctx) => ctx.json([]));
@@ -127,7 +147,83 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
   });
 
   app.post('/discovery/guilds/:guild_id/visit', requireAuth, (ctx) => {
-    return ctx.json({ guild_id: ctx.req.param('guild_id'), visited: true });
+    const user = ctx.get('user')!;
+    const guildId = ctx.req.param('guild_id');
+    const guild = db.sqlite.query('SELECT id FROM guilds WHERE id = ?').get(guildId) as { id: string } | null;
+    if (!guild) throw new NotFoundError({ message: 'Guild not found' });
+    const nowIso = new Date().toISOString();
+    db.sqlite
+      .query(
+        `INSERT INTO user_guild_visits (user_id, guild_id, started_at, opened_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(user_id, guild_id) DO UPDATE SET opened_at = excluded.opened_at`,
+      )
+      .run(user.id, guildId, nowIso, nowIso);
+    return ctx.json({ guild_id: guildId, visited: true });
+  });
+
+  app.get('/users/@me/guild-visits', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const rows = db.sqlite
+      .query(
+        `SELECT v.guild_id, v.started_at, v.opened_at, g.*
+         FROM user_guild_visits v
+         JOIN guilds g ON g.id = v.guild_id
+         WHERE v.user_id = ?
+         ORDER BY v.opened_at DESC`,
+      )
+      .all(user.id) as Array<GuildRow & { guild_id: string; started_at: string; opened_at: string }>;
+    return ctx.json(
+      rows.map((row) => ({
+        guild_id: row.guild_id,
+        started_at: row.started_at,
+        opened_at: row.opened_at,
+        guild: guildService
+          ? guildService.serializeGuild(row, user.id, { includeDetails: false })
+          : { id: row.id, name: row.name, icon: row.icon_hash, owner_id: row.owner_id },
+      })),
+    );
+  });
+
+  app.delete('/users/@me/guild-visits/:guild_id', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const guildId = ctx.req.param('guild_id');
+    db.sqlite.query('DELETE FROM user_guild_visits WHERE user_id = ? AND guild_id = ?').run(user.id, guildId);
+    return ctx.body(null, 204);
+  });
+
+  app.post('/users/@me/guild-visits/:guild_id/join', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const guildId = ctx.req.param('guild_id');
+    const guild = db.sqlite.query('SELECT * FROM guilds WHERE id = ?').get(guildId) as GuildRow | null;
+    if (!guild) throw new NotFoundError({ message: 'Guild not found' });
+
+    const discoverable = db.sqlite
+      .query('SELECT 1 FROM guild_discovery WHERE guild_id = ? AND listed = 1')
+      .get(guildId);
+    const visited = db.sqlite
+      .query('SELECT 1 FROM user_guild_visits WHERE user_id = ? AND guild_id = ?')
+      .get(user.id, guildId);
+    if (!discoverable && !visited) {
+      throw new ForbiddenError({ message: 'Guild is not open for visiting join' });
+    }
+
+    db.sqlite
+      .query(
+        `INSERT INTO guild_members (guild_id, user_id)
+         VALUES (?, ?)
+         ON CONFLICT(guild_id, user_id) DO NOTHING`,
+      )
+      .run(guildId, user.id);
+    db.sqlite.query('DELETE FROM user_guild_visits WHERE user_id = ? AND guild_id = ?').run(user.id, guildId);
+
+    if (guildService) {
+      return ctx.json({
+        ...guildService.serializeGuild(guild, user.id, { includeDetails: true }),
+        visiting: false,
+      });
+    }
+    return ctx.json(guild);
   });
 
   app.get('/discovery/guilds/:guild_id/channels/:channel_id', (ctx) => {
@@ -348,12 +444,36 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
     });
   });
 
-  // --- GIFs & Unfurl ---
+  // --- GIFs, Geolocation & Unfurl ---
   app.get('/gifs/featured', (ctx) => ctx.json({ categories: [], gifs: [] }));
   app.get('/gifs/trending', (ctx) => ctx.json({ gifs: [] }));
   app.get('/gifs/search', (ctx) => ctx.json({ gifs: [] }));
   app.get('/gifs/suggest', (ctx) => ctx.json({ suggestions: [] }));
   app.post('/gifs/register-share', requireAuth, (ctx) => ctx.body(null, 204));
+
+  app.get('/klipy/featured', (ctx) => ctx.json({ categories: [], gifs: [] }));
+  app.get('/klipy/trending-gifs', (ctx) => ctx.json([]));
+  app.get('/klipy/search', (ctx) => ctx.json([]));
+  app.get('/klipy/suggest', (ctx) => ctx.json([]));
+  app.post('/klipy/register-share', requireAuth, (ctx) => ctx.body(null, 204));
+
+  app.get('/tenor/featured', (ctx) => ctx.json({ categories: [], gifs: [] }));
+  app.get('/tenor/trending-gifs', (ctx) => ctx.json([]));
+  app.get('/tenor/search', (ctx) => ctx.json([]));
+  app.get('/tenor/suggest', (ctx) => ctx.json([]));
+  app.post('/tenor/register-share', requireAuth, (ctx) => ctx.body(null, 204));
+
+  app.get('/ip', (ctx) => {
+    return ctx.json({
+      countryCode: null,
+      regionCode: null,
+      latitude: null,
+      longitude: null,
+      ageRestrictedGeos: [],
+      ageBlockedGeos: [],
+      ageBlurGeos: [],
+    });
+  });
 
   app.get('/unfurl', requireAuth, (ctx) => {
     const url = ctx.req.query('url') ?? '';
@@ -386,8 +506,100 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
     return ctx.json(listMyApplications(user.id));
   });
 
-  app.post('/users/@me/mobile-devices', requireAuth, (ctx) => {
-    return ctx.body(null, 204);
+  // --- Mobile Devices ---
+  app.get('/users/@me/mobile-devices', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const devices = db.sqlite
+      .query(
+        `SELECT id AS device_id, platform, token, user_agent, app_id, provider_environment, created_at
+         FROM user_mobile_devices
+         WHERE user_id = ?
+         ORDER BY created_at DESC`,
+      )
+      .all(user.id);
+    return ctx.json({ devices });
+  });
+
+  app.post('/users/@me/mobile-devices', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJson(
+      ctx.req.text(),
+      z.object({
+        platform: z.string().trim().min(1).max(32).optional(),
+        token: z.string().trim().min(1).max(2048).optional(),
+        device_id: z.string().trim().min(1).max(128).optional(),
+        user_agent: z.string().max(512).nullable().optional(),
+        app_id: z.string().max(128).nullable().optional(),
+        provider_environment: z.string().max(32).optional(),
+        encryption_key: z.string().max(512).nullable().optional(),
+        auth_secret: z.string().max(512).nullable().optional(),
+      }),
+      true,
+    );
+    const platform = body.platform ?? 'unknown';
+    const token = body.token ?? body.device_id ?? snowflakes.generateString();
+    const id = body.device_id ?? snowflakes.generateString();
+
+    db.sqlite
+      .query(
+        `INSERT INTO user_mobile_devices (
+           id, user_id, platform, token, user_agent, app_id, provider_environment, encryption_key, auth_secret
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(user_id, platform, token) DO UPDATE SET
+           user_agent = excluded.user_agent,
+           app_id = excluded.app_id,
+           provider_environment = excluded.provider_environment,
+           encryption_key = excluded.encryption_key,
+           auth_secret = excluded.auth_secret`,
+      )
+      .run(
+        id,
+        user.id,
+        platform,
+        token,
+        body.user_agent ?? null,
+        body.app_id ?? null,
+        body.provider_environment ?? 'production',
+        body.encryption_key ?? null,
+        body.auth_secret ?? null,
+      );
+
+    const saved = db.sqlite
+      .query('SELECT id FROM user_mobile_devices WHERE user_id = ? AND platform = ? AND token = ?')
+      .get(user.id, platform, token) as { id: string } | null;
+
+    return ctx.json({ device_id: saved?.id ?? id });
+  });
+
+  app.post('/users/@me/mobile-devices/unregister', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJson(
+      ctx.req.text(),
+      z.object({
+        platform: z.string().max(32).optional(),
+        token: z.string().max(2048).optional(),
+        device_id: z.string().max(128).optional(),
+        app_id: z.string().max(128).optional(),
+        provider_environment: z.string().max(32).optional(),
+      }),
+      true,
+    );
+    if (body.device_id) {
+      db.sqlite.query('DELETE FROM user_mobile_devices WHERE id = ? AND user_id = ?').run(body.device_id, user.id);
+    } else if (body.token && body.platform) {
+      db.sqlite
+        .query('DELETE FROM user_mobile_devices WHERE user_id = ? AND platform = ? AND token = ?')
+        .run(user.id, body.platform, body.token);
+    } else if (body.token) {
+      db.sqlite.query('DELETE FROM user_mobile_devices WHERE user_id = ? AND token = ?').run(user.id, body.token);
+    }
+    return ctx.json({ success: true });
+  });
+
+  app.delete('/users/@me/mobile-devices/:device_id', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    db.sqlite.query('DELETE FROM user_mobile_devices WHERE id = ? AND user_id = ?').run(ctx.req.param('device_id'), user.id);
+    return ctx.json({ success: true });
   });
 
   app.get('/experiments', (ctx) => {
@@ -606,21 +818,14 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
     return ctx.json(saved, 201);
   });
 
-  app.get('/users/:user_id/memes', requireAuth, (ctx) => {
-    const user = ctx.get('user')!;
-    const targetUserId = resolveMemeUserId(ctx.req.param('user_id'), user.id);
-    return ctx.json(
-      db.sqlite
-        .query('SELECT id, name, url, width, height, created_at FROM user_favorite_memes WHERE user_id = ? ORDER BY created_at DESC')
-        .all(targetUserId),
-    );
-  });
+  const handleListMemes = (userId: string) =>
+    db.sqlite
+      .query('SELECT id, name, url, width, height, created_at FROM user_favorite_memes WHERE user_id = ? ORDER BY created_at DESC')
+      .all(userId);
 
-  app.post('/users/:user_id/memes', requireAuth, async (ctx) => {
-    const user = ctx.get('user')!;
-    const targetUserId = resolveMemeUserId(ctx.req.param('user_id'), user.id);
+  const handleCreateMeme = async (targetUserId: string, bodyText: Promise<string>) => {
     const body = await parseBodySchema(
-      ctx.req.text(),
+      bodyText,
       z.object({
         name: z.string().trim().min(1).max(64),
         url: z.string().url().max(2048),
@@ -632,21 +837,89 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
     db.sqlite
       .query('INSERT INTO user_favorite_memes (id, user_id, name, url, width, height) VALUES (?, ?, ?, ?, ?, ?)')
       .run(id, targetUserId, body.name, body.url, body.width ?? null, body.height ?? null);
-    return ctx.json({ id, name: body.name, url: body.url, width: body.width ?? null, height: body.height ?? null }, 201);
+    return { id, name: body.name, url: body.url, width: body.width ?? null, height: body.height ?? null };
+  };
+
+  const handleGetMeme = (targetUserId: string, memeId: string) => {
+    const row = db.sqlite
+      .query('SELECT id, name, url, width, height, created_at FROM user_favorite_memes WHERE id = ? AND user_id = ?')
+      .get(memeId, targetUserId) as {
+      id: string;
+      name: string;
+      url: string;
+      width: number | null;
+      height: number | null;
+      created_at: string;
+    } | null;
+    if (!row) throw new NotFoundError({ message: 'Meme not found' });
+    return row;
+  };
+
+  const handlePatchMeme = async (targetUserId: string, memeId: string, bodyText: Promise<string>) => {
+    const row = db.sqlite
+      .query('SELECT id, name, url, width, height FROM user_favorite_memes WHERE id = ? AND user_id = ?')
+      .get(memeId, targetUserId) as { id: string; name: string; url: string; width: number | null; height: number | null } | null;
+    if (!row) throw new NotFoundError({ message: 'Meme not found' });
+    const body = await parseBodySchema(bodyText, z.object({ name: z.string().trim().min(1).max(64).optional() }), true);
+    const nextName = body.name ?? row.name;
+    db.sqlite.query('UPDATE user_favorite_memes SET name = ? WHERE id = ?').run(nextName, memeId);
+    return { ...row, name: nextName };
+  };
+
+  const handleResolveFavoriteGifs = async (bodyText: Promise<string>) => {
+    const body = await parseBodySchema(bodyText, z.object({ urls: z.array(z.string()).max(50).optional() }), true);
+    const entries = (body.urls ?? []).map((url) => ({ url, resolved: url }));
+    return { entries, gifs: entries };
+  };
+
+  // Literal @me routes registered before parameterized :user_id routes
+  app.get('/users/@me/memes', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    return ctx.json(handleListMemes(user.id));
+  });
+  app.post('/users/@me/memes', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    return ctx.json(await handleCreateMeme(user.id, ctx.req.text()), 201);
+  });
+  app.get('/users/@me/memes/:meme_id', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    return ctx.json(handleGetMeme(user.id, ctx.req.param('meme_id')));
+  });
+  app.patch('/users/@me/memes/:meme_id', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    return ctx.json(await handlePatchMeme(user.id, ctx.req.param('meme_id'), ctx.req.text()));
+  });
+  app.delete('/users/@me/memes/:meme_id', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    db.sqlite.query('DELETE FROM user_favorite_memes WHERE id = ? AND user_id = ?').run(ctx.req.param('meme_id'), user.id);
+    return ctx.body(null, 204);
+  });
+  app.post('/users/@me/favorite-gifs/resolve', requireAuth, async (ctx) => {
+    return ctx.json(await handleResolveFavoriteGifs(ctx.req.text()));
+  });
+
+  app.get('/users/:user_id/memes', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const targetUserId = resolveMemeUserId(ctx.req.param('user_id'), user.id);
+    return ctx.json(handleListMemes(targetUserId));
+  });
+
+  app.post('/users/:user_id/memes', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const targetUserId = resolveMemeUserId(ctx.req.param('user_id'), user.id);
+    return ctx.json(await handleCreateMeme(targetUserId, ctx.req.text()), 201);
+  });
+
+  app.get('/users/:user_id/memes/:meme_id', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const targetUserId = resolveMemeUserId(ctx.req.param('user_id'), user.id);
+    return ctx.json(handleGetMeme(targetUserId, ctx.req.param('meme_id')));
   });
 
   app.patch('/users/:user_id/memes/:meme_id', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const targetUserId = resolveMemeUserId(ctx.req.param('user_id'), user.id);
-    const memeId = ctx.req.param('meme_id');
-    const row = db.sqlite
-      .query('SELECT id, name, url, width, height FROM user_favorite_memes WHERE id = ? AND user_id = ?')
-      .get(memeId, targetUserId) as { id: string; name: string; url: string; width: number | null; height: number | null } | null;
-    if (!row) throw new NotFoundError({ message: 'Meme not found' });
-    const body = await parseBodySchema(ctx.req.text(), z.object({ name: z.string().trim().min(1).max(64).optional() }), true);
-    const nextName = body.name ?? row.name;
-    db.sqlite.query('UPDATE user_favorite_memes SET name = ? WHERE id = ?').run(nextName, memeId);
-    return ctx.json({ ...row, name: nextName });
+    return ctx.json(await handlePatchMeme(targetUserId, ctx.req.param('meme_id'), ctx.req.text()));
   });
 
   app.delete('/users/:user_id/memes/:meme_id', requireAuth, (ctx) => {
@@ -659,27 +932,168 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
   app.post('/users/:user_id/favorite-gifs/resolve', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     resolveMemeUserId(ctx.req.param('user_id'), user.id);
-    const body = await parseBodySchema(ctx.req.text(), z.object({ urls: z.array(z.string()).max(50).optional() }), true);
-    return ctx.json({ gifs: (body.urls ?? []).map((url) => ({ url, resolved: url })) });
+    const { gifs } = await handleResolveFavoriteGifs(ctx.req.text());
+    return ctx.json({ gifs });
   });
 
   // --- Connections ---
   app.get('/users/@me/connections', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
     const rows = db.sqlite
-      .query('SELECT id, type, name, verified, visibility FROM user_connections WHERE user_id = ? ORDER BY sort_order ASC, created_at ASC')
-      .all(user.id) as Array<{ id: string; type: string; name: string; verified: number; visibility: number }>;
-    return ctx.json(rows.map((r) => ({ ...r, verified: Boolean(r.verified) })));
+      .query(
+        'SELECT id, type, name, verified, visibility, sort_order, provider_id, url FROM user_connections WHERE user_id = ? ORDER BY sort_order ASC, created_at ASC',
+      )
+      .all(user.id) as Array<{
+      id: string;
+      type: string;
+      name: string;
+      verified: number;
+      visibility: number;
+      sort_order: number;
+      provider_id: string | null;
+      url: string | null;
+    }>;
+    return ctx.json(
+      rows.map((r) => ({
+        ...r,
+        verified: Boolean(r.verified),
+        visibility_flags: r.visibility,
+      })),
+    );
   });
+
+  app.post('/users/@me/connections', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseBodySchema(
+      ctx.req.text(),
+      z.object({
+        type: z.string().trim().min(1).max(32),
+        identifier: z.string().trim().min(1).max(128).optional(),
+        name: z.string().trim().min(1).max(128).optional(),
+        visibility_flags: z.number().int().min(0).optional(),
+      }),
+    );
+    const id = snowflakes.generateString();
+    const token = `nf_verify_${randomBytes(8).toString('hex')}`;
+    const initiationToken = randomBytes(24).toString('hex');
+    const name = body.identifier ?? body.name ?? body.type;
+    const providerId = body.identifier ?? id;
+
+    pendingConnections.set(initiationToken, {
+      id,
+      userId: user.id,
+      type: body.type,
+      name,
+      providerId,
+      url: null,
+      visibilityFlags: body.visibility_flags ?? 1,
+      token,
+      expiresAt: Date.now() + 15 * 60_000,
+    });
+
+    return ctx.json(
+      {
+        token,
+        type: body.type,
+        id,
+        instructions: `Add verification token ${token} to your ${body.type} profile.`,
+        initiation_token: initiationToken,
+      },
+      201,
+    );
+  });
+
+  app.post('/users/@me/connections/verify', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseBodySchema(
+      ctx.req.text(),
+      z.object({
+        initiation_token: z.string().min(1),
+        visibility_flags: z.number().int().min(0).optional(),
+      }),
+    );
+    const pending = pendingConnections.get(body.initiation_token);
+    if (!pending || pending.userId !== user.id || pending.expiresAt <= Date.now()) {
+      pendingConnections.delete(body.initiation_token);
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_FORM_BODY,
+        message: 'Invalid or expired connection initiation token',
+      });
+    }
+    pendingConnections.delete(body.initiation_token);
+
+    const visibilityFlags = body.visibility_flags ?? pending.visibilityFlags;
+    const maxSort = db.sqlite
+      .query('SELECT COALESCE(MAX(sort_order), -1) AS max_sort FROM user_connections WHERE user_id = ?')
+      .get(user.id) as { max_sort: number };
+    const sortOrder = (maxSort?.max_sort ?? -1) + 1;
+
+    db.sqlite
+      .query(
+        `INSERT INTO user_connections (id, user_id, type, name, verified, visibility, sort_order, provider_id, url)
+         VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)`,
+      )
+      .run(pending.id, user.id, pending.type, pending.name, visibilityFlags, sortOrder, pending.providerId, pending.url);
+
+    return ctx.json(
+      {
+        id: pending.id,
+        type: pending.type,
+        name: pending.name,
+        verified: true,
+        visibility_flags: visibilityFlags,
+        sort_order: sortOrder,
+        provider_id: pending.providerId,
+        url: pending.url,
+      },
+      201,
+    );
+  });
+
+  const handleReorderConnections = async (userId: string, bodyText: Promise<string>) => {
+    const body = await parseBodySchema(bodyText, z.object({ connection_ids: z.array(z.string()) }), true);
+    db.writeTransaction(() => {
+      (body.connection_ids ?? []).forEach((id, idx) => {
+        db.sqlite.query('UPDATE user_connections SET sort_order = ? WHERE id = ? AND user_id = ?').run(idx, id, userId);
+      });
+    });
+  };
 
   app.post('/users/@me/connections/reorder', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
-    const body = await parseBodySchema(ctx.req.text(), z.object({ connection_ids: z.array(z.string()) }), true);
-    db.writeTransaction(() => {
-      (body.connection_ids ?? []).forEach((id, idx) => {
-        db.sqlite.query('UPDATE user_connections SET sort_order = ? WHERE id = ? AND user_id = ?').run(idx, id, user.id);
-      });
-    });
+    await handleReorderConnections(user.id, ctx.req.text());
+    return ctx.body(null, 204);
+  });
+
+  app.patch('/users/@me/connections/reorder', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    await handleReorderConnections(user.id, ctx.req.text());
+    return ctx.body(null, 204);
+  });
+
+  app.patch('/users/@me/connections/:type/:connection_id', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const type = ctx.req.param('type');
+    const connectionId = ctx.req.param('connection_id');
+    const existing = db.sqlite
+      .query('SELECT id, visibility, name FROM user_connections WHERE id = ? AND type = ? AND user_id = ?')
+      .get(connectionId, type, user.id) as { id: string; visibility: number; name: string } | null;
+    if (!existing) throw new NotFoundError({ message: 'Connection not found' });
+
+    const body = await parseBodySchema(
+      ctx.req.text(),
+      z.object({
+        visibility_flags: z.number().int().min(0).optional(),
+        visibility: z.number().int().min(0).optional(),
+        name: z.string().trim().min(1).max(128).optional(),
+      }),
+      true,
+    );
+    const nextVis = body.visibility_flags ?? body.visibility ?? existing.visibility;
+    const nextName = body.name ?? existing.name;
+    db.sqlite
+      .query('UPDATE user_connections SET visibility = ?, name = ? WHERE id = ? AND type = ? AND user_id = ?')
+      .run(nextVis, nextName, connectionId, type, user.id);
     return ctx.body(null, 204);
   });
 
@@ -760,7 +1174,25 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
 
   app.put('/users/@me/entrance-sound-selections', requireAuth, (ctx) => ctx.json({ ok: true }));
   app.put('/voice/channels/:channel_id/entrance-sound', requireAuth, (ctx) => ctx.json({ ok: true }));
-  app.post('/voice/channels/:channel_id/entrance-sound', requireAuth, (ctx) => ctx.body(null, 204));
+  app.post('/voice/channels/:channel_id/entrance-sound', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const channelId = ctx.req.param('channel_id');
+    const ch = db.sqlite
+      .query('SELECT guild_id FROM channels WHERE id = ?')
+      .get(channelId) as { guild_id: string | null } | null;
+    if (ch?.guild_id) {
+      const sound = db.sqlite
+        .query('SELECT id, name, emoji_name, emoji_id, volume, url FROM user_entrance_sounds WHERE user_id = ? ORDER BY created_at DESC LIMIT 1')
+        .get(user.id) as Record<string, unknown> | null;
+      bus?.emit('ENTRANCE_SOUND_PLAY', {
+        channel_id: channelId,
+        user_id: user.id,
+        guild_id: ch.guild_id,
+        sound: sound ?? {},
+      });
+    }
+    return ctx.body(null, 204);
+  });
   app.post('/voice/p2p/connection-reports', requireAuth, (ctx) => ctx.body(null, 204));
 }
 

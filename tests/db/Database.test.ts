@@ -55,6 +55,14 @@ describe('Database WAL & FTS5', () => {
         'user_entrance_sounds',
         'guild_discovery',
         'oauth2_authorizations',
+        'poll_votes',
+        'user_favorites',
+        'guild_self_assignable_roles',
+        'user_mobile_devices',
+        'stage_instances',
+        'user_guild_visits',
+        'oauth2_tokens',
+        'report_submissions',
         'messages_fts',
       ];
 
@@ -78,7 +86,7 @@ describe('Database WAL & FTS5', () => {
       expect(auditColumns.some((c) => c.name === 'actor_type')).toBe(true);
 
       const migrations = db.getAppliedMigrations();
-      expect(migrations.length).toBe(5);
+      expect(migrations.length).toBe(6);
       expect(migrations[0]?.version).toBe('0001');
       expect(migrations[1]?.version).toBe('0002');
       expect(migrations[1]?.name).toBe('0002_admin_reports.sql');
@@ -88,6 +96,8 @@ describe('Database WAL & FTS5', () => {
       expect(migrations[3]?.name).toBe('0004_user_guild_settings_and_notes.sql');
       expect(migrations[4]?.version).toBe('0005');
       expect(migrations[4]?.name).toBe('0005_social_and_extensions.sql');
+      expect(migrations[5]?.version).toBe('0006');
+      expect(migrations[5]?.name).toBe('0006_upstream_parity.sql');
     } finally {
       db.close();
     }
@@ -159,7 +169,7 @@ describe('Database WAL & FTS5', () => {
       // Re-opening is idempotent and does not fail or re-apply migrations.
       const reopened = openDatabase(dbPath);
       try {
-        expect(reopened.getAppliedMigrations().length).toBe(5);
+        expect(reopened.getAppliedMigrations().length).toBe(6);
       } finally {
         reopened.close();
       }

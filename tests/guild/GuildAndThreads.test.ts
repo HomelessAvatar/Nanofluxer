@@ -1137,7 +1137,8 @@ describe('Guilds, Channels, Roles, Invites, Threads, Forums & DMs', () => {
       headers: { 'Content-Type': 'application/json', Authorization: owner.token },
       body: JSON.stringify({ device_id: 'dev-1' }),
     });
-    expect(mobileDeviceRes.status).toBe(204);
+    expect(mobileDeviceRes.status).toBe(200);
+    expect(await mobileDeviceRes.json()).toEqual({ device_id: 'dev-1' });
 
     const experimentsRes = await app.request('/v1/experiments');
     expect(experimentsRes.status).toBe(200);

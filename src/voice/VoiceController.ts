@@ -46,6 +46,24 @@ const GuildVoiceStatePatchSchema = z.object({
   mute: z.boolean().optional(),
   deaf: z.boolean().optional(),
   suppress: z.boolean().optional(),
+  request_to_speak_timestamp: z.string().nullable().optional(),
+});
+
+const StageInstanceCreateSchema = z.object({
+  channel_id: SnowflakeSchema,
+  topic: z.string().trim().min(1).max(120),
+  privacy_level: z.number().int().min(1).max(2).optional(),
+  send_start_notification: z.boolean().optional(),
+  guild_scheduled_event_id: SnowflakeSchema.nullish(),
+});
+
+const StageInstancePatchSchema = z.object({
+  topic: z.string().trim().min(1).max(120).optional(),
+  privacy_level: z.number().int().min(1).max(2).optional(),
+});
+
+const StreamPatchSchema = z.object({
+  region: z.string().trim().min(1).max(64).optional(),
 });
 
 const STREAM_PREVIEW_MAX_BYTES = 512 * 1024;
@@ -135,6 +153,13 @@ export function VoiceController(app: Hono<AppEnv>, deps: VoiceControllerDeps): v
     return ctx.body(null, 204);
   });
 
+  app.post('/channels/:channel_id/call/end', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const channelId = parseChannelIdParam(ctx);
+    liveKitService.endCall(user.id, channelId);
+    return ctx.body(null, 204);
+  });
+
   app.get('/channels/:channel_id/rtc-regions', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
     const channelId = parseChannelIdParam(ctx);
@@ -204,6 +229,68 @@ export function VoiceController(app: Hono<AppEnv>, deps: VoiceControllerDeps): v
     const streamKey = ctx.req.param('stream_key');
     streamPreviews.delete(streamKey);
     return ctx.body(null, 204);
+  });
+
+  app.patch('/streams/:stream_key/stream', requireAuth, async (ctx) => {
+    await parseOptionalJsonBody(ctx, StreamPatchSchema);
+    return ctx.body(null, 204);
+  });
+
+  // Stage instances
+  app.post('/stage-instances', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseOptionalJsonBody(ctx, StageInstanceCreateSchema);
+    return ctx.json(liveKitService.createStageInstance(user.id, body));
+  });
+
+  app.get('/stage-instances/:channel_id', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const channelId = parseChannelIdParam(ctx);
+    return ctx.json(liveKitService.getStageInstance(user.id, channelId));
+  });
+
+  app.patch('/stage-instances/:channel_id', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const channelId = parseChannelIdParam(ctx);
+    const body = await parseOptionalJsonBody(ctx, StageInstancePatchSchema);
+    return ctx.json(liveKitService.updateStageInstance(user.id, channelId, body));
+  });
+
+  app.delete('/stage-instances/:channel_id', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const channelId = parseChannelIdParam(ctx);
+    const disconnectAll = ctx.req.query('disconnect_all') === 'true';
+    liveKitService.deleteStageInstance(user.id, channelId, disconnectAll);
+    return ctx.body(null, 204);
+  });
+
+  // Register @me static voice-state routes before /:user_id
+  app.get('/guilds/:guild_id/voice-states/@me', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const guildId = ctx.req.param('guild_id');
+    return ctx.json(liveKitService.getGuildVoiceState(user.id, guildId, '@me'));
+  });
+
+  app.patch('/guilds/:guild_id/voice-states/@me', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const guildId = ctx.req.param('guild_id');
+    const body = await parseOptionalJsonBody(ctx, GuildVoiceStatePatchSchema);
+    liveKitService.updateGuildVoiceState(user.id, guildId, '@me', body);
+    return ctx.body(null, 204);
+  });
+
+  app.get('/guilds/:guild_id/voice-states/:user_id', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const paramsParsed = GuildVoiceStateParamsSchema.safeParse({
+      guild_id: ctx.req.param('guild_id'),
+      user_id: ctx.req.param('user_id'),
+    });
+    if (!paramsParsed.success) {
+      throw ValidationError.fromZodError(paramsParsed.error);
+    }
+    return ctx.json(
+      liveKitService.getGuildVoiceState(user.id, paramsParsed.data.guild_id, paramsParsed.data.user_id),
+    );
   });
 
   app.patch('/guilds/:guild_id/voice-states/:user_id', requireAuth, async (ctx) => {

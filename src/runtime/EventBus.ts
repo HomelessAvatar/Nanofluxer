@@ -302,6 +302,119 @@ export interface DomainEventMap {
     last_message_id: string | null;
     [key: string]: unknown;
   };
+  GUILD_EMOJIS_UPDATE: {
+    guild_id: string;
+    emojis: unknown[];
+    [key: string]: unknown;
+  };
+  GUILD_STICKERS_UPDATE: {
+    guild_id: string;
+    stickers: unknown[];
+    [key: string]: unknown;
+  };
+  GUILD_ROLE_UPDATE_BULK: {
+    guild_id: string;
+    roles: unknown[];
+    [key: string]: unknown;
+  };
+  CHANNEL_UPDATE_BULK: {
+    guild_id: string;
+    channels: unknown[];
+    [key: string]: unknown;
+  };
+  CHANNEL_RECIPIENT_ADD: {
+    channel_id: string;
+    user: Record<string, unknown>;
+    [key: string]: unknown;
+  };
+  CHANNEL_RECIPIENT_REMOVE: {
+    channel_id: string;
+    user: Record<string, unknown>;
+    [key: string]: unknown;
+  };
+  INVITE_CREATE: {
+    guild_id: string | null;
+    channel_id: string;
+    code: string;
+    [key: string]: unknown;
+  };
+  INVITE_DELETE: {
+    guild_id: string | null;
+    channel_id: string;
+    code: string;
+    [key: string]: unknown;
+  };
+  USER_PINNED_DMS_UPDATE: {
+    user_id: string;
+    pinned_dm_channel_ids: string[];
+    [key: string]: unknown;
+  };
+  SESSIONS_REPLACE: {
+    user_id: string;
+    sessions: unknown[];
+    [key: string]: unknown;
+  };
+  AUTH_SESSION_CHANGE: {
+    user_id: string;
+    auth_session_id_hash: string;
+    [key: string]: unknown;
+  };
+  ENTRANCE_SOUND_PLAY: {
+    guild_id: string;
+    channel_id: string;
+    user_id: string;
+    sound: Record<string, unknown>;
+    [key: string]: unknown;
+  };
+  CHANNEL_PINS_ACK: {
+    user_id: string;
+    channel_id: string;
+    timestamp: string;
+    [key: string]: unknown;
+  };
+  WEBHOOKS_UPDATE: {
+    guild_id: string;
+    channel_id: string;
+    [key: string]: unknown;
+  };
+  MESSAGE_POLL_VOTE_ADD: {
+    user_id: string;
+    channel_id: string;
+    message_id: string;
+    guild_id?: string | null;
+    answer_id: number;
+    [key: string]: unknown;
+  };
+  MESSAGE_POLL_VOTE_REMOVE: {
+    user_id: string;
+    channel_id: string;
+    message_id: string;
+    guild_id?: string | null;
+    answer_id: number;
+    [key: string]: unknown;
+  };
+  STAGE_INSTANCE_CREATE: {
+    id: string;
+    guild_id: string;
+    channel_id: string;
+    topic: string;
+    privacy_level: number;
+    [key: string]: unknown;
+  };
+  STAGE_INSTANCE_UPDATE: {
+    id: string;
+    guild_id: string;
+    channel_id: string;
+    topic: string;
+    privacy_level: number;
+    [key: string]: unknown;
+  };
+  STAGE_INSTANCE_DELETE: {
+    id: string;
+    guild_id: string;
+    channel_id: string;
+    [key: string]: unknown;
+  };
 }
 
 export type DomainEventType = keyof DomainEventMap;

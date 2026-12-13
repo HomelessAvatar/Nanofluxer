@@ -225,6 +225,11 @@ const EmailChangeBouncedRequestNewBodySchema = z.object({
   ticket: z.string().trim().min(1).max(256).optional(),
 });
 
+const EmailChangeApplyBodySchema = z.object({
+  email_token: z.string().trim().min(1).max(256),
+  password: z.string().min(1).max(256).optional(),
+});
+
 const PasswordChangeCompleteBodySchema = z
   .object({
     ticket: z.string().trim().min(1).max(256),
@@ -506,6 +511,16 @@ export function AuthController(app: Hono<AppEnv>, deps: AuthControllerDeps): voi
     return ctx.json(authService.updateUserGuildSettings(user.id, guildId, body));
   });
 
+  app.get('/users/@me/notes', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    return ctx.json(authService.getUserNotes(user.id));
+  });
+
+  app.get('/users/@me/notes/:target_id', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    return ctx.json(authService.getUserNote(user.id, ctx.req.param('target_id')));
+  });
+
   app.put('/users/@me/notes/:user_id', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const targetUserId = ctx.req.param('user_id');
@@ -530,6 +545,7 @@ export function AuthController(app: Hono<AppEnv>, deps: AuthControllerDeps): voi
     const user = ctx.get('user')!;
     const body = await parseJsonBody(ctx, SessionsLogoutBodySchema);
     authService.logoutSessions(user.id, body.session_id_hashes);
+    authService.emitSessionsReplace(user.id);
     return ctx.body(null, 204);
   });
 
@@ -537,6 +553,7 @@ export function AuthController(app: Hono<AppEnv>, deps: AuthControllerDeps): voi
     const user = ctx.get('user')!;
     const body = await parseJsonBody(ctx, SessionsLogoutBodySchema);
     authService.logoutSessions(user.id, body.session_id_hashes);
+    authService.emitSessionsReplace(user.id);
     return ctx.body(null, 204);
   });
 
@@ -595,6 +612,12 @@ export function AuthController(app: Hono<AppEnv>, deps: AuthControllerDeps): voi
     const user = ctx.get('user')!;
     const body = await parseJsonBody(ctx, FlowVerifyCodeBodySchema);
     return ctx.json(authService.verifyNewEmailChange(user.id, body.ticket, body.code));
+  });
+
+  app.post('/users/@me/email-change/apply', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJsonBody(ctx, EmailChangeApplyBodySchema);
+    return ctx.json(await authService.applyEmailChange(user.id, body));
   });
 
   app.post('/users/@me/password-change/start', requireAuth, async (ctx) => {

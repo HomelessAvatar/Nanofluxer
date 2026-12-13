@@ -285,6 +285,16 @@ export interface AuthTokenResult {
   user: UserPartialResponse;
 }
 
+export interface MfaLoginTicketResult {
+  mfa: true;
+  ticket: string;
+  totp: boolean;
+  webauthn: boolean;
+  backup_codes: boolean;
+}
+
+export type LoginResult = AuthTokenResult | MfaLoginTicketResult;
+
 export interface RegisterInput {
   email?: string;
   username?: string;
@@ -751,7 +761,7 @@ export class AuthService {
     return this.createSessionForUser(user, origin);
   }
 
-  async login(input: LoginInput, origin: SessionOrigin = {}): Promise<AuthTokenResult> {
+  async login(input: LoginInput, origin: SessionOrigin = {}): Promise<LoginResult> {
     if (getInstanceSettings(this.db, this.config).registration_mode === 'sso_only') {
       throw new ForbiddenError({
         code: APIErrorCodes.SSO_REQUIRED,
@@ -813,6 +823,36 @@ export class AuthService {
         code: APIErrorCodes.EMAIL_VERIFICATION_REQUIRED,
         message: 'Email verification required before signing in',
       });
+    }
+
+    const mfaRow = this.db.sqlite
+      .query('SELECT totp_enabled, backup_codes_json FROM user_mfa WHERE user_id = ?')
+      .get(user.id) as { totp_enabled: number; backup_codes_json: string } | null;
+    const hasTotp = Boolean(mfaRow?.totp_enabled);
+    const hasWebAuthn = Boolean(
+      this.db.sqlite.query('SELECT 1 FROM user_webauthn_credentials WHERE user_id = ? LIMIT 1').get(user.id),
+    );
+    if (hasTotp) {
+      const ticket = randomBytes(24).toString('base64url');
+      this.store.putFlowState(
+        `mfa_ticket:${ticket}`,
+        { userId: user.id, origin },
+        5 * 60 * 1000,
+      );
+      let hasBackupCodes = false;
+      try {
+        const parsed = JSON.parse(mfaRow?.backup_codes_json || '[]') as Array<{ consumed?: boolean }>;
+        hasBackupCodes = Array.isArray(parsed) && parsed.some((c) => !c.consumed);
+      } catch {
+        hasBackupCodes = false;
+      }
+      return {
+        mfa: true,
+        ticket,
+        totp: true,
+        webauthn: hasWebAuthn,
+        backup_codes: hasBackupCodes,
+      };
     }
 
     return this.createSessionForUser(user, origin);
@@ -1392,6 +1432,17 @@ export class AuthService {
     return notes;
   }
 
+  getUserNote(userId: string, targetUserId: string): { note: string } {
+    const target = this.getUserById(targetUserId);
+    if (!target) {
+      throw new NotFoundError({ message: 'User not found' });
+    }
+    const row = this.db.sqlite
+      .query('SELECT note FROM user_notes WHERE user_id = ? AND target_user_id = ?')
+      .get(userId, targetUserId) as { note: string } | null;
+    return { note: row?.note ?? '' };
+  }
+
   setUserNote(userId: string, targetUserId: string, note: string | null | undefined): { id: string; note: string | null } {
     const target = this.getUserById(targetUserId);
     if (!target) {
@@ -1477,6 +1528,13 @@ export class AuthService {
         }
       }
       return revoked;
+    });
+  }
+
+  emitSessionsReplace(userId: string): void {
+    this.bus?.emit('SESSIONS_REPLACE', {
+      user_id: userId,
+      sessions: this.listAuthSessions(userId),
     });
   }
 
@@ -1756,6 +1814,47 @@ export class AuthService {
     return privateUser;
   }
 
+  async applyEmailChange(
+    userId: string,
+    input: { email_token: string; password?: string },
+  ): Promise<UserPrivateResponse> {
+    const user = this.getUserById(userId);
+    if (!user) {
+      throw new NotFoundError({ message: 'User not found' });
+    }
+    await this.verifyPasswordIfSet(user, input.password);
+
+    const key = `email_change:${input.email_token}`;
+    const flow = this.store.getFlowState<{
+      userId: string;
+      newEmail: string | null;
+      originalVerified: boolean;
+    }>(key);
+
+    if (!flow || flow.userId !== userId || !flow.newEmail) {
+      throw ValidationError.fromPath('email_token', APIErrorCodes.INVALID_TOKEN, 'Invalid or expired email change token');
+    }
+
+    const nowIso = new Date().toISOString();
+    const updatedUser = this.db.writeTransaction(() => {
+      const taken = this.db.sqlite
+        .query('SELECT id FROM users WHERE LOWER(email) = LOWER(?) AND id != ?')
+        .get(flow.newEmail, userId) as { id: string } | null;
+      if (taken) {
+        throw ValidationError.fromPath('email', 'EMAIL_ALREADY_IN_USE', 'Email is already in use');
+      }
+      this.db.sqlite
+        .query('UPDATE users SET email = ?, email_verified = 1, updated_at = ? WHERE id = ?')
+        .run(flow.newEmail, nowIso, userId);
+      return this.getUserById(userId)!;
+    });
+
+    this.store.deleteFlowState(key);
+    const privateUser = this.toPrivateUser(updatedUser);
+    this.bus?.emit('USER_UPDATE', { ...privateUser });
+    return privateUser;
+  }
+
   async startPasswordChange(
     userId: string,
     password?: string,
@@ -1858,5 +1957,9 @@ export class AuthService {
     });
 
     this.store.deleteFlowState(key);
+    this.bus?.emit('AUTH_SESSION_CHANGE', {
+      user_id: userId,
+      auth_session_id_hash: '',
+    });
   }
 }

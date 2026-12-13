@@ -416,6 +416,50 @@ export class SocialService {
     return rows.map((r) => r.channel_id);
   }
 
+  bulkIgnoreFriendRequests(
+    userId: string,
+    options: { filter?: 'all' | 'new_accounts'; maxAccountAgeSeconds?: number } = {},
+  ): { ignored_count: number } {
+    const incomingRows = this.db.sqlite
+      .query(
+        `SELECT r.target_user_id, u.created_at
+         FROM relationships r
+         JOIN users u ON u.id = r.target_user_id
+         WHERE r.user_id = ? AND r.type = ?`,
+      )
+      .all(userId, RelationshipTypes.INCOMING_REQUEST) as Array<{ target_user_id: string; created_at: string }>;
+
+    const maxAgeMs =
+      options.filter === 'new_accounts' ? Math.max(0, options.maxAccountAgeSeconds ?? 7 * 24 * 3600) * 1000 : null;
+    const nowMs = Date.now();
+    const removedIds: string[] = [];
+
+    this.db.writeTransaction(() => {
+      for (const row of incomingRows) {
+        if (maxAgeMs !== null) {
+          const createdMs = Date.parse(row.created_at);
+          if (Number.isFinite(createdMs) && nowMs - createdMs > maxAgeMs) {
+            continue;
+          }
+        }
+        this.db.sqlite
+          .query('DELETE FROM relationships WHERE user_id = ? AND target_user_id = ?')
+          .run(userId, row.target_user_id);
+        this.db.sqlite
+          .query('DELETE FROM relationships WHERE user_id = ? AND target_user_id = ? AND type = ?')
+          .run(row.target_user_id, userId, RelationshipTypes.OUTGOING_REQUEST);
+        removedIds.push(row.target_user_id);
+      }
+    });
+
+    for (const targetId of removedIds) {
+      this.bus?.emit('RELATIONSHIP_REMOVE', { user_id: userId, id: targetId, type: RelationshipTypes.INCOMING_REQUEST });
+      this.bus?.emit('RELATIONSHIP_REMOVE', { user_id: targetId, id: userId, type: RelationshipTypes.OUTGOING_REQUEST });
+    }
+
+    return { ignored_count: removedIds.length };
+  }
+
   pinDmChannel(userId: string, channelId: string): void {
     const ch = this.db.sqlite
       .query('SELECT id FROM channels WHERE id = ? AND guild_id IS NULL')
@@ -430,12 +474,20 @@ export class SocialService {
          ON CONFLICT(user_id, channel_id) DO NOTHING`,
       )
       .run(userId, channelId);
+    this.bus?.emit('USER_PINNED_DMS_UPDATE', {
+      user_id: userId,
+      pinned_dm_channel_ids: this.listPinnedDms(userId),
+    });
   }
 
   unpinDmChannel(userId: string, channelId: string): void {
     this.db.sqlite
       .query('DELETE FROM pinned_dms WHERE user_id = ? AND channel_id = ?')
       .run(userId, channelId);
+    this.bus?.emit('USER_PINNED_DMS_UPDATE', {
+      user_id: userId,
+      pinned_dm_channel_ids: this.listPinnedDms(userId),
+    });
   }
 
   listSavedMessages(userId: string): SavedMessageResponse[] {
@@ -630,6 +682,34 @@ export class SocialService {
     this.harvests.set(id, { id, user_id: userId, status: 'completed', created_at: createdAt });
     this.latestHarvestByUser.set(userId, id);
     return { id, status: 'completed', created_at: createdAt };
+  }
+
+  getHarvestStatus(userId: string, harvestId: string): Record<string, unknown> {
+    const entry = this.harvests.get(harvestId);
+    if (!entry) {
+      throw new NotFoundError({ message: 'Data harvest not found' });
+    }
+    if (entry.user_id !== userId) {
+      throw new ForbiddenError({
+        code: APIErrorCodes.ACCESS_DENIED,
+        message: 'Cannot access another user data harvest',
+      });
+    }
+    const expiresAt = new Date(Date.parse(entry.created_at) + 7 * 24 * 60 * 60 * 1000).toISOString();
+    return {
+      harvest_id: entry.id,
+      status: entry.status,
+      created_at: entry.created_at,
+      started_at: entry.created_at,
+      completed_at: entry.created_at,
+      failed_at: null,
+      file_size: null,
+      progress_percent: 100,
+      progress_step: null,
+      error_message: null,
+      download_url_expires_at: expiresAt,
+      expires_at: expiresAt,
+    };
   }
 
   downloadHarvest(userId: string, harvestId: string): Record<string, unknown> {

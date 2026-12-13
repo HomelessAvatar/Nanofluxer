@@ -10,6 +10,7 @@ import { AuthService } from './auth/AuthService';
 import { MfaController } from './auth/MfaController';
 import { MfaService } from './auth/MfaService';
 import { OidcService } from './auth/OidcService';
+import { PasskeyBridgeController } from './auth/PasskeyBridgeController';
 import type { AppConfig } from './config/Config';
 import { APIErrorCodes } from './core/Constants';
 import {
@@ -27,6 +28,8 @@ import { GuildController } from './guild/GuildController';
 import { GuildExtensionsController } from './guild/GuildExtensionsController';
 import { GuildService } from './guild/GuildService';
 import { EcosystemController } from './ecosystem/EcosystemController';
+import { FavoritesController } from './ecosystem/FavoritesController';
+import { OAuth2Controller } from './ecosystem/OAuth2Controller';
 import { SocialController } from './social/SocialController';
 import { SocialService } from './social/SocialService';
 import { GatewayController } from './gateway/GatewayController';
@@ -35,6 +38,7 @@ import {
   type PushConfigProviderHook,
   type SsoProviderHook,
 } from './instance/InstanceController';
+import { OpenApiController } from './instance/OpenApiController';
 import { AttachmentController } from './media/AttachmentController';
 import { AttachmentService } from './media/AttachmentService';
 import { MessageController } from './message/MessageController';
@@ -42,6 +46,7 @@ import { MessageService } from './message/MessageService';
 import { AuditLogService } from './moderation/AuditLogService';
 import { ModerationController } from './moderation/ModerationController';
 import { ModerationService } from './moderation/ModerationService';
+import { ReportFlowsController } from './moderation/ReportFlowsController';
 import { PushController } from './push/PushController';
 import { PushDispatcher } from './push/PushDispatcher';
 import type { EphemeralStore } from './runtime/EphemeralStore';
@@ -220,6 +225,7 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
     ssoProvider: deps.ssoProvider ?? (() => oidcService.getPublicStatus()),
     pushConfigProvider: deps.pushConfigProvider ?? (() => pushDispatcher.getPushDiscoveryConfig()),
   });
+  OpenApiController(routes, { config: deps.config });
   AuthController(routes, { authService, oidcService, config: deps.config });
   const mfaService = new MfaService({
     db: deps.db,
@@ -228,7 +234,19 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
     config: deps.config,
     email: emailDriver,
   });
-  MfaController(routes, { mfaService });
+  MfaController(routes, { mfaService, authService });
+  PasskeyBridgeController(routes, {
+    db: deps.db,
+    store: deps.store,
+    mfaService,
+    authService,
+    config: deps.config,
+  });
+  FavoritesController(routes, {
+    db: deps.db,
+    snowflakes: deps.snowflakes,
+    storageDriver,
+  });
   const socialService = new SocialService({
     db: deps.db,
     config: deps.config,
@@ -240,8 +258,21 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
   GatewayController(routes, { config: deps.config, db: deps.db });
   GuildController(routes, { guildService });
   GuildExtensionsController(routes, { db: deps.db, snowflakes: deps.snowflakes, bus: deps.bus });
-  EcosystemController(routes, { db: deps.db, snowflakes: deps.snowflakes });
+  OAuth2Controller(routes, {
+    db: deps.db,
+    snowflakes: deps.snowflakes,
+    store: deps.store,
+    authService,
+  });
+  EcosystemController(routes, {
+    db: deps.db,
+    snowflakes: deps.snowflakes,
+    bus: deps.bus,
+    store: deps.store,
+    guildService,
+  });
   ModerationController(routes, { moderationService, auditLogService });
+  ReportFlowsController(routes, { db: deps.db, snowflakes: deps.snowflakes });
   AttachmentController(routes, { attachmentService, config: deps.config });
   MessageController(routes, { messageService });
   SearchController(routes, { searchService });

@@ -1,11 +1,12 @@
 # Project Status
 
-- **Current Version:** `0.3.27`
-- **Test Baseline:** `142 pass, 0 fail` across 21 test files (`tests/`), `0` TypeScript errors (`bunx tsc --noEmit`).
+- **Current Version:** `0.4.0`
+- **Test Baseline:** `154 pass, 0 fail` across 25 test files (`tests/`), `0` TypeScript errors (`bunx tsc --noEmit`), `0` missing in-scope REST routes or Gateway events (`bun run upstream:check`).
 - **Build & CI:** Automated CI (`.github/workflows/ci.yml`) and tag-driven multi-platform releases (`.github/workflows/release.yml` for Linux x64/arm64, Windows x64, and multi-arch GHCR Docker images).
 
 ## Recent Compatibility Milestones
 
+- **`v0.4.0`:** Full upstream Fluxer REST & Gateway parity milestone (`0` missing in-scope OpenAPI routes and `0` missing in-scope Gateway events against `fluxerapp/fluxer`). Added SQLite migration `0006_upstream_parity.sql`, `bun run upstream:check` tracking script (`docs/UPSTREAM_TRACKING.md`), MFA login ticket & WebAuthn/backup-code/sudo flows, Passkey Bridge (`/auth/passkey-bridge*`, `/users/@me/passkey-bridge*`), Polls (`/channels/:id/polls/*`), 11 Unified Favorites routes (`/users/@me/favorites*`), Self-Assignable Role sections, Webhook token/message CRUD & GitHub/Slack/Instatus/LibreDesk providers, bulk emoji/sticker import, Stage Instances (`/stage-instances*`), Guild Voice State `@me`/`/:user_id`, full OAuth2 PKCE provider (`/oauth2/authorize/consent`, `/oauth2/token`, `/introspect`, `/userinfo`, `/@me`, `/applications/@me`), Multi-step Report Flows (`/reports/flows/*`), Persistent Mobile Devices (`/users/@me/mobile-devices*`), Guild Visits, Connections CRUD/verify, Klipy/Tenor GIF stubs, signed harvest downloads, `/ip`, `/openapi.json`, and 19 additional Gateway dispatch events (with `GUILD_AUDIT_LOG_ENTRY_CREATE` wire event parity).
 - **`v0.3.27`:** Defaulted missing `User-Agent` headers in `DesktopHandoffService` to `Fluxer Desktop` (`Nanofluxer Desktop` in `parseSessionClientInfo`) so desktop sessions appear as `Nanofluxer Desktop` instead of `Unknown` in Devices.
 - **`v0.3.26`:** Mounted `/v1/v1` route prefix alongside `/v1` and `/` in `src/app.ts` so Fluxer Desktop (`BrowserHandoff` / `InstanceHTTP`) requests that append `/v1` to `endpoints.api` resolve without HTTP 404.
 - **`v0.3.25`:** Implemented desktop browser-login handoff endpoints (`POST /auth/handoff/initiate`, `POST /auth/handoff/complete`, `GET /auth/handoff/:code/info`, `POST /auth/handoff/:code/deny`, `GET/POST /auth/handoff/:code/status`, `DELETE /auth/handoff/:code`) supporting both code and `fluxer://handoff` deep-link flows for Fluxer Desktop; updated dependencies (`hono@4.13.24`, `jose@6.3.1`, `zod@3.25.76`).
@@ -19,10 +20,9 @@
 
 ## Known Optional Gaps
 
-These endpoints exist in official Fluxer clients but are currently unimplemented or intentionally out of scope for self-hosted deployments:
+These endpoints exist in official Fluxer cloud services but are intentionally out of scope for self-hosted deployments:
 
-- Stage channels (`/stage-instances`, `/stage-instances/:channel_id`)
-- Multi-step report flows (`/reports/flows/:id`, `/reports/flows/:id/submissions`)
-- Account recovery kits (`/users/@me/recovery-kit`)
-- Premium, Stripe, and Gift endpoints (`/premium/*`, `/users/@me/gifts*`)
-- Guild visit tracking (`/users/@me/guild-visits/*`) and instant/unclaimed account claim (`/users/@me/claim`)
+- Stripe billing, Operator Pass, donations, Premium subscriptions, and gift links (`/stripe/*`, `/donations/*`, `/operator-pass/*`, `/premium/*`, `/users/@me/gifts*`)
+- SaaS email webhooks (`/webhooks/sweego`, `/webhooks/sendgrid`), legacy migration helpers, and account recovery kits (`/users/@me/recovery-kit`)
+- Mobile attestation & EU DSA compliance flows (`/users/@me/app-attest/*`, `/users/@me/play-integrity/*`, `/reports/dsa*`)
+- ActivityPub federation, external third-party social OAuth providers, and multi-node internal RPC (`/activitypub/*`, `/connections/bluesky/*`, `/internal/rpc/*`)

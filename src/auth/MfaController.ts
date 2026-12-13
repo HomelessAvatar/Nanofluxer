@@ -5,7 +5,51 @@ import { z } from 'zod';
 import { APIErrorCodes } from '../core/Constants';
 import { BadRequestError, ValidationError } from '../core/Errors';
 import { type AppEnv, requireAuth } from './AuthMiddleware';
+import type { AuthService } from './AuthService';
 import type { MfaService } from './MfaService';
+
+const MfaTotpLoginBodySchema = z.object({
+  code: z.string().trim().min(1).max(32),
+  ticket: z.string().trim().min(1).max(256),
+});
+
+const WebAuthnAssertionResponseSchema = z.object({
+  id: z.string().trim().min(1).max(512).optional(),
+  rawId: z.string().trim().min(1).max(512).optional(),
+});
+
+const WebAuthnAuthenticateBodySchema = z.object({
+  response: WebAuthnAssertionResponseSchema,
+  challenge: z.string().trim().min(1).max(256),
+});
+
+const WebAuthnMfaOptionsBodySchema = z.object({
+  ticket: z.string().trim().min(1).max(256),
+});
+
+const WebAuthnMfaLoginBodySchema = z.object({
+  response: WebAuthnAssertionResponseSchema,
+  challenge: z.string().trim().min(1).max(256),
+  ticket: z.string().trim().min(1).max(256),
+});
+
+const BackupCodesPostBodySchema = z.object({
+  regenerate: z.boolean().optional(),
+});
+
+const BackupCodesTicketSchema = z.object({
+  ticket: z.string().trim().min(1).max(256),
+});
+
+const BackupCodesChallengeVerifySchema = z.object({
+  ticket: z.string().trim().min(1).max(256),
+  code: z.string().trim().min(1).max(32),
+});
+
+const BackupCodesChallengeRegenSchema = z.object({
+  ticket: z.string().trim().min(1).max(256),
+  verification_proof: z.string().trim().min(1).max(256),
+});
 
 const TotpEnableBodySchema = z.object({
   secret: z.string().trim().min(1).max(256).optional(),
@@ -106,11 +150,79 @@ async function parseJsonBody<T extends z.ZodTypeAny>(
 
 export interface MfaControllerDeps {
   mfaService: MfaService;
+  authService: AuthService;
 }
 
-/** Registers local MFA (TOTP, backup codes, WebAuthn), sudo email-code, and authorized IP endpoints. */
+/** Registers local MFA (TOTP, backup codes, WebAuthn), MFA login, sudo methods, and authorized IP endpoints. */
 export function MfaController(app: Hono<AppEnv>, deps: MfaControllerDeps): void {
-  const { mfaService } = deps;
+  const { mfaService, authService } = deps;
+
+  // MFA & Passkey Login completion endpoints
+  app.post('/auth/login/mfa/totp', async (ctx) => {
+    const body = await parseJsonBody(ctx, MfaTotpLoginBodySchema);
+    const { userId, origin } = mfaService.peekMfaTicket(body.ticket);
+    mfaService.verifyTotpOrBackupForUser(userId, body.code);
+    mfaService.consumeMfaTicket(body.ticket);
+    const user = authService.getUserById(userId);
+    if (!user) {
+      throw new BadRequestError({ code: APIErrorCodes.BAD_REQUEST, message: 'User not found' });
+    }
+    return ctx.json(authService.createSessionForUser(user, origin));
+  });
+
+  app.post('/auth/webauthn/authentication-options', (ctx) => {
+    const rpId = ctx.req.query('rp_id') || undefined;
+    return ctx.json(mfaService.getWebAuthnAuthenticationOptions({ rpId }));
+  });
+
+  app.post('/auth/webauthn/authenticate', async (ctx) => {
+    const body = await parseJsonBody(ctx, WebAuthnAuthenticateBodySchema);
+    const credentialId = body.response.id ?? body.response.rawId;
+    if (!credentialId) {
+      throw ValidationError.fromPath('response', APIErrorCodes.INVALID_FORM_BODY, 'Credential ID is required');
+    }
+    const { userId } = mfaService.verifyWebAuthnAuthentication({
+      challenge: body.challenge,
+      credentialId,
+    });
+    const user = authService.getUserById(userId);
+    if (!user) {
+      throw new BadRequestError({ code: APIErrorCodes.BAD_REQUEST, message: 'User not found' });
+    }
+    return ctx.json(
+      authService.createSessionForUser(user, {
+        userAgent: ctx.req.header('user-agent')?.trim() || null,
+      }),
+    );
+  });
+
+  app.post('/auth/login/mfa/webauthn/authentication-options', async (ctx) => {
+    const body = await parseJsonBody(ctx, WebAuthnMfaOptionsBodySchema);
+    const rpId = ctx.req.query('rp_id') || undefined;
+    const { userId } = mfaService.peekMfaTicket(body.ticket);
+    return ctx.json(mfaService.getWebAuthnAuthenticationOptions({ userId, rpId, ticket: body.ticket }));
+  });
+
+  app.post('/auth/login/mfa/webauthn', async (ctx) => {
+    const body = await parseJsonBody(ctx, WebAuthnMfaLoginBodySchema);
+    const credentialId = body.response.id ?? body.response.rawId;
+    if (!credentialId) {
+      throw ValidationError.fromPath('response', APIErrorCodes.INVALID_FORM_BODY, 'Credential ID is required');
+    }
+    const { userId, origin } = mfaService.peekMfaTicket(body.ticket);
+    mfaService.verifyWebAuthnAuthentication({
+      challenge: body.challenge,
+      credentialId,
+      expectedUserId: userId,
+      expectedTicket: body.ticket,
+    });
+    mfaService.consumeMfaTicket(body.ticket);
+    const user = authService.getUserById(userId);
+    if (!user) {
+      throw new BadRequestError({ code: APIErrorCodes.BAD_REQUEST, message: 'User not found' });
+    }
+    return ctx.json(authService.createSessionForUser(user, origin));
+  });
 
   app.post('/users/@me/mfa/totp/enable', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
@@ -128,6 +240,31 @@ export function MfaController(app: Hono<AppEnv>, deps: MfaControllerDeps): void 
   app.get('/users/@me/mfa/backup-codes', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
     return ctx.json(mfaService.getBackupCodes(user.id));
+  });
+
+  app.post('/users/@me/mfa/backup-codes', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJsonBody(ctx, BackupCodesPostBodySchema, { allowEmpty: true });
+    return ctx.json(body.regenerate ? mfaService.regenerateBackupCodes(user.id) : mfaService.getBackupCodes(user.id));
+  });
+
+  app.post('/users/@me/mfa/backup-codes/challenge/resend', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    await parseJsonBody(ctx, BackupCodesTicketSchema);
+    await mfaService.resendBackupCodes(user);
+    return ctx.body(null, 204);
+  });
+
+  app.post('/users/@me/mfa/backup-codes/challenge/verify', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJsonBody(ctx, BackupCodesChallengeVerifySchema);
+    return ctx.json(mfaService.verifyBackupCodesChallenge(user.id, body.ticket, body.code));
+  });
+
+  app.post('/users/@me/mfa/backup-codes/challenge/regenerate', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJsonBody(ctx, BackupCodesChallengeRegenSchema);
+    return ctx.json(mfaService.regenerateBackupCodesWithProof(user.id, body.ticket, body.verification_proof));
   });
 
   app.post('/users/@me/mfa/backup-codes/challenge', requireAuth, (ctx) => {
@@ -199,6 +336,17 @@ export function MfaController(app: Hono<AppEnv>, deps: MfaControllerDeps): void 
     const user = ctx.get('user')!;
     const body = await parseJsonBody(ctx, WebAuthnTwoFactorBodySchema, { allowEmpty: true });
     return ctx.json(mfaService.handleWebAuthnTwoFactor(user.id, body));
+  });
+
+  app.get('/users/@me/sudo/mfa-methods', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    return ctx.json(mfaService.getSudoMfaMethods(user));
+  });
+
+  app.post('/users/@me/sudo/webauthn/authentication-options', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const rpId = ctx.req.query('rp_id') || undefined;
+    return ctx.json(mfaService.getWebAuthnAuthenticationOptions({ userId: user.id, rpId }));
   });
 
   app.post('/users/@me/sudo/email-code', requireAuth, async (ctx) => {

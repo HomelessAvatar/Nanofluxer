@@ -35,17 +35,52 @@ const MessageAttachmentInputSchema = z.object({
   file_size: z.number().int().nonnegative().optional(),
 });
 
+const PollCreateSchema = z.object({
+  question: z.object({
+    text: z.string().trim().min(1).max(300),
+    emoji: z.null().optional(),
+  }),
+  answers: z
+    .array(
+      z.object({
+        answer_id: z.number().int().optional(),
+        poll_media: z.object({
+          text: z.string().trim().min(1).max(300),
+          emoji: z
+            .object({
+              id: SnowflakeSchema.nullable().optional(),
+              name: z.string().max(64).nullable().optional(),
+              animated: z.boolean().nullable().optional(),
+            })
+            .nullish(),
+        }),
+      }),
+    )
+    .min(1)
+    .max(100),
+  duration: z.number().int().min(1).max(768).optional(),
+  allow_multiselect: z.boolean().optional(),
+  anonymous_voting: z.boolean().optional(),
+  results_visibility: z.union([z.literal(0), z.literal(1), z.literal(2)]).optional(),
+  layout_type: z.literal(1).optional(),
+});
+
 const SendMessageSchema = z.object({
   content: z.string().max(4000).nullish(),
   embeds: z.array(z.unknown()).max(10).optional(),
   attachments: z.array(MessageAttachmentInputSchema).max(10).optional(),
   message_reference: MessageReferenceSchema.nullish(),
   allowed_mentions: AllowedMentionsSchema.nullish(),
+  poll: PollCreateSchema.nullish(),
   flags: z.number().int().min(0).optional(),
   nonce: z
     .union([z.string().min(1).max(32), z.number().int().nonnegative().transform(String)])
     .nullish(),
   tts: z.boolean().optional(),
+});
+
+const UpdatePollVotesSchema = z.object({
+  answer_ids: z.array(z.number().int().min(1)).max(100),
 });
 
 const EditMessageSchema = z.object({
@@ -433,5 +468,34 @@ export function MessageController(app: Hono<AppEnv>, deps: MessageControllerDeps
     const body = await parseJson(ctx, ReadStateAckBulkSchema);
     messageService.ackReadStates(user.id, body.read_states);
     return ctx.body(null, 204);
+  });
+
+  // ---- Polls ----
+  app.put('/channels/:channel_id/polls/:message_id/answers/@me', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
+    const messageId = requireSnowflakeParam(ctx.req.param('message_id'), 'message_id');
+    const body = await parseJson(ctx, UpdatePollVotesSchema);
+    messageService.updatePollVotes(user.id, channelId, messageId, body.answer_ids);
+    return ctx.body(null, 204);
+  });
+
+  app.get('/channels/:channel_id/polls/:message_id/answers/:answer_id', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
+    const messageId = requireSnowflakeParam(ctx.req.param('message_id'), 'message_id');
+    const rawAnswerId = Number(ctx.req.param('answer_id'));
+    if (!Number.isInteger(rawAnswerId) || rawAnswerId < 1) {
+      throw ValidationError.fromPath('answer_id', 'invalid_answer_id', 'Invalid poll answer ID');
+    }
+    const query = parseQuery(ctx, ReactionUsersQuerySchema);
+    return ctx.json(messageService.listPollAnswerVoters(user.id, channelId, messageId, rawAnswerId, query));
+  });
+
+  app.post('/channels/:channel_id/polls/:message_id/expire', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
+    const messageId = requireSnowflakeParam(ctx.req.param('message_id'), 'message_id');
+    return ctx.json(messageService.expirePoll(user.id, channelId, messageId));
   });
 }

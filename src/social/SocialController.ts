@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { createHmac } from 'node:crypto';
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { Hono } from 'hono';
 import { z } from 'zod';
 import { type AppEnv, requireAuth } from '../auth/AuthMiddleware';
 import type { AuthService } from '../auth/AuthService';
 import type { AppConfig } from '../config/Config';
 import { APIErrorCodes } from '../core/Constants';
-import { BadRequestError, ValidationError } from '../core/Errors';
+import { BadRequestError, NotFoundError, UnauthorizedError, ValidationError } from '../core/Errors';
 import type { SocialService } from './SocialService';
 import { RelationshipTypes } from './SocialService';
 
@@ -87,6 +87,24 @@ export function SocialController(app: Hono<AppEnv>, deps: SocialControllerDeps):
   const { socialService, authService, config } = deps;
 
   // Relationships
+  app.post('/users/@me/relationships/bulk-ignore', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    const body = await parseJson(
+      ctx.req.text(),
+      z.object({
+        filter: z.enum(['all', 'new_accounts']).optional(),
+        max_account_age_seconds: z.number().int().nonnegative().optional(),
+      }),
+      true,
+    );
+    return ctx.json(
+      socialService.bulkIgnoreFriendRequests(user.id, {
+        filter: body.filter,
+        maxAccountAgeSeconds: body.max_account_age_seconds,
+      }),
+    );
+  });
+
   app.get('/users/@me/relationships', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
     return ctx.json(socialService.listRelationships(user.id));
@@ -192,6 +210,10 @@ export function SocialController(app: Hono<AppEnv>, deps: SocialControllerDeps):
     return ctx.json({ messages: {} });
   });
 
+  app.post('/users/@me/channels/messages/preload', requireAuth, (ctx) => {
+    return ctx.json({});
+  });
+
   // Username & tag checks
   app.get('/auth/username-availability', (ctx) => {
     const username = ctx.req.query('username') ?? '';
@@ -205,6 +227,11 @@ export function SocialController(app: Hono<AppEnv>, deps: SocialControllerDeps):
 
   app.get('/auth/username-suggestions', (ctx) => {
     return ctx.json({ suggestions: socialService.suggestUsernames(ctx.req.query('seed')) });
+  });
+
+  app.post('/auth/username-suggestions', async (ctx) => {
+    const body = await parseJson(ctx.req.text(), z.object({ global_name: z.string().min(1).max(64) }));
+    return ctx.json({ suggestions: socialService.suggestUsernames(body.global_name) });
   });
 
   app.get('/users/check-tag', requireAuth, (ctx) => {
@@ -259,13 +286,23 @@ export function SocialController(app: Hono<AppEnv>, deps: SocialControllerDeps):
     return ctx.json(authService.verifyEmail(body.token));
   });
 
-  app.get('/users/@me/attachment-token', requireAuth, (ctx) => {
-    const user = ctx.get('user')!;
+  const issueAttachmentToken = (userId: string) => {
     const exp = Math.floor(Date.now() / 1000) + 3600;
     const sig = createHmac('sha256', config.media.signingSecret || 'nanofluxer-attachment-secret')
-      .update(`${user.id}:${exp}`)
+      .update(`${userId}:${exp}`)
       .digest('hex');
-    return ctx.json({ token: `${user.id}.${exp}.${sig}`, expires_at: new Date(exp * 1000).toISOString() });
+    return { token: `${userId}.${exp}.${sig}`, expires_at: new Date(exp * 1000).toISOString() };
+  };
+
+  app.get('/users/@me/attachment-token', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    return ctx.json(issueAttachmentToken(user.id));
+  });
+
+  app.post('/users/@me/attachment-token', requireAuth, async (ctx) => {
+    const user = ctx.get('user')!;
+    await parseJson(ctx.req.text(), z.object({ url: z.string().optional() }), true);
+    return ctx.json(issueAttachmentToken(user.id));
   });
 
   app.put('/users/@me/settings/voice-activity-sharing', requireAuth, async (ctx) => {
@@ -284,6 +321,16 @@ export function SocialController(app: Hono<AppEnv>, deps: SocialControllerDeps):
   app.get('/users/@me/themes', requireAuth, (ctx) => ctx.json([]));
   app.post('/users/@me/themes', requireAuth, async (ctx) => ctx.json({ ok: true }));
 
+  app.post('/users/@me/messages/delete', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    socialService.bulkDeleteMyMessages(user.id, {});
+    return ctx.body(null, 204);
+  });
+
+  app.delete('/users/@me/messages/delete', requireAuth, (_ctx) => {
+    return _ctx.json({ success: true });
+  });
+
   app.post('/users/@me/messages/bulk-delete-mine', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
     return ctx.json(socialService.bulkDeleteMyMessages(user.id, {}));
@@ -299,9 +346,51 @@ export function SocialController(app: Hono<AppEnv>, deps: SocialControllerDeps):
     return ctx.json(socialService.bulkDeleteMyMessages(user.id, { channelId: ctx.req.param('channel_id') }));
   });
 
+  const harvestSigningSecret = config.media.signingSecret || 'nanofluxer-harvest-secret';
+
+  const signHarvestDownloadToken = (userId: string, harvestId: string, expSeconds: number): string => {
+    const sig = createHmac('sha256', harvestSigningSecret)
+      .update(`${userId}:${harvestId}:${expSeconds}`)
+      .digest('hex');
+    return `${userId}.${harvestId}.${expSeconds}.${sig}`;
+  };
+
+  const verifyHarvestDownloadToken = (token: string): { userId: string; harvestId: string } => {
+    const parts = token.split('.');
+    if (parts.length !== 4) {
+      throw new UnauthorizedError({ message: 'Invalid download token' });
+    }
+    const [userId, harvestId, expStr, sig] = parts as [string, string, string, string];
+    const expSeconds = Number(expStr);
+    if (!userId || !harvestId || !Number.isFinite(expSeconds) || expSeconds < Math.floor(Date.now() / 1000)) {
+      throw new UnauthorizedError({ message: 'Expired or invalid download token' });
+    }
+    const expected = createHmac('sha256', harvestSigningSecret)
+      .update(`${userId}:${harvestId}:${expSeconds}`)
+      .digest('hex');
+    const sigBuf = Buffer.from(sig);
+    const expBuf = Buffer.from(expected);
+    if (sigBuf.length !== expBuf.length || !timingSafeEqual(sigBuf, expBuf)) {
+      throw new UnauthorizedError({ message: 'Invalid download token signature' });
+    }
+    return { userId, harvestId };
+  };
+
   app.get('/users/@me/harvest/latest', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
     return ctx.json(socialService.getLatestHarvest(user.id));
+  });
+  app.get('/users/@me/harvest/:harvest_id', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    const harvestId = ctx.req.param('harvest_id');
+    const status = socialService.getHarvestStatus(user.id, harvestId);
+    const expSeconds = Math.floor(Date.now() / 1000) + 7 * 24 * 60 * 60;
+    const token = signHarvestDownloadToken(user.id, harvestId, expSeconds);
+    const base = `${config.server.publicUrl.replace(/\/+$/, '')}/v1`;
+    return ctx.json({
+      ...status,
+      download_url: `${base}/signed-downloads/harvest-${harvestId}.json?token=${token}`,
+    });
   });
   app.post('/users/@me/harvest', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
@@ -318,5 +407,27 @@ export function SocialController(app: Hono<AppEnv>, deps: SocialControllerDeps):
     ctx.header('Content-Type', 'application/json; charset=utf-8');
     ctx.header('Content-Disposition', `attachment; filename="harvest-${harvestId}.json"`);
     return ctx.body(JSON.stringify(bundle), 200);
+  });
+
+  app.get('/signed-downloads/:filename', (ctx) => {
+    const rawToken = ctx.req.query('token');
+    if (!rawToken) {
+      throw new UnauthorizedError({ message: 'Download token required' });
+    }
+    const { userId, harvestId } = verifyHarvestDownloadToken(rawToken);
+    const bundle = socialService.downloadHarvest(userId, harvestId);
+    const safeName = (ctx.req.param('filename') || `harvest-${harvestId}.json`).replace(/[^a-zA-Z0-9._-]/g, '_');
+    ctx.header('Content-Type', 'application/json; charset=utf-8');
+    ctx.header('Content-Disposition', `attachment; filename="${safeName}"`);
+    return ctx.body(JSON.stringify(bundle), 200);
+  });
+
+  // Registered after all static /users/* routes (/users/@me, /users/check-tag) so static routes are never shadowed.
+  app.get('/users/:user_id', requireAuth, (ctx) => {
+    const target = authService.getUserById(ctx.req.param('user_id'));
+    if (!target) {
+      throw new NotFoundError({ message: 'User not found' });
+    }
+    return ctx.json(authService.toPartialUser(target));
   });
 }

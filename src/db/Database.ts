@@ -8,6 +8,7 @@ import adminReportsSql from './migrations/0002_admin_reports.sql' with { type: '
 import userSettingsSql from './migrations/0003_user_settings.sql' with { type: 'text' };
 import userGuildSettingsAndNotesSql from './migrations/0004_user_guild_settings_and_notes.sql' with { type: 'text' };
 import socialAndExtensionsSql from './migrations/0005_social_and_extensions.sql' with { type: 'text' };
+import upstreamParitySql from './migrations/0006_upstream_parity.sql' with { type: 'text' };
 
 export interface MigrationDefinition {
   version: string;
@@ -63,6 +64,11 @@ const DEFAULT_MIGRATIONS: ReadonlyArray<MigrationDefinition> = [
     version: '0005',
     name: '0005_social_and_extensions.sql',
     sql: socialAndExtensionsSql,
+  },
+  {
+    version: '0006',
+    name: '0006_upstream_parity.sql',
+    sql: upstreamParitySql,
   },
 ];
 

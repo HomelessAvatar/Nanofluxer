@@ -167,10 +167,10 @@ export function AttachmentController(app: Hono<AppEnv>, deps: AttachmentControll
     return ctx.json(result);
   });
 
-  app.on(['GET', 'HEAD'], '/media/files/:channel_id/:attachment_id/:filename{.+}', async (ctx) => {
-    const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
-    const attachmentId = requireSnowflakeParam(ctx.req.param('attachment_id'), 'attachment_id');
-    const filename = ctx.req.param('filename');
+  const handleReadAttachment = async (ctx: Context<AppEnv>) => {
+    const channelId = requireSnowflakeParam(ctx.req.param('channel_id') ?? '', 'channel_id');
+    const attachmentId = requireSnowflakeParam(ctx.req.param('attachment_id') ?? '', 'attachment_id');
+    const filename = ctx.req.param('filename') ?? '';
     const authUser = ctx.get('user');
 
     const media = await attachmentService.resolveReadableAttachment({
@@ -228,5 +228,8 @@ export function AttachmentController(app: Hono<AppEnv>, deps: AttachmentControll
 
     const { stream } = await media.openStream();
     return new Response(stream, { status: HttpStatus.OK, headers: baseHeaders });
-  });
+  };
+
+  app.on(['GET', 'HEAD'], '/media/files/:channel_id/:attachment_id/:filename{.+}', handleReadAttachment);
+  app.on(['GET', 'HEAD'], '/channels/:channel_id/attachments/:attachment_id/:filename{.+}', handleReadAttachment);
 }

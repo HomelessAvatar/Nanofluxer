@@ -532,6 +532,184 @@ export class LiveKitService {
     return existing;
   }
 
+  /** Returns an active guild voice state for @me or target user. */
+  getGuildVoiceState(actorId: string, guildId: string, targetUserIdParam: string): Record<string, unknown> {
+    const guild = this.db.sqlite.query('SELECT id FROM guilds WHERE id = ?').get(guildId);
+    if (!guild) {
+      throw new NotFoundError({ code: APIErrorCodes.UNKNOWN_GUILD, message: 'Unknown guild' });
+    }
+    if (!this.getGuildMember(guildId, actorId)) {
+      throw new MissingAccessError();
+    }
+    const targetUserId = targetUserIdParam === '@me' ? actorId : targetUserIdParam;
+    const state = this.store.getUserVoiceState(targetUserId);
+    if (!state || state.guildId !== guildId) {
+      throw new NotFoundError({ message: 'Voice state not found' });
+    }
+    return {
+      guild_id: state.guildId,
+      channel_id: state.channelId,
+      user_id: state.userId,
+      session_id: state.sessionId,
+      connection_id: this.connectionIdsByUser.get(state.userId) ?? null,
+      mute: state.mute,
+      deaf: state.deaf,
+      self_mute: state.selfMute,
+      self_deaf: state.selfDeaf,
+      suppress: state.suppress,
+      self_video: state.selfVideo,
+      self_stream: state.selfStream,
+    };
+  }
+
+  /** Creates a live stage instance for a guild channel. */
+  createStageInstance(
+    actorId: string,
+    input: {
+      channel_id: string;
+      topic: string;
+      privacy_level?: number;
+      guild_scheduled_event_id?: string | null;
+    },
+  ): Record<string, unknown> {
+    const channel = this.db.sqlite
+      .query('SELECT id, guild_id FROM channels WHERE id = ?')
+      .get(input.channel_id) as { id: string; guild_id: string | null } | null;
+    if (!channel || !channel.guild_id) {
+      throw new NotFoundError({ code: APIErrorCodes.UNKNOWN_CHANNEL, message: 'Unknown guild channel' });
+    }
+    const perms = computeChannelPermissions(this.db, channel.guild_id, channel.id, actorId);
+    if (
+      !hasPermission(perms, PermissionBits.MANAGE_CHANNELS) &&
+      !hasPermission(perms, PermissionBits.MUTE_MEMBERS) &&
+      !hasPermission(perms, PermissionBits.MOVE_MEMBERS)
+    ) {
+      throw new MissingPermissionsError();
+    }
+
+    const id = this.snowflakes.generateString();
+    const privacyLevel = input.privacy_level ?? 2;
+    this.db.writeTransaction(() => {
+      this.db.sqlite
+        .query(
+          `INSERT INTO stage_instances (id, guild_id, channel_id, topic, privacy_level, discoverable_disabled, guild_scheduled_event_id)
+           VALUES (?, ?, ?, ?, ?, 0, ?)
+           ON CONFLICT(channel_id) DO UPDATE SET topic = excluded.topic, privacy_level = excluded.privacy_level`,
+        )
+        .run(id, channel.guild_id, channel.id, input.topic, privacyLevel, input.guild_scheduled_event_id ?? null);
+    });
+
+    const row = this.db.sqlite
+      .query('SELECT * FROM stage_instances WHERE channel_id = ?')
+      .get(channel.id) as {
+      id: string;
+      guild_id: string;
+      channel_id: string;
+      topic: string;
+      privacy_level: number;
+      discoverable_disabled: number;
+      guild_scheduled_event_id: string | null;
+    };
+    const payload = {
+      id: row.id,
+      guild_id: row.guild_id,
+      channel_id: row.channel_id,
+      topic: row.topic,
+      privacy_level: row.privacy_level,
+      discoverable_disabled: Boolean(row.discoverable_disabled),
+      guild_scheduled_event_id: row.guild_scheduled_event_id,
+    };
+    this.bus?.emit('STAGE_INSTANCE_CREATE', payload);
+    return payload;
+  }
+
+  getStageInstance(actorId: string, channelId: string): Record<string, unknown> {
+    const row = this.db.sqlite
+      .query('SELECT * FROM stage_instances WHERE channel_id = ?')
+      .get(channelId) as {
+      id: string;
+      guild_id: string;
+      channel_id: string;
+      topic: string;
+      privacy_level: number;
+      discoverable_disabled: number;
+      guild_scheduled_event_id: string | null;
+    } | null;
+    if (!row) {
+      throw new NotFoundError({ message: 'Unknown stage instance' });
+    }
+    const perms = computeChannelPermissions(this.db, row.guild_id, row.channel_id, actorId);
+    if (!hasPermission(perms, PermissionBits.VIEW_CHANNEL)) {
+      throw new MissingAccessError();
+    }
+    return {
+      id: row.id,
+      guild_id: row.guild_id,
+      channel_id: row.channel_id,
+      topic: row.topic,
+      privacy_level: row.privacy_level,
+      discoverable_disabled: Boolean(row.discoverable_disabled),
+      guild_scheduled_event_id: row.guild_scheduled_event_id,
+    };
+  }
+
+  updateStageInstance(
+    actorId: string,
+    channelId: string,
+    input: { topic?: string; privacy_level?: number },
+  ): Record<string, unknown> {
+    const existing = this.getStageInstance(actorId, channelId) as {
+      id: string;
+      guild_id: string;
+      channel_id: string;
+      topic: string;
+      privacy_level: number;
+      discoverable_disabled: boolean;
+      guild_scheduled_event_id: string | null;
+    };
+    const perms = computeChannelPermissions(this.db, existing.guild_id, channelId, actorId);
+    if (
+      !hasPermission(perms, PermissionBits.MANAGE_CHANNELS) &&
+      !hasPermission(perms, PermissionBits.MUTE_MEMBERS)
+    ) {
+      throw new MissingPermissionsError();
+    }
+    const nextTopic = input.topic ?? existing.topic;
+    const nextPrivacy = input.privacy_level ?? existing.privacy_level;
+    this.db.sqlite
+      .query('UPDATE stage_instances SET topic = ?, privacy_level = ? WHERE channel_id = ?')
+      .run(nextTopic, nextPrivacy, channelId);
+    const updated = { ...existing, topic: nextTopic, privacy_level: nextPrivacy };
+    this.bus?.emit('STAGE_INSTANCE_UPDATE', updated);
+    return updated;
+  }
+
+  deleteStageInstance(actorId: string, channelId: string, disconnectAll = false): void {
+    const existing = this.getStageInstance(actorId, channelId) as {
+      id: string;
+      guild_id: string;
+      channel_id: string;
+    };
+    const perms = computeChannelPermissions(this.db, existing.guild_id, channelId, actorId);
+    if (
+      !hasPermission(perms, PermissionBits.MANAGE_CHANNELS) &&
+      !hasPermission(perms, PermissionBits.MUTE_MEMBERS)
+    ) {
+      throw new MissingPermissionsError();
+    }
+    this.db.sqlite.query('DELETE FROM stage_instances WHERE channel_id = ?').run(channelId);
+    if (disconnectAll) {
+      for (const state of this.store.getChannelVoiceStates(channelId)) {
+        this.cleanupUserVoiceState(state.userId);
+      }
+    }
+    this.bus?.emit('STAGE_INSTANCE_DELETE', {
+      id: existing.id,
+      guild_id: existing.guild_id,
+      channel_id: existing.channel_id,
+    });
+  }
+
   /** Updates a guild member's voice state (server mute/deaf/move or self-suppress) and broadcasts VOICE_STATE_UPDATE. */
   updateGuildVoiceState(
     actorId: string,
@@ -735,6 +913,17 @@ export class LiveKitService {
     }
 
     this.emitCallEvent('CALL_UPDATE', call);
+  }
+
+  /** Ends an active DM/Group DM call, disconnects participants, and emits CALL_DELETE. */
+  endCall(userId: string, channelId: string): void {
+    this.requireCallChannel(userId, channelId);
+    for (const state of this.store.getChannelVoiceStates(channelId)) {
+      this.cleanupUserVoiceState(state.userId);
+    }
+    if (this.activeCalls.delete(channelId)) {
+      this.bus?.emit('CALL_DELETE', { channel_id: channelId });
+    }
   }
 
   /** Lists available RTC regions for a channel after verifying channel access. */

@@ -6,39 +6,40 @@ Summary of implemented capabilities in Nanofluxer and what is intentionally out 
 
 ### Discovery & Instance Management
 - `/.well-known/fluxer` and `/v1/.well-known/fluxer` discovery with branding, limits (including 4K 120fps screen share), SSO status, and direct VAPID push config.
-- `/_health` health check and embedded `/brand/*` assets.
+- `/_health` health check, `/ip` geolocation compatibility stub, `/openapi.json` schema descriptor, and embedded `/brand/*` assets.
 - Runtime instance settings persisted in `instance_config`.
 
 ### Authentication, SSO & Security
 - Local email + password registration/login (`argon2id` hashing) with `open`, `invite_only`, and `sso_only` registration modes.
-- Sliding 30-day session tokens, `GET /auth/sessions` (and `/users/@me/sessions`), `POST /auth/sessions/logout`, and `READY.auth_session_id_hash` for Linked Devices management.
+- Sliding 30-day session tokens, `GET /auth/sessions` (and `/users/@me/sessions`), `POST /auth/sessions/logout`, `READY.auth_session_id_hash`, `SESSIONS_REPLACE`, and `AUTH_SESSION_CHANGE` for Linked Devices management.
 - OIDC SSO (PKCE S256, JWKS verification, auto-registration, verified-email linking, account link/unlink with `sso` + `sso_identity:oidc` user traits and `USER_UPDATE` dispatch).
-- TOTP MFA, backup codes, WebAuthn/Passkey credentials (`POST` and `PUT /users/@me/mfa/webauthn/two-factor`), sudo email codes, and authorized IP management.
-- Email verification, password change, and email change flows via `smtp`, `resend`, or `none` drivers.
+- Desktop Handoff (`/auth/handoff/*`) and Passkey Bridge (`/auth/passkey-bridge/*`, `/users/@me/passkey-bridge/*`).
+- TOTP MFA login ticket completion (`/auth/login/mfa/totp`), WebAuthn/Passkey authentication (`/auth/webauthn/*`, `/auth/login/mfa/webauthn/*`, `/users/@me/sudo/webauthn/*`), backup codes challenge/regenerate, sudo MFA methods, and authorized IP management.
+- Email verification, password change, and step-by-step email change flows via `smtp`, `resend`, or `none` drivers.
 
 ### Guilds, Channels, Roles & Permissions
 - Full bitfield permission engine (`@everyone`, role hierarchy, category/channel overwrites, thread inheritance).
-- Guild CRUD, ownership transfer, guild deletion, vanity URLs, discovery settings, and invites.
-- Text, voice, category, announcement, forum, media, public/private thread, 1:1 DM, and Group DM channels.
-- Channel reordering and moving across categories (`PATCH /guilds/:guild_id/channels`), role reordering (`PATCH /guilds/:guild_id/roles`), and role hoist positions (`PATCH` / `DELETE /guilds/:guild_id/roles/hoist-positions`).
+- Guild CRUD, ownership transfer, guild deletion, vanity URLs, discovery settings, guild visits (`/users/@me/guild-visits*`), and invites (`INVITE_CREATE`, `INVITE_DELETE`).
+- Text, voice, stage, category, announcement, forum, media, public/private thread, 1:1 DM, and Group DM channels (`CHANNEL_RECIPIENT_ADD`, `CHANNEL_RECIPIENT_REMOVE`, `CHANNEL_UPDATE_BULK`).
+- Channel reordering and moving across categories (`PATCH /guilds/:guild_id/channels`), role reordering (`PATCH /guilds/:guild_id/roles`), role hoist positions (`PATCH` / `DELETE /guilds/:guild_id/roles/hoist-positions`), and self-assignable role sections (`PUT /guilds/:guild_id/self-assignable-roles`, `PUT`/`DELETE /guilds/:guild_id/members/@me/roles/:role_id`).
 - Forum tags, `GET`/`POST /channels/:channel_id/post-data`, `GET`/`PATCH /channels/:channel_id/slowmode`, and `POST /guilds/:guild_id/members-search` (Fluxer flat member schema with `role_ids`, Unix-second `joined_at`, `supplemental`, and `total_result_count`).
 
-### Messaging, Search & Media
-- Message CRUD, replies, embeds, bulk fetch (`POST /channels/messages/bulk`), bulk delete, purge, crosspost routes, pins, reactions, read-state acks, and typing indicators.
-- Streaming attachment uploads (`PUT /media/upload/:id`), presign/complete/abort, single attachment removal (`DELETE /channels/:channel_id/messages/:message_id/attachments/:attachment_id`), HMAC URL refresh, and range-capable serving with disk cleanup on delete.
+### Messaging, Polls, Search & Media
+- Message CRUD, replies, embeds, polls (`PUT .../answers/@me`, `GET .../answers/:answer_id`, `POST .../expire`, `MESSAGE_POLL_VOTE_ADD`, `MESSAGE_POLL_VOTE_REMOVE`), bulk fetch (`POST /channels/messages/bulk`), bulk delete, `@me/messages/delete`, purge, crosspost routes, pins (`CHANNEL_PINS_ACK`), reactions, read-state acks, and typing indicators.
+- Streaming attachment uploads (`PUT /media/upload/:id`), presign/complete/abort, single attachment removal (`DELETE /channels/:channel_id/messages/:message_id/attachments/:attachment_id`), attachment read aliases (`/channels/:channel_id/attachments/:attachment_id/:filename`), HMAC URL refresh, and range-capable serving with disk cleanup on delete.
 - SQLite FTS5 full-text message search (`GET /guilds/:guild_id/messages/search`, `GET /channels/:channel_id/messages/search`).
 
-### Real-Time Gateway & Voice
-- WebSocket Gateway v1 (`/gateway`) with `zstd-stream` compression, `HELLO`, `HEARTBEAT`, `IDENTIFY`, `READY`, `RESUME`, `PRESENCE_UPDATE`, `LAZY_REQUEST`, and `VOICE_STATE_UPDATE`.
-- LiveKit SFU integration with HS256 JWT minting, 4K 120fps screen share and camera grants, stream preview upload/get/delete, DM calls (`CALL_RING`, `CALL_UPDATE`, `stop-ringing`), server mute/deaf/move (`PATCH /guilds/:guild_id/voice-states/:user_id`), LiveKit webhook verification, and abrupt disconnect eviction.
+### Real-Time Gateway, Stage & Voice
+- WebSocket Gateway v1 (`/gateway`) with `zstd-stream` compression, `HELLO`, `HEARTBEAT`, `IDENTIFY`, `READY`, `RESUME`, `PRESENCE_UPDATE`, `LAZY_REQUEST`, `VOICE_STATE_UPDATE`, and `GUILD_AUDIT_LOG_ENTRY_CREATE` / bulk/poll/stage/session/favorite dispatches.
+- LiveKit SFU integration with HS256 JWT minting, 4K 120fps screen share and camera grants, stream preview upload/get/delete, stage instances (`/stage-instances*`, `STAGE_INSTANCE_CREATE/UPDATE/DELETE`), DM calls (`CALL_RING`, `CALL_UPDATE`, `POST /channels/:channel_id/call/end`, `stop-ringing`), guild voice state queries/updates (`/guilds/:guild_id/voice-states/@me`, `/:user_id`), LiveKit webhook verification, and abrupt disconnect eviction.
 
-### Push Notifications
+### Push Notifications & Mobile Devices
 - Direct VAPID Web Push (RFC 8291 `aes128gcm`), 2713-byte payload limit enforcement, `410` auto-cleanup, `TTL: 0` for `CALL_RING`.
-- UnifiedPush/ntfy support and optional direct FCM/APNs drivers.
+- UnifiedPush/ntfy support, optional direct FCM/APNs drivers, and persistent mobile device registration (`GET`/`POST /users/@me/mobile-devices`, `/unregister`, `DELETE /:device_id`).
 
 ### Social, Ecosystem & Moderation
-- Relationships (friends, requests, blocks), pinned DMs, saved messages, mentions, notes, user settings, default guild settings, data harvest export.
-- Guild emojis & stickers (including clone/metadata/source), webhooks, OAuth2 bot applications (`GET /oauth2/applications`, `/oauth2/applications/@me`, `/users/@me/applications`), favorite memes, entrance sounds (`GET`/`POST`/`PATCH`/`DELETE`), and user reports (`POST /reports`).
+- Relationships (friends, requests, bulk-ignore, blocks), pinned DMs (`USER_PINNED_DMS_UPDATE`), saved messages, unified favorites (`/users/@me/favorites*` including search, boot, state, bulk-delete, file upload/restore), mentions, notes list/get, user settings, default guild settings, data harvest export + signed downloads (`/signed-downloads/:filename`).
+- Guild emojis & stickers (including bulk, clone, metadata, `GUILD_EMOJIS_UPDATE`, `GUILD_STICKERS_UPDATE`), webhooks (including token CRUD, webhook message GET/PATCH/DELETE, GitHub/Slack/Instatus/LibreDesk execution, `WEBHOOKS_UPDATE`), OAuth2 provider (`GET /applications/@me`, `/oauth2/authorize*`, `/oauth2/token*`, `/oauth2/introspect`, `/oauth2/userinfo`, `/oauth2/@me*`), connections CRUD/verify, favorite memes, Klipy/Tenor GIF compatibility stubs, entrance sounds (`ENTRANCE_SOUND_PLAY`), user reports (`POST /reports`), and multi-step report flows (`/reports/flows/:target_type`, `/submissions`).
 - Bans (with message purge), kicks, and filterable audit logs (`X-Audit-Log-Reason`).
 
 ### Admin Web Console & CLI
@@ -47,7 +48,7 @@ Summary of implemented capabilities in Nanofluxer and what is intentionally out 
 
 ## Out of Scope / Not Implemented
 
-- Stripe billing, Premium subscriptions, Visionary tiers, and gift links.
-- Stage channel instances (`/stage-instances`).
-- Structured multi-step report flows (`/reports/flows/*`) and account recovery kits (`/users/@me/recovery-kit`).
-- External third-party social OAuth providers (Spotify, YouTube, Bluesky, etc.).
+- Stripe billing, Operator Pass, donations, Premium subscriptions, and gift links.
+- SaaS email webhooks (Sweego, SendGrid), legacy hosted migration/recovery kits, and Play Integrity / App Attest / EU DSA compliance flows.
+- ActivityPub federation and external third-party social OAuth providers (Bluesky, Spotify, YouTube, etc.).
+- Internal RPC / multi-node voice cluster coordinator endpoints (`/internal/rpc/*`, `/voice/join*`, `/voice/node`).

@@ -90,8 +90,70 @@ export interface MessageRow {
   referenced_message_id: string | null;
   message_reference_json: string | null;
   thread_id: string | null;
+  poll_json?: string | null;
   edited_timestamp: string | null;
   created_at: string;
+}
+
+export interface PollMediaEmoji {
+  id: string | null;
+  name: string;
+  animated?: boolean;
+}
+
+export interface PollAnswerCreateInput {
+  answer_id?: number;
+  poll_media: {
+    text: string;
+    emoji?: { id?: string | null; name?: string | null; animated?: boolean | null } | null;
+  };
+}
+
+export interface PollCreateInput {
+  question: { text: string; emoji?: null };
+  answers: PollAnswerCreateInput[];
+  duration?: number;
+  allow_multiselect?: boolean;
+  anonymous_voting?: boolean;
+  results_visibility?: 0 | 1 | 2;
+  layout_type?: number;
+}
+
+export interface StoredPollData {
+  question: { text: string };
+  answers: Array<{
+    answer_id: number;
+    poll_media: {
+      text: string;
+      emoji?: PollMediaEmoji;
+    };
+  }>;
+  expiry: string;
+  allow_multiselect: boolean;
+  anonymous_voting: boolean;
+  moderators_see_votes: boolean;
+  results_visibility: 0 | 1 | 2;
+  layout_type: number;
+  finalized?: boolean;
+}
+
+export interface SerializedPollResults {
+  is_finalized: boolean;
+  total_votes: number;
+  answer_counts?: Array<{ id: number; count: number; me_voted?: boolean }>;
+  me_answer_ids?: number[];
+}
+
+export interface SerializedPoll {
+  question: { text: string };
+  answers: StoredPollData['answers'];
+  expiry: string;
+  allow_multiselect: boolean;
+  anonymous_voting: boolean;
+  moderators_see_votes: boolean;
+  results_visibility: 0 | 1 | 2;
+  layout_type: number;
+  results: SerializedPollResults;
 }
 
 interface UserRow {
@@ -145,6 +207,7 @@ export interface SendMessageInput {
   attachments?: SendAttachmentInput[];
   message_reference?: MessageReferenceInput | null;
   allowed_mentions?: AllowedMentionsInput | null;
+  poll?: PollCreateInput | null;
   flags?: number;
   nonce?: string | null;
   tts?: boolean;
@@ -187,6 +250,7 @@ export interface SerializedMessage {
   embeds: unknown[];
   attachments: SerializedAttachment[];
   reactions: ReactionSummary[];
+  poll?: SerializedPoll;
   message_reference?: {
     channel_id: string;
     message_id: string;
@@ -375,6 +439,69 @@ export function loadAttachmentsMap(
   return result;
 }
 
+function buildStoredPoll(input: PollCreateInput): StoredPollData {
+  const durationHours = Math.max(1, Math.min(768, Math.trunc(input.duration ?? 24)));
+  const anonymous = Boolean(input.anonymous_voting);
+  const resultsVisibility = input.results_visibility ?? (anonymous ? 2 : 0);
+  return {
+    question: { text: input.question.text },
+    answers: input.answers.map((ans, idx) => {
+      const emojiInput = ans.poll_media.emoji;
+      const emojiName = typeof emojiInput?.name === 'string' && emojiInput.name.length > 0 ? emojiInput.name : undefined;
+      return {
+        answer_id: idx + 1,
+        poll_media: {
+          text: ans.poll_media.text,
+          ...(emojiName
+            ? {
+                emoji: {
+                  id: emojiInput?.id ?? null,
+                  name: emojiName,
+                  ...(emojiInput?.animated ? { animated: true } : {}),
+                },
+              }
+            : {}),
+        },
+      };
+    }),
+    expiry: new Date(Date.now() + durationHours * 3_600_000).toISOString(),
+    allow_multiselect: Boolean(input.allow_multiselect),
+    anonymous_voting: anonymous,
+    moderators_see_votes: false,
+    results_visibility: resultsVisibility,
+    layout_type: input.layout_type ?? 1,
+    finalized: false,
+  };
+}
+
+function loadPollVotesMap(
+  db: AppDatabase,
+  messageIds: string[],
+  viewerUserId?: string,
+): Map<string, { counts: Map<number, number>; total: number; viewerAnswers: Set<number> }> {
+  const result = new Map<string, { counts: Map<number, number>; total: number; viewerAnswers: Set<number> }>();
+  const unique = [...new Set(messageIds)];
+  if (unique.length === 0) return result;
+  const placeholders = unique.map(() => '?').join(', ');
+  const rows = db.sqlite
+    .query(`SELECT message_id, answer_id, user_id FROM poll_votes WHERE message_id IN (${placeholders})`)
+    .all(...unique) as Array<{ message_id: string; answer_id: number; user_id: string }>;
+
+  for (const row of rows) {
+    let entry = result.get(row.message_id);
+    if (!entry) {
+      entry = { counts: new Map<number, number>(), total: 0, viewerAnswers: new Set<number>() };
+      result.set(row.message_id, entry);
+    }
+    entry.counts.set(row.answer_id, (entry.counts.get(row.answer_id) ?? 0) + 1);
+    entry.total += 1;
+    if (viewerUserId && row.user_id === viewerUserId) {
+      entry.viewerAnswers.add(row.answer_id);
+    }
+  }
+  return result;
+}
+
 /** Batch-serializes message rows including authors, mentions, attachments, reactions, and optional referenced messages. */
 export function serializeMessageRows(
   db: AppDatabase,
@@ -414,9 +541,11 @@ export function serializeMessageRows(
   }
 
   const allMessageIds = allRows.map((r) => r.id);
+  const pollMessageIds = allRows.filter((r) => Boolean(r.poll_json)).map((r) => r.id);
   const userMap = loadPartialUsersMap(db, userIds);
   const reactionsMap = loadReactionsMap(db, allMessageIds, options.viewerUserId);
   const attachmentsMap = loadAttachmentsMap(db, allMessageIds, options.formatAttachmentUrl);
+  const pollVotesMap = loadPollVotesMap(db, pollMessageIds, options.viewerUserId);
 
   const toBase = (row: MessageRow): Omit<SerializedMessage, 'referenced_message'> => {
     const mentionIds = safeJsonParse<string[]>(row.mentions_json, []);
@@ -429,6 +558,55 @@ export function serializeMessageRows(
       guild_id: string | null;
       type: number;
     } | null>(row.message_reference_json, null);
+
+    const storedPoll = safeJsonParse<StoredPollData | null>(row.poll_json, null);
+    let serializedPoll: SerializedPoll | undefined;
+    if (storedPoll) {
+      const voteInfo = pollVotesMap.get(row.id) ?? {
+        counts: new Map<number, number>(),
+        total: 0,
+        viewerAnswers: new Set<number>(),
+      };
+      const viewerAnswerIds = Array.from(voteInfo.viewerAnswers).sort((a, b) => a - b);
+      const isFinalized = Boolean(storedPoll.finalized) || Date.parse(storedPoll.expiry) <= Date.now();
+      const hideCounts =
+        (storedPoll.results_visibility === 2 && !isFinalized) ||
+        (storedPoll.results_visibility === 1 && !isFinalized && viewerAnswerIds.length === 0);
+
+      const results: SerializedPollResults = hideCounts
+        ? {
+            is_finalized: isFinalized,
+            total_votes: voteInfo.total,
+            ...(options.viewerUserId && viewerAnswerIds.length > 0 ? { me_answer_ids: viewerAnswerIds } : {}),
+          }
+        : {
+            is_finalized: isFinalized,
+            total_votes: voteInfo.total,
+            answer_counts: storedPoll.answers
+              .map((ans) => ({
+                id: ans.answer_id,
+                count: voteInfo.counts.get(ans.answer_id) ?? 0,
+              }))
+              .filter((item) => item.count > 0)
+              .map((item) =>
+                options.viewerUserId
+                  ? { ...item, me_voted: voteInfo.viewerAnswers.has(item.id) }
+                  : item,
+              ),
+          };
+
+      serializedPoll = {
+        question: storedPoll.question,
+        answers: storedPoll.answers,
+        expiry: storedPoll.expiry,
+        allow_multiselect: storedPoll.allow_multiselect,
+        anonymous_voting: storedPoll.anonymous_voting,
+        moderators_see_votes: storedPoll.moderators_see_votes,
+        results_visibility: storedPoll.results_visibility,
+        layout_type: storedPoll.layout_type,
+        results,
+      };
+    }
 
     return {
       id: row.id,
@@ -447,6 +625,7 @@ export function serializeMessageRows(
       embeds: safeJsonParse<unknown[]>(row.embeds_json, []),
       attachments: attachmentsMap.get(row.id) ?? [],
       reactions: reactionsMap.get(row.id) ?? [],
+      ...(serializedPoll ? { poll: serializedPoll } : {}),
       ...(parsedRef ? { message_reference: parsedRef } : {}),
       timestamp: toIsoTimestamp(row.created_at),
       edited_timestamp: row.edited_timestamp ? toIsoTimestamp(row.edited_timestamp) : null,
@@ -788,7 +967,7 @@ export class MessageService {
       }
     }
 
-    if (!trimmedContent && embeds.length === 0 && attachmentInputs.length === 0) {
+    if (!trimmedContent && embeds.length === 0 && attachmentInputs.length === 0 && !input.poll) {
       throw new BadRequestError({
         code: APIErrorCodes.CANNOT_SEND_EMPTY_MESSAGE,
         message: 'Cannot send an empty message',
@@ -843,6 +1022,7 @@ export class MessageService {
 
     const messageId = this.snowflakes.generateString();
     const nowIso = new Date().toISOString();
+    const pollJson = input.poll ? JSON.stringify(buildStoredPoll(input.poll)) : null;
 
     this.db.writeTransaction(() => {
       this.db.sqlite
@@ -850,8 +1030,8 @@ export class MessageService {
           `INSERT INTO messages (
             id, channel_id, guild_id, author_id, type, content, flags, tts,
             mention_everyone, mentions_json, mention_roles_json, embeds_json,
-            referenced_message_id, message_reference_json, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            referenced_message_id, message_reference_json, poll_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           messageId,
@@ -868,6 +1048,7 @@ export class MessageService {
           JSON.stringify(embeds),
           referencedMessageId,
           messageReferenceJson,
+          pollJson,
           nowIso,
         );
 
@@ -1795,5 +1976,170 @@ export class MessageService {
       flags: row.flags,
       last_pin_timestamp: row.last_pin_timestamp ? toIsoTimestamp(row.last_pin_timestamp) : null,
     }));
+  }
+
+  /** Replaces the authenticated user's selected answer IDs on an active poll message. */
+  updatePollVotes(userId: string, channelId: string, messageId: string, rawAnswerIds: number[]): void {
+    const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
+    assertNotTimedOut(access);
+    assertThreadMutable(access);
+
+    const row = this.getMessageRowOrThrow(channelId, messageId);
+    const poll = safeJsonParse<StoredPollData | null>(row.poll_json, null);
+    if (!poll) {
+      throw new NotFoundError({ message: 'Poll not found' });
+    }
+    if (poll.finalized || Date.parse(poll.expiry) <= Date.now()) {
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_REQUEST,
+        message: 'Poll has ended',
+      });
+    }
+
+    const answerIds = [...new Set(rawAnswerIds.map((id) => Math.trunc(id)))];
+    if (!poll.allow_multiselect && answerIds.length > 1) {
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_FORM_BODY,
+        message: 'Poll does not allow selecting multiple answers',
+      });
+    }
+
+    const validAnswerIds = new Set(poll.answers.map((a) => a.answer_id));
+    for (const answerId of answerIds) {
+      if (!validAnswerIds.has(answerId)) {
+        throw new BadRequestError({
+          code: APIErrorCodes.INVALID_FORM_BODY,
+          message: `Invalid poll answer ID: ${answerId}`,
+        });
+      }
+    }
+
+    const existingRows = this.db.sqlite
+      .query('SELECT answer_id FROM poll_votes WHERE message_id = ? AND user_id = ?')
+      .all(messageId, userId) as Array<{ answer_id: number }>;
+    const existingSet = new Set(existingRows.map((r) => r.answer_id));
+    const nextSet = new Set(answerIds);
+
+    const added = answerIds.filter((id) => !existingSet.has(id));
+    const removed = [...existingSet].filter((id) => !nextSet.has(id));
+
+    if (added.length === 0 && removed.length === 0) return;
+
+    this.db.writeTransaction(() => {
+      for (const answerId of removed) {
+        this.db.sqlite
+          .query('DELETE FROM poll_votes WHERE message_id = ? AND answer_id = ? AND user_id = ?')
+          .run(messageId, answerId, userId);
+      }
+      for (const answerId of added) {
+        this.db.sqlite
+          .query('INSERT OR IGNORE INTO poll_votes (message_id, answer_id, user_id) VALUES (?, ?, ?)')
+          .run(messageId, answerId, userId);
+      }
+    });
+
+    for (const answerId of removed) {
+      this.bus?.emit('MESSAGE_POLL_VOTE_REMOVE', {
+        user_id: userId,
+        channel_id: channelId,
+        message_id: messageId,
+        guild_id: access.channel.guild_id,
+        answer_id: answerId,
+      });
+    }
+    for (const answerId of added) {
+      this.bus?.emit('MESSAGE_POLL_VOTE_ADD', {
+        user_id: userId,
+        channel_id: channelId,
+        message_id: messageId,
+        guild_id: access.channel.guild_id,
+        answer_id: answerId,
+      });
+    }
+  }
+
+  /** Lists partial user objects for voters on a non-anonymous poll answer. */
+  listPollAnswerVoters(
+    userId: string,
+    channelId: string,
+    messageId: string,
+    answerId: number,
+    query: { limit?: number; after?: string } = {},
+  ): { users: UserPartialResponse[] } {
+    const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
+    this.assertCanReadHistory(access);
+
+    const row = this.getMessageRowOrThrow(channelId, messageId);
+    const poll = safeJsonParse<StoredPollData | null>(row.poll_json, null);
+    if (!poll) {
+      throw new NotFoundError({ message: 'Poll not found' });
+    }
+    if (!poll.answers.some((a) => a.answer_id === answerId)) {
+      throw new NotFoundError({ message: 'Poll answer not found' });
+    }
+    if (poll.anonymous_voting) {
+      return { users: [] };
+    }
+
+    const limit = Math.max(1, Math.min(MAX_REACTION_USERS_LIMIT, Math.trunc(query.limit ?? DEFAULT_REACTION_USERS_LIMIT)));
+    const voteRows = query.after
+      ? (this.db.sqlite
+          .query(
+            `SELECT user_id FROM poll_votes
+             WHERE message_id = ? AND answer_id = ? AND (LENGTH(user_id) > LENGTH(?) OR (LENGTH(user_id) = LENGTH(?) AND user_id > ?))
+             ORDER BY LENGTH(user_id) ASC, user_id ASC
+             LIMIT ?`,
+          )
+          .all(messageId, answerId, query.after, query.after, query.after, limit) as Array<{ user_id: string }>)
+      : (this.db.sqlite
+          .query(
+            `SELECT user_id FROM poll_votes
+             WHERE message_id = ? AND answer_id = ?
+             ORDER BY LENGTH(user_id) ASC, user_id ASC
+             LIMIT ?`,
+          )
+          .all(messageId, answerId, limit) as Array<{ user_id: string }>);
+
+    const ids = voteRows.map((v) => v.user_id);
+    const userMap = loadPartialUsersMap(this.db, ids);
+    const users = ids.map((id) => userMap.get(id)).filter((u): u is UserPartialResponse => Boolean(u));
+    return { users };
+  }
+
+  /** Ends a poll early and dispatches MESSAGE_UPDATE with finalized results. */
+  expirePoll(userId: string, channelId: string, messageId: string): SerializedMessage {
+    const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
+    assertThreadMutable(access);
+
+    const row = this.getMessageRowOrThrow(channelId, messageId);
+    const poll = safeJsonParse<StoredPollData | null>(row.poll_json, null);
+    if (!poll) {
+      throw new NotFoundError({ message: 'Poll not found' });
+    }
+
+    const isModerator =
+      access.isGuild && (access.isOwner || hasPermission(access.permissions, PermissionBits.MANAGE_MESSAGES));
+    if (row.author_id !== userId && !isModerator) {
+      throw new MissingPermissionsError();
+    }
+
+    if (!poll.finalized) {
+      poll.finalized = true;
+      poll.expiry = new Date().toISOString();
+      this.db.sqlite.query('UPDATE messages SET poll_json = ? WHERE id = ?').run(JSON.stringify(poll), messageId);
+    }
+
+    const updatedRow = this.getMessageRowOrThrow(channelId, messageId);
+    const serialized = this.serializeSingle(updatedRow, userId);
+    this.bus?.emit('MESSAGE_UPDATE', {
+      ...serialized,
+      guild_id: access.channel.guild_id,
+    } as unknown as {
+      id: string;
+      channel_id: string;
+      guild_id: string | null;
+      [key: string]: unknown;
+    });
+    return serialized;
   }
 }

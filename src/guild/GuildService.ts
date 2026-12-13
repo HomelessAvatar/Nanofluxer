@@ -71,7 +71,7 @@ export interface GuildServiceDeps {
   store?: EphemeralStore;
 }
 
-interface GuildRow {
+export interface GuildRow {
   id: string;
   name: string;
   icon_hash: string | null;
@@ -615,7 +615,7 @@ export class GuildService {
       .map((ch) => this.serializeChannel(ch, userId));
   }
 
-  private serializeGuild(
+  serializeGuild(
     guild: GuildRow,
     userId: string,
     options: { includeDetails?: boolean } = {},
@@ -642,6 +642,7 @@ export class GuildService {
       nsfw: false,
       nsfw_level: 0,
       features: safeJsonParse<string[]>(guild.features_json, []),
+      self_assignable_role_sections: this.getSelfAssignableRoleSections(guild.id),
       permissions,
     };
 
@@ -1260,6 +1261,12 @@ export class GuildService {
     for (const updated of updatedRoles) {
       this.bus?.emit('GUILD_ROLE_UPDATE', { guild_id: guildId, role: this.serializeRole(updated) });
     }
+    if (updatedRoles.length > 0) {
+      this.bus?.emit('GUILD_ROLE_UPDATE_BULK', {
+        guild_id: guildId,
+        roles: updatedRoles.map((r) => this.serializeRole(r)),
+      });
+    }
     return this.listRoles(userId, guildId);
   }
 
@@ -1585,7 +1592,14 @@ export class GuildService {
       },
       reason: auditLogReason ?? null,
     });
-    return this.serializeInvite(row, true);
+    const serialized = this.serializeInvite(row, true);
+    this.bus?.emit('INVITE_CREATE', {
+      guild_id: channel.guild_id,
+      channel_id: channel.id,
+      code,
+      ...serialized,
+    });
+    return serialized;
   }
 
   private resolveVanityInvite(code: string): { guild: GuildRow; channel: ChannelRow | null; code: string } | null {
@@ -1847,6 +1861,11 @@ export class GuildService {
       }
     }
     this.db.sqlite.query('DELETE FROM invites WHERE code = ?').run(code);
+    this.bus?.emit('INVITE_DELETE', {
+      guild_id: invite.guild_id,
+      channel_id: invite.channel_id ?? '',
+      code,
+    });
     if (invite.guild_id) {
       this.auditLog.record({
         guild_id: invite.guild_id,
@@ -2363,10 +2382,18 @@ export class GuildService {
       updatedChannelIds.push(channel.id);
     }
 
+    const updatedPayloads: Record<string, unknown>[] = [];
     for (const channelId of updatedChannelIds) {
       const updated = this.getChannelOrThrow(channelId);
       const payload = this.serializeChannel(updated, userId);
+      updatedPayloads.push(payload);
       this.emitChannelEvent('CHANNEL_UPDATE', payload);
+    }
+    if (updatedPayloads.length > 0) {
+      this.bus?.emit('CHANNEL_UPDATE_BULK', {
+        guild_id: guildId,
+        channels: updatedPayloads,
+      });
     }
   }
 
@@ -3327,6 +3354,157 @@ export class GuildService {
     return rows.map((row) => this.serializeThreadMember(row));
   }
 
+  getThreadMember(
+    userId: string,
+    threadId: string,
+    targetUserId: string,
+    options: { withMember?: boolean } = {},
+  ): Record<string, unknown> {
+    const thread = this.getChannelOrThrow(threadId);
+    if (!THREAD_CHANNEL_TYPES.has(thread.type)) {
+      throw new BadRequestError({ code: APIErrorCodes.INVALID_CHANNEL_TYPE });
+    }
+    const ctx = this.buildThreadActorContext(thread, userId);
+    assertThreadAllowed(canViewThread(ctx));
+
+    const resolvedTarget = targetUserId === '@me' ? userId : targetUserId;
+    const row = this.db.sqlite
+      .query('SELECT * FROM thread_members WHERE thread_id = ? AND user_id = ?')
+      .get(threadId, resolvedTarget) as ThreadMemberRow | null;
+    if (!row) {
+      throw new NotFoundError({ message: 'Thread member not found' });
+    }
+    const base = this.serializeThreadMember(row);
+    if (options.withMember && thread.guild_id) {
+      const gm = this.db.sqlite
+        .query('SELECT * FROM guild_members WHERE guild_id = ? AND user_id = ?')
+        .get(thread.guild_id, resolvedTarget) as GuildMemberRow | null;
+      if (gm) {
+        const userRow = this.getUserOrThrow(resolvedTarget);
+        base.member = this.serializeMember(thread.guild_id, gm, userRow);
+      }
+    }
+    return base;
+  }
+
+  private getSelfAssignableRoleSections(guildId: string): Array<Record<string, unknown>> {
+    try {
+      const row = this.db.sqlite
+        .query('SELECT sections_json FROM guild_self_assignable_roles WHERE guild_id = ?')
+        .get(guildId) as { sections_json: string } | null;
+      if (!row) return [];
+      const parsed = JSON.parse(row.sections_json);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  updateSelfAssignableRoles(
+    userId: string,
+    guildId: string,
+    sections: Array<{
+      id?: string;
+      content: string;
+      roles: Array<{ role_id: string; [key: string]: unknown }>;
+      max_roles?: number | null;
+      required_role_ids?: string[];
+    }>,
+  ): Array<Record<string, unknown>> {
+    this.assertGuildMember(guildId, userId);
+    assertPermission(this.db, guildId, null, userId, PermissionBits.MANAGE_ROLES);
+
+    const normalized = sections.map((sec) => ({
+      id: sec.id?.trim() || this.snowflakes.generateString(),
+      content: sec.content,
+      roles: sec.roles,
+      max_roles: sec.max_roles ?? null,
+      required_role_ids: sec.required_role_ids ?? [],
+    }));
+
+    this.db.writeTransaction(() => {
+      this.db.sqlite
+        .query(
+          `INSERT INTO guild_self_assignable_roles (guild_id, sections_json, updated_at)
+           VALUES (?, ?, datetime('now'))
+           ON CONFLICT(guild_id) DO UPDATE SET sections_json = excluded.sections_json, updated_at = excluded.updated_at`,
+        )
+        .run(guildId, JSON.stringify(normalized));
+    });
+
+    const guild = this.getGuildOrThrow(guildId);
+    this.bus?.emit('GUILD_UPDATE', { id: guild.id, ...this.serializeGuild(guild, userId, { includeDetails: true }) });
+    return normalized;
+  }
+
+  toggleSelfAssignableRole(userId: string, guildId: string, roleId: string, assign: boolean): void {
+    this.assertGuildMember(guildId, userId);
+    const sections = this.getSelfAssignableRoleSections(guildId) as Array<{
+      id: string;
+      roles?: Array<{ role_id?: string }>;
+      max_roles?: number | null;
+      required_role_ids?: string[];
+    }>;
+
+    const matchingSection = sections.find((sec) =>
+      Array.isArray(sec.roles) && sec.roles.some((r) => r.role_id === roleId),
+    );
+    if (!matchingSection) {
+      throw new ForbiddenError({
+        code: APIErrorCodes.MISSING_PERMISSIONS,
+        message: 'Role is not self-assignable in this guild',
+      });
+    }
+
+    const userRoleIds = new Set(
+      (
+        this.db.sqlite
+          .query('SELECT role_id FROM member_roles WHERE guild_id = ? AND user_id = ?')
+          .all(guildId, userId) as Array<{ role_id: string }>
+      ).map((r) => r.role_id),
+    );
+
+    if (assign) {
+      const reqRoles = matchingSection.required_role_ids ?? [];
+      if (reqRoles.length > 0 && !reqRoles.some((reqId) => userRoleIds.has(reqId))) {
+        throw new MissingPermissionsError('Missing required role to claim this self-assignable role');
+      }
+      if (typeof matchingSection.max_roles === 'number' && matchingSection.max_roles > 0 && !userRoleIds.has(roleId)) {
+        const sectionRoleIds = new Set((matchingSection.roles ?? []).map((r) => r.role_id).filter(Boolean));
+        let countInSection = 0;
+        for (const rId of userRoleIds) {
+          if (sectionRoleIds.has(rId)) countInSection += 1;
+        }
+        if (countInSection >= matchingSection.max_roles) {
+          throw new BadRequestError({
+            code: APIErrorCodes.BAD_REQUEST,
+            message: 'Maximum self-assignable roles reached for this section',
+          });
+        }
+      }
+      this.db.sqlite
+        .query('INSERT OR IGNORE INTO member_roles (guild_id, user_id, role_id) VALUES (?, ?, ?)')
+        .run(guildId, userId, roleId);
+    } else {
+      this.db.sqlite
+        .query('DELETE FROM member_roles WHERE guild_id = ? AND user_id = ? AND role_id = ?')
+        .run(guildId, userId, roleId);
+    }
+
+    const userRow = this.getUserOrThrow(userId);
+    const updatedMember = this.db.sqlite
+      .query('SELECT * FROM guild_members WHERE guild_id = ? AND user_id = ?')
+      .get(guildId, userId) as GuildMemberRow | null;
+    if (updatedMember) {
+      const payload = this.serializeMember(guildId, updatedMember, userRow);
+      this.bus?.emit('GUILD_MEMBER_UPDATE', { guild_id: guildId, ...payload } as {
+        guild_id: string;
+        user: Record<string, unknown>;
+        [key: string]: unknown;
+      });
+    }
+  }
+
   listGuildActiveThreads(userId: string, guildId: string): { threads: Array<Record<string, unknown>>; members: Array<Record<string, unknown>> } {
     this.assertGuildMember(guildId, userId);
     const rows = this.db.sqlite
@@ -3559,7 +3737,12 @@ export class GuildService {
     });
 
     if (added) {
+      const recipientUser = this.getUserOrThrow(recipientId);
       this.emitChannelEvent('CHANNEL_UPDATE', this.serializeChannel(added));
+      this.bus?.emit('CHANNEL_RECIPIENT_ADD', {
+        channel_id: channelId,
+        user: { ...this.toPartialUser(recipientUser) },
+      });
     }
   }
 
@@ -3602,6 +3785,15 @@ export class GuildService {
     });
 
     const stillExists = this.db.sqlite.query('SELECT * FROM channels WHERE id = ?').get(channelId) as ChannelRow | null;
+    const removedUser = this.db.sqlite
+      .query('SELECT id, username, discriminator, global_name, avatar_hash, flags, is_bot FROM users WHERE id = ?')
+      .get(recipientId) as UserRow | null;
+    if (removedUser) {
+      this.bus?.emit('CHANNEL_RECIPIENT_REMOVE', {
+        channel_id: channelId,
+        user: { ...this.toPartialUser(removedUser) },
+      });
+    }
     if (stillExists) {
       this.emitChannelEvent('CHANNEL_UPDATE', this.serializeChannel(stillExists));
     } else {
