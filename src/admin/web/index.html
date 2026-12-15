@@ -1022,6 +1022,10 @@
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
                 <span>Invites</span>
               </button>
+              <button type="button" class="nav-item" data-tab="applications">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                <span>OAuth2 Apps</span>
+              </button>
             </div>
           </div>
 
@@ -1432,6 +1436,36 @@
             </div>
           </section>
 
+          <!-- OAuth2 Applications -->
+          <section id="view-applications" class="module-view hidden">
+            <div class="panel">
+              <div class="toolbar">
+                <form id="applications-search-form" class="toolbar-filters">
+                  <div class="filter-field">
+                    <label for="applications-search-q">Search Applications</label>
+                    <input id="applications-search-q" type="text" placeholder="App name, ID, or owner..." />
+                  </div>
+                  <button type="submit" class="secondary">Search</button>
+                </form>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Application</th>
+                      <th>Owner</th>
+                      <th>Redirect URIs</th>
+                      <th>Tokens / Grants</th>
+                      <th>Created</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="applications-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+
           <!-- Reports -->
           <section id="view-reports" class="module-view hidden">
             <div class="panel">
@@ -1523,6 +1557,26 @@
                     </tr>
                   </thead>
                   <tbody id="voice-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="panel" style="margin-top: 16px;">
+              <div class="panel-header">
+                <h2 class="panel-title">Active Stage Instances</h2>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Topic</th>
+                      <th>Guild / Channel</th>
+                      <th>Privacy</th>
+                      <th>Started</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="stages-tbody"></tbody>
                 </table>
               </div>
             </div>

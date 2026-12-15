@@ -75,6 +75,54 @@ function loadNameMap(
   return map;
 }
 
+interface RawAdminReportRow {
+  id: string;
+  reporter_id: string;
+  reporter_username: string | null;
+  target_type: string;
+  target_id: string;
+  guild_id: string | null;
+  channel_id: string | null;
+  reason: string;
+  status: string;
+  resolved_by: string | null;
+  resolved_by_username: string | null;
+  resolution_note: string | null;
+  created_at: string;
+  resolved_at: string | null;
+  submission_revision_hash?: string | null;
+  submission_steps_json?: string | null;
+}
+
+function mapAdminReportRow(row: RawAdminReportRow) {
+  const { submission_revision_hash, submission_steps_json, ...base } = row;
+  let steps: unknown[] = [];
+  if (submission_steps_json) {
+    try {
+      const parsed = JSON.parse(submission_steps_json) as unknown;
+      if (Array.isArray(parsed)) steps = parsed;
+    } catch {
+      steps = [];
+    }
+  }
+  return {
+    ...base,
+    submission: submission_revision_hash
+      ? {
+          revision_hash: submission_revision_hash,
+          steps,
+        }
+      : null,
+  };
+}
+
+const REPORT_SELECT_FIELDS = `
+  r.id, r.reporter_id, u.username AS reporter_username,
+  r.target_type, r.target_id, r.guild_id, r.channel_id,
+  r.reason, r.status, r.resolved_by, ru.username AS resolved_by_username,
+  r.resolution_note, r.created_at, r.resolved_at
+`;
+
 async function tryRemoveLiveKitParticipant(
   deps: AdminControllerDeps,
   room: string,
@@ -126,8 +174,49 @@ export function registerAdminModerationRoutes(
 
   app.get('/admin/api/voice', (ctx) => {
     const states = deps.store?.getAllVoiceStates() ?? [];
+
+    let stageInstances: Array<{
+      id: string;
+      guild_id: string;
+      guild_name: string | null;
+      channel_id: string;
+      channel_name: string | null;
+      topic: string;
+      privacy_level: number;
+      discoverable_disabled: boolean;
+      created_at: string;
+    }> = [];
+    try {
+      const stageRows = db.sqlite
+        .query(
+          `SELECT s.id, s.guild_id, g.name AS guild_name, s.channel_id, c.name AS channel_name,
+                  s.topic, s.privacy_level, s.discoverable_disabled, s.created_at
+           FROM stage_instances s
+           LEFT JOIN guilds g ON g.id = s.guild_id
+           LEFT JOIN channels c ON c.id = s.channel_id
+           ORDER BY s.created_at DESC`,
+        )
+        .all() as Array<{
+        id: string;
+        guild_id: string;
+        guild_name: string | null;
+        channel_id: string;
+        channel_name: string | null;
+        topic: string;
+        privacy_level: number;
+        discoverable_disabled: number;
+        created_at: string;
+      }>;
+      stageInstances = stageRows.map((row) => ({
+        ...row,
+        discoverable_disabled: Boolean(row.discoverable_disabled),
+      }));
+    } catch {
+      // stage_instances table may not exist in standalone minimal DB harnesses.
+    }
+
     if (states.length === 0) {
-      return ctx.json({ voice_states: [] });
+      return ctx.json({ voice_states: [], stage_instances: stageInstances });
     }
 
     const usersMap = loadNameMap(
@@ -168,7 +257,7 @@ export function registerAdminModerationRoutes(
       updated_at: new Date(s.updatedAt).toISOString(),
     }));
 
-    return ctx.json({ voice_states: voiceStates });
+    return ctx.json({ voice_states: voiceStates, stage_instances: stageInstances });
   });
 
   app.patch('/admin/api/voice/users/:user_id', async (ctx) => {
@@ -259,6 +348,29 @@ export function registerAdminModerationRoutes(
       await tryRemoveLiveKitParticipant(deps, room, participantIdentity);
     }
 
+    return ctx.body(null, HttpStatus.NO_CONTENT);
+  });
+
+  app.delete('/admin/api/voice/stages/:channel_id', (ctx) => {
+    const channelId = ctx.req.param('channel_id');
+    type StageLookupRow = { id: string; guild_id: string; channel_id: string };
+    let stage: StageLookupRow | null = null;
+    try {
+      stage = db.sqlite
+        .query('SELECT id, guild_id, channel_id FROM stage_instances WHERE channel_id = ?')
+        .get(channelId) as StageLookupRow | null;
+    } catch {
+      stage = null;
+    }
+    if (!stage) {
+      throw new NotFoundError({ code: APIErrorCodes.NOT_FOUND, message: 'Stage instance not found' });
+    }
+    db.sqlite.query('DELETE FROM stage_instances WHERE channel_id = ?').run(channelId);
+    deps.bus?.emit('STAGE_INSTANCE_DELETE', {
+      id: stage.id,
+      guild_id: stage.guild_id,
+      channel_id: stage.channel_id,
+    });
     return ctx.body(null, HttpStatus.NO_CONTENT);
   });
 
@@ -439,22 +551,37 @@ export function registerAdminModerationRoutes(
     }
     params.push(parsed.data.limit, parsed.data.offset);
 
-    const rows = db.sqlite
-      .query(
-        `SELECT r.id, r.reporter_id, u.username AS reporter_username,
-                r.target_type, r.target_id, r.guild_id, r.channel_id,
-                r.reason, r.status, r.resolved_by, ru.username AS resolved_by_username,
-                r.resolution_note, r.created_at, r.resolved_at
-         FROM reports r
-         LEFT JOIN users u ON u.id = r.reporter_id
-         LEFT JOIN users ru ON ru.id = r.resolved_by
-         ${whereClause}
-         ORDER BY r.created_at DESC
-         LIMIT ? OFFSET ?`,
-      )
-      .all(...params);
+    let rows: RawAdminReportRow[];
+    try {
+      rows = db.sqlite
+        .query(
+          `SELECT ${REPORT_SELECT_FIELDS},
+                  rs.revision_hash AS submission_revision_hash,
+                  rs.steps_json AS submission_steps_json
+           FROM reports r
+           LEFT JOIN users u ON u.id = r.reporter_id
+           LEFT JOIN users ru ON ru.id = r.resolved_by
+           LEFT JOIN report_submissions rs ON rs.id = r.id
+           ${whereClause}
+           ORDER BY r.created_at DESC
+           LIMIT ? OFFSET ?`,
+        )
+        .all(...params) as RawAdminReportRow[];
+    } catch {
+      rows = db.sqlite
+        .query(
+          `SELECT ${REPORT_SELECT_FIELDS}
+           FROM reports r
+           LEFT JOIN users u ON u.id = r.reporter_id
+           LEFT JOIN users ru ON ru.id = r.resolved_by
+           ${whereClause}
+           ORDER BY r.created_at DESC
+           LIMIT ? OFFSET ?`,
+        )
+        .all(...params) as RawAdminReportRow[];
+    }
 
-    return ctx.json({ reports: rows });
+    return ctx.json({ reports: rows.map(mapAdminReportRow) });
   });
 
   app.patch('/admin/api/reports/:id', async (ctx) => {
@@ -485,20 +612,39 @@ export function registerAdminModerationRoutes(
         .run(body.status, actor.id, body.resolution_note ?? null, reportId);
     }
 
-    const updated = db.sqlite
-      .query(
-        `SELECT r.id, r.reporter_id, u.username AS reporter_username,
-                r.target_type, r.target_id, r.guild_id, r.channel_id,
-                r.reason, r.status, r.resolved_by, ru.username AS resolved_by_username,
-                r.resolution_note, r.created_at, r.resolved_at
-         FROM reports r
-         LEFT JOIN users u ON u.id = r.reporter_id
-         LEFT JOIN users ru ON ru.id = r.resolved_by
-         WHERE r.id = ?`,
-      )
-      .get(reportId) as Record<string, unknown>;
+    try {
+      db.sqlite.query('UPDATE report_submissions SET status = ? WHERE id = ?').run(body.status, reportId);
+    } catch {
+      // Ignore if report_submissions does not exist in standalone minimal DB harnesses.
+    }
 
-    return ctx.json(updated);
+    let updated: RawAdminReportRow;
+    try {
+      updated = db.sqlite
+        .query(
+          `SELECT ${REPORT_SELECT_FIELDS},
+                  rs.revision_hash AS submission_revision_hash,
+                  rs.steps_json AS submission_steps_json
+           FROM reports r
+           LEFT JOIN users u ON u.id = r.reporter_id
+           LEFT JOIN users ru ON ru.id = r.resolved_by
+           LEFT JOIN report_submissions rs ON rs.id = r.id
+           WHERE r.id = ?`,
+        )
+        .get(reportId) as RawAdminReportRow;
+    } catch {
+      updated = db.sqlite
+        .query(
+          `SELECT ${REPORT_SELECT_FIELDS}
+           FROM reports r
+           LEFT JOIN users u ON u.id = r.reporter_id
+           LEFT JOIN users ru ON ru.id = r.resolved_by
+           WHERE r.id = ?`,
+        )
+        .get(reportId) as RawAdminReportRow;
+    }
+
+    return ctx.json(mapAdminReportRow(updated));
   });
 
   // ======================== SYSTEM DM ========================

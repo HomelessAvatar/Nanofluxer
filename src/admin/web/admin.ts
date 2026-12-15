@@ -13,6 +13,7 @@ type NavTab =
   | 'users'
   | 'guilds'
   | 'invites'
+  | 'applications'
   | 'reports'
   | 'messages'
   | 'voice'
@@ -26,6 +27,7 @@ const TAB_TITLES: Record<NavTab, string> = {
   users: 'Users',
   guilds: 'Guilds',
   invites: 'Invites',
+  applications: 'OAuth2 Applications',
   reports: 'Reports',
   messages: 'Messages',
   voice: 'Live Voice',
@@ -58,6 +60,9 @@ interface StatusResponse {
     active_sessions: number;
     open_reports: number;
     active_voice_users: number;
+    applications?: number;
+    active_stages?: number;
+    webhooks?: number;
   };
 }
 
@@ -87,6 +92,19 @@ interface AdminUserDetailResponse {
     last_used_at: string | null;
   }>;
   guilds: Array<{ id: string; name: string; owner_id: string; nick: string | null; joined_at: string }>;
+  mobile_devices?: Array<{
+    id: string;
+    platform: string;
+    app_id: string | null;
+    provider_environment: string;
+    user_agent: string | null;
+    created_at: string;
+  }>;
+  favorites_summary?: {
+    count: number;
+    stored_count: number;
+    total_bytes: number;
+  };
 }
 
 interface AdminGuildItem {
@@ -112,6 +130,16 @@ interface AdminGuildDetailResponse {
   }>;
   invites: Array<{ code: string; uses: number; max_uses: number; expires_at: string | null }>;
   bans: Array<{ user_id: string; username: string; reason: string | null; created_at: string }>;
+  webhooks?: Array<{
+    id: string;
+    channel_id: string;
+    channel_name: string | null;
+    creator_id: string | null;
+    creator_username: string | null;
+    name: string;
+    type: number;
+    created_at: string;
+  }>;
   message_count: number;
   discovery_listed?: boolean;
   vanity_code?: string | null;
@@ -147,6 +175,39 @@ interface AdminReportItem {
   resolution_note: string | null;
   created_at: string;
   resolved_at: string | null;
+  submission?: {
+    revision_hash: string;
+    steps: Array<Record<string, unknown>>;
+  } | null;
+}
+
+interface AdminStageInstanceItem {
+  id: string;
+  guild_id: string;
+  guild_name: string | null;
+  channel_id: string;
+  channel_name: string | null;
+  topic: string;
+  privacy_level: number;
+  discoverable_disabled: boolean;
+  created_at: string;
+}
+
+interface AdminApplicationItem {
+  id: string;
+  name: string;
+  description: string | null;
+  owner_id: string;
+  owner_username: string | null;
+  bot_user_id: string | null;
+  bot_username: string | null;
+  flags: number;
+  intents: number;
+  has_client_secret: boolean;
+  redirect_uris: string[];
+  active_token_count: number;
+  authorization_count: number;
+  created_at: string;
 }
 
 interface AdminMessageItem {
@@ -207,6 +268,19 @@ interface AdminAuditLogItem {
 }
 
 let activeTab: NavTab = 'overview';
+const latestReportsById = new Map<string, AdminReportItem>();
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let val = bytes;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  return `${idx === 0 ? Math.round(val) : val.toFixed(1)} ${units[idx]}`;
+}
 
 function byId<T extends HTMLElement>(id: string): T {
   const el = document.getElementById(id);
@@ -404,6 +478,12 @@ async function loadOverview(): Promise<void> {
     ['Active Sessions', String(status.counts.active_sessions)],
     ['Open Reports', String(status.counts.open_reports)],
     ['Live Voice', String(status.counts.active_voice_users)],
+    ...(typeof status.counts.active_stages === 'number'
+      ? [['Active Stages', String(status.counts.active_stages)] as [string, string]]
+      : []),
+    ...(typeof status.counts.applications === 'number'
+      ? [['OAuth2 Apps', String(status.counts.applications)] as [string, string]]
+      : []),
     ['Uptime', formatDuration(status.uptime_seconds)],
   ];
 
@@ -691,6 +771,29 @@ async function openUserDrawer(userId: string): Promise<void> {
           )
           .join('');
 
+  const mobileDevices = detail.mobile_devices ?? [];
+  const favorites = detail.favorites_summary ?? { count: 0, stored_count: 0, total_bytes: 0 };
+
+  const mobileDevicesHtml =
+    mobileDevices.length === 0
+      ? '<div class="cell-sub">No registered mobile push devices</div>'
+      : mobileDevices
+          .map(
+            (d) => `
+          <div class="drawer-list-item">
+            <div class="cell-stack">
+              <div class="inline-row">
+                <span class="badge accent">${escapeHtml(d.platform)}</span>
+                <span class="badge">${escapeHtml(d.provider_environment)}</span>
+                ${d.app_id ? `<span class="cell-sub mono">${escapeHtml(d.app_id)}</span>` : ''}
+              </div>
+              <span class="cell-sub">${escapeHtml(d.user_agent ?? 'unknown device')} · ${escapeHtml(formatTime(d.created_at))}</span>
+            </div>
+            <button type="button" class="danger sm" data-remove-mobile-device="${escapeHtml(d.id)}">Remove</button>
+          </div>`,
+          )
+          .join('');
+
   openDrawer(
     `${u.username}#${u.discriminator}`,
     `
@@ -745,6 +848,20 @@ async function openUserDrawer(userId: string): Promise<void> {
         ${detail.sessions.length > 0 ? '<button id="drawer-revoke-other-sessions" type="button" class="danger sm">Revoke Other Sessions</button>' : ''}
       </div>
       <div class="drawer-list" id="drawer-sessions-list">${sessionsHtml}</div>
+    </div>
+
+    <div class="drawer-section">
+      <div class="drawer-section-title">Favorites Storage</div>
+      <div class="kv-grid">
+        <div class="kv-key">Total Items</div><div class="kv-val tabular">${favorites.count}</div>
+        <div class="kv-key">Stored Locally</div><div class="kv-val tabular">${favorites.stored_count}</div>
+        <div class="kv-key">Storage Used</div><div class="kv-val tabular">${escapeHtml(formatBytes(favorites.total_bytes))}</div>
+      </div>
+    </div>
+
+    <div class="drawer-section">
+      <div class="drawer-section-title">Mobile Push Devices (${mobileDevices.length})</div>
+      <div class="drawer-list" id="drawer-mobile-devices-list">${mobileDevicesHtml}</div>
     </div>
 
     <div class="drawer-section">
@@ -853,6 +970,20 @@ async function openUserDrawer(userId: string): Promise<void> {
         }
       };
     });
+
+  attachInlineConfirm(byId('drawer-mobile-devices-list'), '[data-remove-mobile-device]', 'Confirm Remove', async (btn) => {
+    setDashboardError(null);
+    try {
+      const deviceId = btn.dataset.removeMobileDevice ?? '';
+      await apiFetch(`/admin/api/users/${encodeURIComponent(u.id)}/mobile-devices/${encodeURIComponent(deviceId)}`, {
+        method: 'DELETE',
+      });
+      showToast('Mobile push device removed');
+      await openUserDrawer(u.id);
+    } catch (err) {
+      setDashboardError(err instanceof Error ? err.message : 'Failed to remove mobile device');
+    }
+  });
 
   attachInlineConfirm(byId('drawer-body'), '[data-delete-user]', 'Confirm Delete', async () => {
     try {
@@ -966,6 +1097,24 @@ async function openGuildDrawer(guildId: string): Promise<void> {
           )
           .join('');
 
+  const webhooks = detail.webhooks ?? [];
+  const webhooksHtml =
+    webhooks.length === 0
+      ? '<div class="cell-sub">No webhooks configured</div>'
+      : webhooks
+          .map(
+            (w) => `
+          <div class="drawer-list-item">
+            <div class="cell-stack">
+              <strong>${escapeHtml(w.name)}</strong>
+              <span class="cell-sub">#${escapeHtml(w.channel_name ?? w.channel_id)} · ${escapeHtml(w.creator_username ?? 'unknown creator')}</span>
+              <span class="cell-sub mono">${escapeHtml(w.id)}</span>
+            </div>
+            <button type="button" class="danger sm" data-delete-webhook="${escapeHtml(w.id)}">Delete</button>
+          </div>`,
+          )
+          .join('');
+
   openDrawer(
     g.name,
     `
@@ -1013,6 +1162,11 @@ async function openGuildDrawer(guildId: string): Promise<void> {
     <div class="drawer-section">
       <div class="drawer-section-title">Members (showing ${detail.members.length})</div>
       <div class="drawer-list">${membersHtml}</div>
+    </div>
+
+    <div class="drawer-section">
+      <div class="drawer-section-title">Webhooks (${webhooks.length})</div>
+      <div class="drawer-list" id="drawer-webhooks-list">${webhooksHtml}</div>
     </div>
 
     <div class="drawer-section">
@@ -1090,6 +1244,20 @@ async function openGuildDrawer(guildId: string): Promise<void> {
       }
     };
   }
+
+  attachInlineConfirm(byId('drawer-webhooks-list'), '[data-delete-webhook]', 'Confirm', async (btn) => {
+    setDashboardError(null);
+    try {
+      const webhookId = btn.dataset.deleteWebhook ?? '';
+      await apiFetch(`/admin/api/guilds/${encodeURIComponent(g.id)}/webhooks/${encodeURIComponent(webhookId)}`, {
+        method: 'DELETE',
+      });
+      showToast('Webhook deleted');
+      await openGuildDrawer(g.id);
+    } catch (err) {
+      setDashboardError(err instanceof Error ? err.message : 'Failed to delete webhook');
+    }
+  });
 
   attachInlineConfirm(byId('drawer-body'), '[data-delete-guild]', 'Confirm Delete', async () => {
     try {
@@ -1210,7 +1378,138 @@ async function loadInvites(): Promise<void> {
   });
 }
 
+// ======================== OAUTH2 APPLICATIONS ========================
+
+async function loadApplications(): Promise<void> {
+  const q = byId<HTMLInputElement>('applications-search-q').value.trim();
+  const params = new URLSearchParams();
+  if (q) params.set('q', q);
+  const query = params.toString();
+  const data = await apiFetch<{ applications: AdminApplicationItem[] }>(
+    `/admin/api/applications${query ? `?${query}` : ''}`,
+  );
+  const tbody = byId('applications-tbody');
+
+  if (data.applications.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="6" class="empty-state">No OAuth2 applications found.</td></tr>';
+    return;
+  }
+
+  tbody.innerHTML = data.applications
+    .map((app) => {
+      const redirectsHtml =
+        app.redirect_uris.length === 0
+          ? '<span class="cell-sub">-</span>'
+          : app.redirect_uris
+              .map((uri) => `<span class="cell-sub mono">${escapeHtml(uri)}</span>`)
+              .join('');
+
+      return `
+      <tr>
+        <td>
+          <div class="cell-stack">
+            <div class="inline-row">
+              <strong>${escapeHtml(app.name)}</strong>
+              ${app.bot_user_id ? '<span class="badge accent">Bot</span>' : ''}
+              ${app.has_client_secret ? '<span class="badge">Secret</span>' : ''}
+            </div>
+            <span class="cell-sub mono">${escapeHtml(app.id)}</span>
+          </div>
+        </td>
+        <td>
+          <div class="cell-stack">
+            <span>${escapeHtml(app.owner_username ?? 'Unknown')}</span>
+            <span class="cell-sub mono">${escapeHtml(app.owner_id)}</span>
+          </div>
+        </td>
+        <td><div class="cell-stack">${redirectsHtml}</div></td>
+        <td class="tabular">${app.active_token_count} active · ${app.authorization_count} grants</td>
+        <td class="tabular">${escapeHtml(formatTime(app.created_at))}</td>
+        <td>
+          <div class="inline-row">
+            <button type="button" class="secondary sm" data-revoke-app-tokens="${escapeHtml(app.id)}">Revoke Tokens</button>
+            <button type="button" class="danger sm" data-delete-app="${escapeHtml(app.id)}">Delete</button>
+          </div>
+        </td>
+      </tr>`;
+    })
+    .join('');
+
+  attachInlineConfirm(tbody, '[data-revoke-app-tokens]', 'Confirm Revoke', async (btn) => {
+    setDashboardError(null);
+    try {
+      const appId = btn.dataset.revokeAppTokens ?? '';
+      const res = await apiFetch<{ revoked: number }>(`/admin/api/applications/${encodeURIComponent(appId)}/revoke-tokens`, {
+        method: 'POST',
+      });
+      showToast(`Revoked ${res.revoked} OAuth2 token(s)`);
+      await loadApplications();
+    } catch (err) {
+      setDashboardError(err instanceof Error ? err.message : 'Failed to revoke application tokens');
+    }
+  });
+
+  attachInlineConfirm(tbody, '[data-delete-app]', 'Confirm Delete', async (btn) => {
+    setDashboardError(null);
+    try {
+      const appId = btn.dataset.deleteApp ?? '';
+      await apiFetch(`/admin/api/applications/${encodeURIComponent(appId)}`, {
+        method: 'DELETE',
+      });
+      showToast('Application deleted');
+      await loadApplications();
+    } catch (err) {
+      setDashboardError(err instanceof Error ? err.message : 'Failed to delete application');
+    }
+  });
+}
+
 // ======================== REPORTS ========================
+
+function openReportDrawer(report: AdminReportItem): void {
+  const steps = report.submission?.steps ?? [];
+  const stepsHtml =
+    steps.length === 0
+      ? '<div class="cell-sub">No structured report steps attached</div>'
+      : steps
+          .map((step, idx) => {
+            const node = typeof step.node === 'string' ? step.node : `Step ${idx + 1}`;
+            const entries = Object.entries(step)
+              .filter(([k]) => k !== 'node')
+              .map(([k, v]) => `${k}: ${typeof v === 'string' ? v : JSON.stringify(v)}`);
+            return `
+            <div class="drawer-list-item">
+              <div class="cell-stack">
+                <strong>${escapeHtml(node)}</strong>
+                <span class="cell-sub mono">${escapeHtml(entries.join(' · ') || 'submitted')}</span>
+              </div>
+            </div>`;
+          })
+          .join('');
+
+  openDrawer(
+    `Report ${report.id}`,
+    `
+    <div class="drawer-section">
+      <div class="drawer-section-title">Report Summary</div>
+      <div class="kv-grid">
+        <div class="kv-key">Report ID</div><div class="kv-val mono">${escapeHtml(report.id)}</div>
+        <div class="kv-key">Status</div><div class="kv-val">${escapeHtml(report.status)}</div>
+        <div class="kv-key">Target</div><div class="kv-val mono">${escapeHtml(report.target_type)} · ${escapeHtml(report.target_id)}</div>
+        <div class="kv-key">Reporter</div><div class="kv-val">${escapeHtml(report.reporter_username ?? 'Unknown')} (${escapeHtml(report.reporter_id)})</div>
+        <div class="kv-key">Reason</div><div class="kv-val">${escapeHtml(report.reason)}</div>
+        <div class="kv-key">Revision Hash</div><div class="kv-val mono">${escapeHtml(report.submission?.revision_hash ?? '-')}</div>
+        <div class="kv-key">Created</div><div class="kv-val tabular">${escapeHtml(formatTime(report.created_at))}</div>
+      </div>
+    </div>
+
+    <div class="drawer-section">
+      <div class="drawer-section-title">Submission Flow Steps (${steps.length})</div>
+      <div class="drawer-list">${stepsHtml}</div>
+    </div>
+    `,
+  );
+}
 
 async function loadReports(): Promise<void> {
   const statusFilter = byId<HTMLSelectElement>('reports-status-filter').value;
@@ -1219,6 +1518,10 @@ async function loadReports(): Promise<void> {
   const query = params.toString();
   const data = await apiFetch<{ reports: AdminReportItem[] }>(`/admin/api/reports${query ? `?${query}` : ''}`);
   const tbody = byId('reports-tbody');
+  latestReportsById.clear();
+  for (const r of data.reports) {
+    latestReportsById.set(r.id, r);
+  }
 
   if (data.reports.length === 0) {
     tbody.innerHTML = '<tr><td colspan="6" class="empty-state">No reports match this status filter.</td></tr>';
@@ -1248,7 +1551,19 @@ async function loadReports(): Promise<void> {
             <span class="cell-sub mono">${escapeHtml(r.reporter_id)}</span>
           </div>
         </td>
-        <td class="msg-preview">${escapeHtml(r.reason)}</td>
+        <td class="msg-preview">
+          <div class="cell-stack">
+            <span>${escapeHtml(r.reason)}</span>
+            ${
+              r.submission && r.submission.steps.length > 0
+                ? `<div class="inline-row" style="margin-top: 4px;">
+                    <span class="badge accent">Flow (${r.submission.steps.length} steps)</span>
+                    <button type="button" class="ghost sm" data-inspect-report="${escapeHtml(r.id)}">Details</button>
+                  </div>`
+                : ''
+            }
+          </div>
+        </td>
         <td class="tabular">${escapeHtml(formatTime(r.created_at))}</td>
         <td>
           ${
@@ -1271,6 +1586,13 @@ async function loadReports(): Promise<void> {
       </tr>`,
     )
     .join('');
+
+  tbody.querySelectorAll<HTMLButtonElement>('[data-inspect-report]').forEach((btn) => {
+    btn.onclick = () => {
+      const report = latestReportsById.get(btn.dataset.inspectReport ?? '');
+      if (report) openReportDrawer(report);
+    };
+  });
 
   tbody.querySelectorAll<HTMLButtonElement>('[data-report-action]').forEach((btn) => {
     btn.onclick = async () => {
@@ -1355,8 +1677,56 @@ async function loadMessages(): Promise<void> {
 // ======================== LIVE VOICE ========================
 
 async function loadVoice(): Promise<void> {
-  const data = await apiFetch<{ voice_states: AdminVoiceStateItem[] }>('/admin/api/voice');
+  const data = await apiFetch<{
+    voice_states: AdminVoiceStateItem[];
+    stage_instances?: AdminStageInstanceItem[];
+  }>('/admin/api/voice');
   const tbody = byId('voice-tbody');
+  const stagesBody = byId('stages-tbody');
+  const stages = data.stage_instances ?? [];
+
+  if (stages.length === 0) {
+    stagesBody.innerHTML = '<tr><td colspan="5" class="empty-state">No active stage instances right now.</td></tr>';
+  } else {
+    stagesBody.innerHTML = stages
+      .map(
+        (s) => `
+        <tr>
+          <td><strong>${escapeHtml(s.topic)}</strong></td>
+          <td>
+            <div class="cell-stack">
+              <span>${escapeHtml(s.guild_name ?? s.guild_id)} / #${escapeHtml(s.channel_name ?? s.channel_id)}</span>
+              <span class="cell-sub mono">${escapeHtml(s.channel_id)}</span>
+            </div>
+          </td>
+          <td>
+            <div class="inline-row">
+              <span class="badge ${s.privacy_level === 1 ? 'accent' : ''}">${s.privacy_level === 1 ? 'Public' : 'Guild Only'}</span>
+              ${s.discoverable_disabled ? '<span class="badge">Unlisted</span>' : ''}
+            </div>
+          </td>
+          <td class="tabular">${escapeHtml(formatTime(s.created_at))}</td>
+          <td>
+            <button type="button" class="danger sm" data-end-stage="${escapeHtml(s.channel_id)}">End Stage</button>
+          </td>
+        </tr>`,
+      )
+      .join('');
+
+    attachInlineConfirm(stagesBody, '[data-end-stage]', 'Confirm End', async (btn) => {
+      setDashboardError(null);
+      try {
+        const channelId = btn.dataset.endStage ?? '';
+        await apiFetch(`/admin/api/voice/stages/${encodeURIComponent(channelId)}`, {
+          method: 'DELETE',
+        });
+        showToast('Stage instance ended');
+        await loadVoice();
+      } catch (err) {
+        setDashboardError(err instanceof Error ? err.message : 'Failed to end stage instance');
+      }
+    });
+  }
 
   if (data.voice_states.length === 0) {
     tbody.innerHTML = '<tr><td colspan="5" class="empty-state">No active voice participants right now.</td></tr>';
@@ -1563,6 +1933,7 @@ async function activateTab(tab: NavTab): Promise<void> {
     if (tab === 'users') await loadUsers();
     if (tab === 'guilds') await loadGuilds();
     if (tab === 'invites') await loadInvites();
+    if (tab === 'applications') await loadApplications();
     if (tab === 'reports') await loadReports();
     if (tab === 'messages') await loadMessages();
     if (tab === 'voice') await loadVoice();
@@ -1755,6 +2126,12 @@ function wireDashboardEvents(): void {
   byId<HTMLFormElement>('invites-filter-form').onsubmit = (e) => {
     e.preventDefault();
     void loadInvites();
+  };
+
+  // OAuth2 Applications
+  byId<HTMLFormElement>('applications-search-form').onsubmit = (e) => {
+    e.preventDefault();
+    void loadApplications();
   };
   byId<HTMLButtonElement>('toggle-create-invite-btn').onclick = () => {
     byId('create-invite-panel').classList.toggle('hidden');

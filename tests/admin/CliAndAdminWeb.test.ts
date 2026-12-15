@@ -439,6 +439,7 @@ describe('Supervisor config generation', () => {
         'users',
         'guilds',
         'invites',
+        'applications',
         'reports',
         'messages',
         'voice',
@@ -451,6 +452,8 @@ describe('Supervisor config generation', () => {
       expect(html).toContain('id="version-badge"');
       expect(html).toContain('v0.4.0');
       expect(html).toContain('id="detail-drawer"');
+      expect(html).toContain('id="stages-tbody"');
+      expect(html).toContain('id="applications-tbody"');
 
       const jsRes = await app.request('/admin/admin.js');
       expect(jsRes.status).toBe(200);
@@ -461,10 +464,14 @@ describe('Supervisor config generation', () => {
       expect(js).toContain('escapeHtml');
       expect(js).toContain('/admin/api/system-dm');
       expect(js).toContain('/admin/api/invites');
+      expect(js).toContain('/admin/api/applications');
       expect(js).toContain('/admin/api/reports');
       expect(js).toContain('/admin/api/messages');
       expect(js).toContain('/admin/api/voice');
+      expect(js).toContain('/admin/api/voice/stages/');
       expect(js).toContain('/admin/api/bans');
+      expect(js).toContain('mobile-devices');
+      expect(js).toContain('webhooks');
       expect(js).not.toContain('window.confirm');
       expect(js).not.toContain('window.alert');
 

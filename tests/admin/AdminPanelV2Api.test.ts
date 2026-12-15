@@ -1151,3 +1151,343 @@ describe('Admin Panel v2 API — Part 2 (Voice, Messages, Bans, Reports, System 
     expect(events).toHaveLength(3);
   });
 });
+
+describe('Admin Panel v2 API — Part 3 (v0.4.0 Operational Controls)', () => {
+  test('--cli-only (admin.webEnabled = false) returns 404 on new v0.4.0 admin routes', async () => {
+    const { app } = createHarness({ admin: { webEnabled: false, cliOnly: true } });
+
+    const routes: Array<[string, string]> = [
+      ['GET', '/admin/api/applications'],
+      ['POST', '/admin/api/applications/123/revoke-tokens'],
+      ['DELETE', '/admin/api/applications/123'],
+      ['DELETE', '/admin/api/voice/stages/123'],
+      ['DELETE', '/admin/api/users/123/mobile-devices/456'],
+      ['DELETE', '/admin/api/guilds/123/webhooks/456'],
+    ];
+
+    for (const [method, path] of routes) {
+      const res = await app.request(path, { method });
+      expect(res.status).toBe(404);
+    }
+  });
+
+  test('GET /admin/api/status includes applications, active_stages, and webhooks counts', async () => {
+    const { app, db, snowflakes } = createHarness();
+    const admin = await registerAdmin(app, db);
+
+    const guildRes = await app.request('/v1/guilds', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admin.token}` },
+      body: JSON.stringify({ name: 'Extended Status Guild' }),
+    });
+    expect(guildRes.status).toBe(200);
+    const guild = (await guildRes.json()) as { id: string; system_channel_id: string };
+
+    db.sqlite
+      .query("INSERT INTO bot_applications (id, owner_id, name) VALUES (?, ?, 'Status Bot')")
+      .run(snowflakes.generateString(), admin.userId);
+    db.sqlite
+      .query(
+        "INSERT INTO stage_instances (id, guild_id, channel_id, topic, privacy_level) VALUES (?, ?, ?, 'Town Hall', 2)",
+      )
+      .run(snowflakes.generateString(), guild.id, guild.system_channel_id);
+    db.sqlite
+      .query("INSERT INTO webhooks (id, guild_id, channel_id, creator_id, name, token) VALUES (?, ?, ?, ?, 'Status Hook', 'tok_secret')")
+      .run(snowflakes.generateString(), guild.id, guild.system_channel_id, admin.userId);
+
+    const statusRes = await app.request('/admin/api/status', {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(statusRes.status).toBe(200);
+    const body = (await statusRes.json()) as { counts: Record<string, number> };
+    expect(body.counts.applications).toBe(1);
+    expect(body.counts.active_stages).toBe(1);
+    expect(body.counts.webhooks).toBe(1);
+  });
+
+  test('GET /admin/api/users/:id returns sanitized mobile_devices and favorites_summary, and DELETE removes a device', async () => {
+    const { app, db, snowflakes } = createHarness();
+    const admin = await registerAdmin(app, db);
+    const alice = await registerUser(app, 'devuser', 'devuser@example.com');
+
+    const deviceId = snowflakes.generateString();
+    db.sqlite
+      .query(
+        `INSERT INTO user_mobile_devices (id, user_id, platform, token, user_agent, app_id, provider_environment, encryption_key, auth_secret)
+         VALUES (?, ?, 'fcm', 'push_token_secret', 'NanofluxerAndroid/0.4', 'chat.nanofluxer.app', 'production', 'enc_secret', 'auth_secret_val')`,
+      )
+      .run(deviceId, alice.userId);
+
+    db.sqlite
+      .query(
+        `INSERT INTO user_favorites (id, user_id, kind, name, size, stored)
+         VALUES (?, ?, 'image', 'cat.png', 2048, 1), (?, ?, 'gif', 'wave.gif', 512, 0)`,
+      )
+      .run(snowflakes.generateString(), alice.userId, snowflakes.generateString(), alice.userId);
+
+    const detailRes = await app.request(`/admin/api/users/${alice.userId}`, {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(detailRes.status).toBe(200);
+    const detail = (await detailRes.json()) as {
+      mobile_devices: Array<Record<string, unknown>>;
+      favorites_summary: { count: number; stored_count: number; total_bytes: number };
+    };
+    expect(detail.favorites_summary).toEqual({ count: 2, stored_count: 1, total_bytes: 2560 });
+    expect(detail.mobile_devices).toHaveLength(1);
+    expect(detail.mobile_devices[0]?.platform).toBe('fcm');
+    expect(detail.mobile_devices[0]?.app_id).toBe('chat.nanofluxer.app');
+    expect(detail.mobile_devices[0]?.token).toBeUndefined();
+    expect(detail.mobile_devices[0]?.encryption_key).toBeUndefined();
+    expect(detail.mobile_devices[0]?.auth_secret).toBeUndefined();
+
+    const delRes = await app.request(`/admin/api/users/${alice.userId}/mobile-devices/${deviceId}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(delRes.status).toBe(204);
+
+    const delMissing = await app.request(`/admin/api/users/${alice.userId}/mobile-devices/${deviceId}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(delMissing.status).toBe(404);
+  });
+
+  test('GET /admin/api/guilds/:id exposes webhooks without token and DELETE removes webhook + emits WEBHOOKS_UPDATE', async () => {
+    const { app, db, bus, snowflakes } = createHarness();
+    const admin = await registerAdmin(app, db);
+
+    const guildRes = await app.request('/v1/guilds', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admin.token}` },
+      body: JSON.stringify({ name: 'Webhook Guild' }),
+    });
+    expect(guildRes.status).toBe(200);
+    const guild = (await guildRes.json()) as { id: string; system_channel_id: string };
+
+    const webhookId = snowflakes.generateString();
+    db.sqlite
+      .query(
+        `INSERT INTO webhooks (id, guild_id, channel_id, creator_id, name, token, type)
+         VALUES (?, ?, ?, ?, 'CI Alerts', 'super_secret_webhook_token', 1)`,
+      )
+      .run(webhookId, guild.id, guild.system_channel_id, admin.userId);
+
+    const detailRes = await app.request(`/admin/api/guilds/${guild.id}`, {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(detailRes.status).toBe(200);
+    const detail = (await detailRes.json()) as { webhooks: Array<Record<string, unknown>> };
+    expect(detail.webhooks).toHaveLength(1);
+    expect(detail.webhooks[0]?.name).toBe('CI Alerts');
+    expect(detail.webhooks[0]?.token).toBeUndefined();
+
+    const webhookEvents: Array<{ guild_id: string; channel_id: string }> = [];
+    const unsub = bus.on('WEBHOOKS_UPDATE', (p) => {
+      webhookEvents.push({ guild_id: p.guild_id, channel_id: p.channel_id });
+    });
+
+    const delRes = await app.request(`/admin/api/guilds/${guild.id}/webhooks/${webhookId}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    unsub();
+    expect(delRes.status).toBe(204);
+    expect(webhookEvents).toEqual([{ guild_id: guild.id, channel_id: guild.system_channel_id }]);
+
+    const delMissing = await app.request(`/admin/api/guilds/${guild.id}/webhooks/${webhookId}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(delMissing.status).toBe(404);
+  });
+
+  test('OAuth2 Applications admin routes list, filter, revoke tokens, and delete applications safely', async () => {
+    const { app, db, snowflakes } = createHarness();
+    const admin = await registerAdmin(app, db);
+    const dev = await registerUser(app, 'appdev', 'appdev@example.com');
+
+    const appId = snowflakes.generateString();
+    db.sqlite
+      .query(
+        `INSERT INTO bot_applications (id, owner_id, name, description, client_secret_hash, redirect_uris_json)
+         VALUES (?, ?, 'Bridge App', 'Matrix bridge', ?, ?)`,
+      )
+      .run(
+        appId,
+        dev.userId,
+        createHash('sha256').update('client_secret').digest('hex'),
+        JSON.stringify(['https://bridge.example.com/callback']),
+      );
+
+    db.sqlite
+      .query("INSERT INTO oauth2_authorizations (id, user_id, application_id, scopes_json) VALUES (?, ?, ?, '[\"identify\"]')")
+      .run(snowflakes.generateString(), admin.userId, appId);
+
+    const futureIso = new Date(Date.now() + 3600_000).toISOString();
+    db.sqlite
+      .query(
+        `INSERT INTO oauth2_tokens (token_hash, token_type, application_id, user_id, scopes_json, expires_at)
+         VALUES (?, 'access', ?, ?, '["identify"]', ?), (?, 'refresh', ?, ?, '["identify"]', ?)`,
+      )
+      .run(
+        createHash('sha256').update('tok1').digest('hex'),
+        appId,
+        admin.userId,
+        futureIso,
+        createHash('sha256').update('tok2').digest('hex'),
+        appId,
+        admin.userId,
+        futureIso,
+      );
+
+    const listRes = await app.request('/admin/api/applications?q=Bridge', {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as { applications: Array<Record<string, unknown>> };
+    expect(listBody.applications).toHaveLength(1);
+    const item = listBody.applications[0]!;
+    expect(item.name).toBe('Bridge App');
+    expect(item.owner_username).toBe('appdev');
+    expect(item.has_client_secret).toBe(true);
+    expect(item.client_secret_hash).toBeUndefined();
+    expect(item.redirect_uris).toEqual(['https://bridge.example.com/callback']);
+    expect(item.active_token_count).toBe(2);
+    expect(item.authorization_count).toBe(1);
+
+    const revokeRes = await app.request(`/admin/api/applications/${appId}/revoke-tokens`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(revokeRes.status).toBe(200);
+    expect(await revokeRes.json()).toEqual({ application_id: appId, revoked: 2 });
+
+    const afterRevoke = (await (
+      await app.request('/admin/api/applications', {
+        headers: { Authorization: `Bearer ${admin.token}` },
+      })
+    ).json()) as { applications: Array<{ active_token_count: number }> };
+    expect(afterRevoke.applications[0]?.active_token_count).toBe(0);
+
+    const delRes = await app.request(`/admin/api/applications/${appId}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(delRes.status).toBe(204);
+
+    expect(db.sqlite.query('SELECT COUNT(*) AS c FROM oauth2_tokens WHERE application_id = ?').get(appId)).toEqual({ c: 0 });
+    expect(db.sqlite.query('SELECT COUNT(*) AS c FROM oauth2_authorizations WHERE application_id = ?').get(appId)).toEqual({ c: 0 });
+    expect((await app.request(`/admin/api/applications/${appId}`, { method: 'DELETE', headers: { Authorization: `Bearer ${admin.token}` } })).status).toBe(404);
+  });
+
+  test('GET /admin/api/voice returns stage_instances even when voice_states is empty, and DELETE ends stage', async () => {
+    const { app, db, bus, snowflakes } = createHarness();
+    const admin = await registerAdmin(app, db);
+
+    const guildRes = await app.request('/v1/guilds', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admin.token}` },
+      body: JSON.stringify({ name: 'Stage Admin Guild' }),
+    });
+    expect(guildRes.status).toBe(200);
+    const guild = (await guildRes.json()) as { id: string; system_channel_id: string };
+
+    const stageId = snowflakes.generateString();
+    db.sqlite
+      .query(
+        `INSERT INTO stage_instances (id, guild_id, channel_id, topic, privacy_level, discoverable_disabled)
+         VALUES (?, ?, ?, 'Release Q&A', 1, 0)`,
+      )
+      .run(stageId, guild.id, guild.system_channel_id);
+
+    const voiceRes = await app.request('/admin/api/voice', {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(voiceRes.status).toBe(200);
+    const voiceBody = (await voiceRes.json()) as {
+      voice_states: unknown[];
+      stage_instances: Array<{ id: string; channel_id: string; topic: string; discoverable_disabled: boolean }>;
+    };
+    expect(voiceBody.voice_states).toEqual([]);
+    expect(voiceBody.stage_instances).toHaveLength(1);
+    expect(voiceBody.stage_instances[0]?.topic).toBe('Release Q&A');
+    expect(voiceBody.stage_instances[0]?.discoverable_disabled).toBe(false);
+
+    const stageEvents: Array<{ id: string; guild_id: string; channel_id: string }> = [];
+    const unsub = bus.on('STAGE_INSTANCE_DELETE', (p) => {
+      stageEvents.push({ id: p.id, guild_id: p.guild_id, channel_id: p.channel_id });
+    });
+
+    const endRes = await app.request(`/admin/api/voice/stages/${guild.system_channel_id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    unsub();
+    expect(endRes.status).toBe(204);
+    expect(stageEvents).toEqual([{ id: stageId, guild_id: guild.id, channel_id: guild.system_channel_id }]);
+
+    const endMissing = await app.request(`/admin/api/voice/stages/${guild.system_channel_id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(endMissing.status).toBe(404);
+  });
+
+  test('Reports API attaches multi-step report_submissions details when present and syncs status on patch', async () => {
+    const { app, db, snowflakes } = createHarness();
+    const admin = await registerAdmin(app, db);
+    const reporter = await registerUser(app, 'flowrep', 'flowrep@example.com');
+    const target = await registerUser(app, 'flowtarget', 'flowtarget@example.com');
+
+    const flowReportId = snowflakes.generateString();
+    const legacyReportId = snowflakes.generateString();
+    const steps = [{ node: 'category', option: 'harassment' }, { node: 'details', text: 'Repeated DM spam' }];
+
+    db.sqlite
+      .query(
+        `INSERT INTO reports (id, reporter_id, target_type, target_id, reason, status)
+         VALUES (?, ?, 'user', ?, 'harassment', 'open'), (?, ?, 'user', ?, 'legacy report', 'open')`,
+      )
+      .run(flowReportId, reporter.userId, target.userId, legacyReportId, reporter.userId, admin.userId);
+
+    db.sqlite
+      .query(
+        `INSERT INTO report_submissions (id, reporter_id, target_type, target_id, revision_hash, steps_json, status)
+         VALUES (?, ?, 'user', ?, 'rev_abc123', ?, 'submitted')`,
+      )
+      .run(flowReportId, reporter.userId, target.userId, JSON.stringify(steps));
+
+    const listRes = await app.request('/admin/api/reports?status=open', {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as {
+      reports: Array<{ id: string; submission: { revision_hash: string; steps: unknown[] } | null }>;
+    };
+    const byId = new Map(listBody.reports.map((r) => [r.id, r]));
+    expect(byId.get(flowReportId)?.submission).toEqual({
+      revision_hash: 'rev_abc123',
+      steps,
+    });
+    expect(byId.get(legacyReportId)?.submission).toBeNull();
+
+    const patchRes = await app.request(`/admin/api/reports/${flowReportId}`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'resolved', resolution_note: 'Handled' }),
+    });
+    expect(patchRes.status).toBe(200);
+    const patched = (await patchRes.json()) as {
+      status: string;
+      submission: { revision_hash: string; steps: unknown[] } | null;
+    };
+    expect(patched.status).toBe('resolved');
+    expect(patched.submission?.revision_hash).toBe('rev_abc123');
+    const subRow = db.sqlite
+      .query('SELECT status FROM report_submissions WHERE id = ?')
+      .get(flowReportId) as { status: string } | null;
+    expect(subRow?.status).toBe('resolved');
+  });
+});

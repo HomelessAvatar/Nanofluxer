@@ -112,6 +112,24 @@ function queryCount(db: AppDatabase, sql: string): number {
   return row?.count ?? 0;
 }
 
+function safeQueryCount(db: AppDatabase, sql: string): number {
+  try {
+    return queryCount(db, sql);
+  } catch {
+    return 0;
+  }
+}
+
+function parseJsonStringArray(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
 function escapeLike(value: string): string {
   return value.replace(/[\\%_]/g, '\\$&');
 }
@@ -240,6 +258,9 @@ export function AdminController(app: Hono<AppEnv>, deps: AdminControllerDeps): v
         )?.count ?? 0,
         open_reports: queryCount(db, "SELECT COUNT(*) AS count FROM reports WHERE status = 'open'"),
         active_voice_users: deps.store ? deps.store.getAllVoiceStates().length : 0,
+        applications: safeQueryCount(db, 'SELECT COUNT(*) AS count FROM bot_applications'),
+        active_stages: safeQueryCount(db, 'SELECT COUNT(*) AS count FROM stage_instances'),
+        webhooks: safeQueryCount(db, 'SELECT COUNT(*) AS count FROM webhooks'),
       },
     });
   });
@@ -556,6 +577,49 @@ export function AdminController(app: Hono<AppEnv>, deps: AdminControllerDeps): v
       // MFA tables may not be initialized in standalone harnesses.
     }
 
+    let mobileDevices: Array<{
+      id: string;
+      platform: string;
+      app_id: string | null;
+      provider_environment: string;
+      user_agent: string | null;
+      created_at: string;
+    }> = [];
+    try {
+      mobileDevices = db.sqlite
+        .query(
+          `SELECT id, platform, app_id, provider_environment, user_agent, created_at
+           FROM user_mobile_devices
+           WHERE user_id = ?
+           ORDER BY created_at DESC`,
+        )
+        .all(userId) as typeof mobileDevices;
+    } catch {
+      // Mobile devices table may not be initialized in standalone harnesses.
+    }
+
+    let favoritesSummary = { count: 0, stored_count: 0, total_bytes: 0 };
+    try {
+      const favRow = db.sqlite
+        .query(
+          `SELECT COUNT(*) AS count,
+                  COALESCE(SUM(CASE WHEN stored = 1 THEN 1 ELSE 0 END), 0) AS stored_count,
+                  COALESCE(SUM(size), 0) AS total_bytes
+           FROM user_favorites
+           WHERE user_id = ?`,
+        )
+        .get(userId) as { count: number; stored_count: number; total_bytes: number } | null;
+      if (favRow) {
+        favoritesSummary = {
+          count: Number(favRow.count ?? 0),
+          stored_count: Number(favRow.stored_count ?? 0),
+          total_bytes: Number(favRow.total_bytes ?? 0),
+        };
+      }
+    } catch {
+      // User favorites table may not be initialized in standalone harnesses.
+    }
+
     return ctx.json({
       user: mapUserRow(row),
       mfa: {
@@ -565,6 +629,8 @@ export function AdminController(app: Hono<AppEnv>, deps: AdminControllerDeps): v
       oidc_links: oidcLinks,
       sessions,
       guilds,
+      mobile_devices: mobileDevices,
+      favorites_summary: favoritesSummary,
     });
   });
 
@@ -599,6 +665,24 @@ export function AdminController(app: Hono<AppEnv>, deps: AdminControllerDeps): v
       .run(linkId, userId);
     if (result.changes === 0) {
       throw new NotFoundError({ code: APIErrorCodes.NOT_FOUND, message: 'OIDC link not found' });
+    }
+    return ctx.body(null, HttpStatus.NO_CONTENT);
+  });
+
+  app.delete('/admin/api/users/:id/mobile-devices/:device_id', (ctx) => {
+    const userId = ctx.req.param('id');
+    const deviceId = ctx.req.param('device_id');
+    let changes = 0;
+    try {
+      const result = db.sqlite
+        .query('DELETE FROM user_mobile_devices WHERE id = ? AND user_id = ?')
+        .run(deviceId, userId);
+      changes = result.changes;
+    } catch {
+      throw new NotFoundError({ code: APIErrorCodes.NOT_FOUND, message: 'Mobile device not found' });
+    }
+    if (changes === 0) {
+      throw new NotFoundError({ code: APIErrorCodes.NOT_FOUND, message: 'Mobile device not found' });
     }
     return ctx.body(null, HttpStatus.NO_CONTENT);
   });
@@ -852,6 +936,32 @@ export function AdminController(app: Hono<AppEnv>, deps: AdminControllerDeps): v
       // Vanity table may not be initialized in standalone harnesses.
     }
 
+    let webhooks: Array<{
+      id: string;
+      channel_id: string;
+      channel_name: string | null;
+      creator_id: string | null;
+      creator_username: string | null;
+      name: string;
+      type: number;
+      created_at: string;
+    }> = [];
+    try {
+      webhooks = db.sqlite
+        .query(
+          `SELECT w.id, w.channel_id, c.name AS channel_name, w.creator_id,
+                  u.username AS creator_username, w.name, w.type, w.created_at
+           FROM webhooks w
+           LEFT JOIN channels c ON c.id = w.channel_id
+           LEFT JOIN users u ON u.id = w.creator_id
+           WHERE w.guild_id = ?
+           ORDER BY w.created_at DESC`,
+        )
+        .all(guildId) as typeof webhooks;
+    } catch {
+      // Webhooks table may not be initialized in standalone harnesses.
+    }
+
     return ctx.json({
       guild,
       channels,
@@ -859,10 +969,28 @@ export function AdminController(app: Hono<AppEnv>, deps: AdminControllerDeps): v
       members,
       invites,
       bans,
+      webhooks,
       message_count: messageCountRow?.count ?? 0,
       discovery_listed: Boolean(discoveryRow?.listed),
       vanity_code: vanityCode,
     });
+  });
+
+  app.delete('/admin/api/guilds/:id/webhooks/:webhook_id', (ctx) => {
+    const guildId = ctx.req.param('id');
+    const webhookId = ctx.req.param('webhook_id');
+    const existing = db.sqlite
+      .query('SELECT id, channel_id FROM webhooks WHERE id = ? AND guild_id = ?')
+      .get(webhookId, guildId) as { id: string; channel_id: string } | null;
+    if (!existing) {
+      throw new NotFoundError({ code: APIErrorCodes.NOT_FOUND, message: 'Webhook not found' });
+    }
+    db.sqlite.query('DELETE FROM webhooks WHERE id = ? AND guild_id = ?').run(webhookId, guildId);
+    deps.bus?.emit('WEBHOOKS_UPDATE', {
+      guild_id: guildId,
+      channel_id: existing.channel_id,
+    });
+    return ctx.body(null, HttpStatus.NO_CONTENT);
   });
 
   app.patch('/admin/api/guilds/:id/vanity-url', async (ctx) => {
@@ -1089,6 +1217,140 @@ export function AdminController(app: Hono<AppEnv>, deps: AdminControllerDeps): v
     if (result.changes === 0) {
       throw new NotFoundError({ code: APIErrorCodes.NOT_FOUND, message: 'Invite not found' });
     }
+    return ctx.body(null, HttpStatus.NO_CONTENT);
+  });
+
+  // ======================== OAUTH2 APPLICATIONS ========================
+
+  app.get('/admin/api/applications', (ctx) => {
+    const parsed = SearchListQuerySchema.safeParse(ctx.req.query());
+    if (!parsed.success) {
+      throw ValidationError.fromZodError(parsed.error);
+    }
+
+    const q = parsed.data.q?.trim();
+    const nowIso = new Date().toISOString();
+    const params: Array<string | number> = [nowIso];
+    let whereClause = '';
+    if (q) {
+      const pattern = `%${escapeLike(q.toLowerCase())}%`;
+      whereClause =
+        "WHERE a.id = ? OR LOWER(a.name) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(u.username, '')) LIKE ? ESCAPE '\\'";
+      params.push(q, pattern, pattern);
+    }
+    params.push(parsed.data.limit, parsed.data.offset);
+
+    let applications: Array<{
+      id: string;
+      name: string;
+      description: string | null;
+      owner_id: string;
+      owner_username: string | null;
+      bot_user_id: string | null;
+      bot_username: string | null;
+      flags: number;
+      intents: number;
+      has_client_secret: boolean;
+      redirect_uris: string[];
+      active_token_count: number;
+      authorization_count: number;
+      created_at: string;
+    }> = [];
+
+    try {
+      const rows = db.sqlite
+        .query(
+          `SELECT a.id, a.name, a.description, a.owner_id, u.username AS owner_username,
+                  a.bot_user_id, bu.username AS bot_username, a.flags, a.intents,
+                  a.client_secret_hash, a.redirect_uris_json, a.created_at,
+                  (SELECT COUNT(*) FROM oauth2_tokens t
+                   WHERE t.application_id = a.id AND t.revoked_at IS NULL AND t.expires_at > ?) AS active_token_count,
+                  (SELECT COUNT(*) FROM oauth2_authorizations oa
+                   WHERE oa.application_id = a.id) AS authorization_count
+           FROM bot_applications a
+           LEFT JOIN users u ON u.id = a.owner_id
+           LEFT JOIN users bu ON bu.id = a.bot_user_id
+           ${whereClause}
+           ORDER BY a.created_at DESC
+           LIMIT ? OFFSET ?`,
+        )
+        .all(...params) as Array<{
+        id: string;
+        name: string;
+        description: string | null;
+        owner_id: string;
+        owner_username: string | null;
+        bot_user_id: string | null;
+        bot_username: string | null;
+        flags: number;
+        intents: number;
+        client_secret_hash: string | null;
+        redirect_uris_json: string | null;
+        created_at: string;
+        active_token_count: number;
+        authorization_count: number;
+      }>;
+
+      applications = rows.map((row) => ({
+        id: row.id,
+        name: row.name,
+        description: row.description,
+        owner_id: row.owner_id,
+        owner_username: row.owner_username,
+        bot_user_id: row.bot_user_id,
+        bot_username: row.bot_username,
+        flags: row.flags,
+        intents: row.intents,
+        has_client_secret: Boolean(row.client_secret_hash),
+        redirect_uris: parseJsonStringArray(row.redirect_uris_json),
+        active_token_count: Number(row.active_token_count ?? 0),
+        authorization_count: Number(row.authorization_count ?? 0),
+        created_at: row.created_at,
+      }));
+    } catch {
+      // Fall back cleanly if OAuth2 extension columns are unavailable.
+    }
+
+    return ctx.json({ applications });
+  });
+
+  app.post('/admin/api/applications/:id/revoke-tokens', (ctx) => {
+    const appId = ctx.req.param('id');
+    const existing = db.sqlite.query('SELECT id FROM bot_applications WHERE id = ?').get(appId);
+    if (!existing) {
+      throw new NotFoundError({ code: APIErrorCodes.NOT_FOUND, message: 'Application not found' });
+    }
+    let revoked = 0;
+    try {
+      const result = db.sqlite
+        .query('UPDATE oauth2_tokens SET revoked_at = ? WHERE application_id = ? AND revoked_at IS NULL')
+        .run(new Date().toISOString(), appId);
+      revoked = result.changes;
+    } catch {
+      revoked = 0;
+    }
+    return ctx.json({ application_id: appId, revoked });
+  });
+
+  app.delete('/admin/api/applications/:id', (ctx) => {
+    const appId = ctx.req.param('id');
+    const existing = db.sqlite.query('SELECT id FROM bot_applications WHERE id = ?').get(appId);
+    if (!existing) {
+      throw new NotFoundError({ code: APIErrorCodes.NOT_FOUND, message: 'Application not found' });
+    }
+    db.writeTransaction(() => {
+      try {
+        db.sqlite.query('DELETE FROM oauth2_tokens WHERE application_id = ?').run(appId);
+      } catch {
+        // Ignore if oauth2_tokens does not exist in standalone harnesses.
+      }
+      try {
+        db.sqlite.query('DELETE FROM oauth2_authorizations WHERE application_id = ?').run(appId);
+      } catch {
+        // Ignore if oauth2_authorizations does not exist in standalone harnesses.
+      }
+      db.sqlite.query('DELETE FROM bot_applications WHERE id = ?').run(appId);
+    });
     return ctx.body(null, HttpStatus.NO_CONTENT);
   });
 
