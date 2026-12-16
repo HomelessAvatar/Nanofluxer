@@ -19,7 +19,7 @@ bun run dev
 # Typecheck
 bunx tsc --noEmit
 
-# Run full test suite (25 files, in-memory SQLite)
+# Run full test suite (26 files, in-memory SQLite)
 bun test
 
 # Run a single test file
