@@ -560,14 +560,16 @@ describe('Favorites, Self-Assignable Roles, Stage/Voice, OAuth2 Provider, Report
     expect(dlRes.status).toBe(200);
 
     // Klipy, Tenor, favorite-gifs, /ip, /openapi.json, username-suggestions, /users/:user_id
-    expect((await app.request('/v1/klipy/featured')).status).toBe(200);
-    expect((await app.request('/v1/tenor/search?q=cat')).status).toBe(200);
+    const gifHeaders = { headers: { Authorization: user.token } };
+    expect((await app.request('/v1/klipy/featured')).status).toBe(401);
+    expect(await (await app.request('/v1/klipy/featured', gifHeaders)).json()).toEqual({ gifs: [], categories: [] });
+    expect(await (await app.request('/v1/tenor/search?q=cat', gifHeaders)).json()).toEqual([]);
     expect(
       (
         await app.request('/v1/users/@me/favorite-gifs/resolve', {
           method: 'POST',
           headers: { Authorization: user.token, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ urls: ['https://tenor.com/view/1'] }),
+          body: JSON.stringify({ urls: ['http://127.0.0.1/cat.gif'] }),
         })
       ).status,
     ).toBe(200);

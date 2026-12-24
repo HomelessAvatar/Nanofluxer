@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { PNG_IMAGE } from '../helpers/images';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { createHttpApp } from '../../src/app';
 import { loadConfig } from '../../src/config/Config';
@@ -250,7 +251,7 @@ describe('Polls, Webhook Token Endpoints, and Bulk Expressions', () => {
       method: 'POST',
       headers: { Authorization: owner.token, 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        emojis: [{ name: 'party_cat', animated: true }, { name: 'x' }],
+        emojis: [{ name: 'party_cat', image: PNG_IMAGE }, { name: 'x', image: PNG_IMAGE }],
       }),
     });
     expect(emojisBulk.status).toBe(200);
@@ -262,7 +263,7 @@ describe('Polls, Webhook Token Endpoints, and Bulk Expressions', () => {
       method: 'POST',
       headers: { Authorization: owner.token, 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        stickers: [{ name: 'wave_sticker', tags: 'hello' }, { name: '' }],
+        stickers: [{ name: 'wave_sticker', tags: ['hello'], image: PNG_IMAGE }, { name: 'no_image' }],
       }),
     });
     expect(stickersBulk.status).toBe(200);

@@ -4,6 +4,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { AssetService } from '../media/AssetService';
 import type { Context, Hono } from 'hono';
 import { z } from 'zod';
 import { type AppEnv, requireInstanceAdmin } from '../auth/AuthMiddleware';
@@ -41,6 +42,7 @@ export interface AdminControllerDeps {
   snowflakes?: SnowflakeGenerator;
   liveKitService?: LiveKitService;
   attachmentService?: AttachmentService;
+  assetService?: AssetService;
 }
 
 const INVITE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
@@ -808,7 +810,7 @@ export function AdminController(app: Hono<AppEnv>, deps: AdminControllerDeps): v
     return ctx.body(null, HttpStatus.NO_CONTENT);
   });
 
-  app.delete('/admin/api/users/:id', (ctx) => {
+  app.delete('/admin/api/users/:id', async (ctx) => {
     const targetId = ctx.req.param('id');
     const actor = ctx.get('user')!;
     if (targetId === actor.id) {
@@ -833,12 +835,15 @@ export function AdminController(app: Hono<AppEnv>, deps: AdminControllerDeps): v
       });
     }
 
+    const pictures = deps.assetService?.currentHashes('users', targetId);
     db.writeTransaction(() => {
       db.sqlite
         .query("UPDATE sessions SET revoked_at = datetime('now') WHERE user_id = ? AND revoked_at IS NULL")
         .run(targetId);
       db.sqlite.query('DELETE FROM users WHERE id = ?').run(targetId);
     });
+    await deps.assetService?.removeOwned(`avatars/${targetId}`, pictures?.avatar_hash ?? null);
+    await deps.assetService?.removeOwned(`banners/${targetId}`, pictures?.banner_hash ?? null);
 
     deps.bus?.emit('USER_DISABLED', { id: targetId });
     return ctx.body(null, HttpStatus.NO_CONTENT);

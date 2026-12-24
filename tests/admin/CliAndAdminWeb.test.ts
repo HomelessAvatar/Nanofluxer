@@ -160,7 +160,7 @@ describe('Optional /admin Web Panel', () => {
       counts: { users: number; guilds: number };
       server: { webEnabled: boolean };
     };
-    expect(statusJson.version).toBe('0.4.2');
+    expect(statusJson.version).toBe('0.5.0');
     expect(statusJson.counts.users).toBe(2);
     expect(statusJson.counts.guilds).toBe(1);
     expect(statusJson.server.webEnabled).toBe(true);
@@ -197,10 +197,10 @@ describe('Optional /admin Web Panel', () => {
 });
 
 describe('Admin CLI (nanofluxer ctl & --version)', () => {
-  test('--version prints 0.4.2 and exits 0', async () => {
+  test('--version prints 0.5.0 and exits 0', async () => {
     const result = await runCli(['--version']);
     expect(result.exitCode).toBe(0);
-    expect(result.stdout.trim()).toBe('0.4.2');
+    expect(result.stdout.trim()).toBe('0.5.0');
   });
 
   test('ctl init, setup-token, users, status, and backup create valid SQLite backup', async () => {
@@ -250,7 +250,7 @@ describe('Admin CLI (nanofluxer ctl & --version)', () => {
       version: string;
       counts: { users: number };
     };
-    expect(statusPayload.version).toBe('0.4.2');
+    expect(statusPayload.version).toBe('0.5.0');
     expect(statusPayload.counts.users).toBe(1);
 
     const backupResult = await runCli(['ctl', 'backup', backupPath, '--config', configPath], {
@@ -358,7 +358,6 @@ describe('Supervisor config generation', () => {
         livekitApiSecret: 'nfsecret-super-long-32-chars-minimum',
         tcpPort: 7881,
         udpPort: 7882,
-        dynacast: true,
       },
       media: { dataDir: join(dir, 'media'), publicCaddyServe: true },
     });
@@ -370,7 +369,7 @@ describe('Supervisor config generation', () => {
     expect(existsSync(files.caddyfilePath)).toBe(true);
 
     const livekitYaml = readFileSync(files.livekitConfigPath, 'utf8');
-    expect(livekitYaml).toContain('dynacast: true');
+    expect(livekitYaml).not.toContain('dynacast');
     expect(livekitYaml).toContain('tcp_port: 7881');
     expect(livekitYaml).toContain('udp_port: 7882');
 
@@ -450,7 +449,7 @@ describe('Supervisor config generation', () => {
         expect(html).toContain(`id="view-${tab}"`);
       }
       expect(html).toContain('id="version-badge"');
-      expect(html).toContain('v0.4.2');
+      expect(html).toContain('v0.5.0');
       expect(html).toContain('id="detail-drawer"');
       expect(html).toContain('id="stages-tbody"');
       expect(html).toContain('id="applications-tbody"');

@@ -19,7 +19,7 @@ bun run dev
 # Typecheck
 bunx tsc --noEmit
 
-# Run full test suite (27 files, in-memory SQLite)
+# Run full test suite (33 files, in-memory SQLite)
 bun test
 
 # Run a single test file
@@ -37,6 +37,8 @@ On Windows PowerShell, `.\dist\nanofluxer.exe --version` verifies the compiled b
 - All tests live under `tests/` and mirror the `src/` module layout.
 - Tests create isolated harnesses using `openDatabase(':memory:')`, a fresh `EphemeralStore`, `EventBus`, and `createHttpApp(...)` so suites run fast and deterministically without touching disk state or external networks.
 - Gateway and Voice tests spin up real ephemeral `Bun.serve` sockets on port `0` (`tests/gateway/GatewayServer.test.ts`, `tests/voice/VoiceAndLiveKit.test.ts`).
+- `tests/setup.ts` (preloaded through `bunfig.toml`) points media storage at a temporary directory, so tests never write into the repository. `tests/helpers/live.ts` starts an app with a real Gateway socket.
+- Voice tests replace the LiveKit API with a fake. After changing `LiveKitService.ts` or the generated `livekit.yaml`, also try them with a real `livekit-server`.
 - Every bug fix or new endpoint should include a regression test in the matching test file.
 
 ## Verifying Fluxer Protocol Compatibility
@@ -53,8 +55,8 @@ When adding an endpoint or debugging a client error (Web, Desktop, or Android):
 
 ## Adding Database Migrations
 
-1. Add a new sequentially numbered SQL file under `src/db/migrations/` (next available: `0008_<name>.sql`).
-2. Never make breaking edits to already-released migration files (`0001`..`0007`).
+1. Add a new sequentially numbered SQL file under `src/db/migrations/` (next available: `0009_<name>.sql`).
+2. Never make breaking edits to already-released migration files (`0001`..`0008`).
 3. Verify that both fresh `:memory:` databases and upgrades from previous schemas pass `bun test tests/db/Database.test.ts`.
 
 ## Release Checklist

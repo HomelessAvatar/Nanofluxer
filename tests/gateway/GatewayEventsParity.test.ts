@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { PNG_IMAGE } from '../helpers/images';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { createHttpApp } from '../../src/app';
 import { AuthService } from '../../src/auth/AuthService';
@@ -203,7 +204,7 @@ describe('Gateway Dispatch Events Parity', () => {
     await h.app.request(`/v1/guilds/${guild.id}/emojis`, {
       method: 'POST',
       headers: { Authorization: owner.token, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: 'gw_emoji' }),
+      body: JSON.stringify({ name: 'gw_emoji', image: PNG_IMAGE }),
     });
     expect((await ws.waitFor((f) => f.t === 'GUILD_EMOJIS_UPDATE', 'GUILD_EMOJIS_UPDATE')).d.guild_id).toBe(guild.id);
 
@@ -211,7 +212,7 @@ describe('Gateway Dispatch Events Parity', () => {
     await h.app.request(`/v1/guilds/${guild.id}/stickers`, {
       method: 'POST',
       headers: { Authorization: owner.token, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: 'gw_sticker' }),
+      body: JSON.stringify({ name: 'gw_sticker', image: PNG_IMAGE }),
     });
     expect((await ws.waitFor((f) => f.t === 'GUILD_STICKERS_UPDATE', 'GUILD_STICKERS_UPDATE')).d.guild_id).toBe(guild.id);
 

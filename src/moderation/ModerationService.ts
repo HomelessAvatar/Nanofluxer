@@ -21,6 +21,7 @@ import {
   assertPermission,
   computeBasePermissions,
   hasPermission,
+  outranksMember,
 } from '../permissions/Permissions';
 import type { EphemeralStore } from '../runtime/EphemeralStore';
 import type { EventBus } from '../runtime/EventBus';
@@ -51,8 +52,13 @@ export interface UpdateMemberInput {
   roles?: string[];
   mute?: boolean;
   deaf?: boolean;
+  /** Voice channel the member is being moved to, `null` to disconnect them. The caller performs the move. */
+  channel_id?: string | null;
   communication_disabled_until?: string | null;
   timeout_reason?: string | null;
+  /** Hashes of already stored pictures; only set for the member's own profile. */
+  avatar_hash?: string | null;
+  banner_hash?: string | null;
 }
 
 interface GuildRow {
@@ -239,10 +245,7 @@ export class ModerationService {
     if (targetUserId === guild.owner_id) {
       throw new MissingPermissionsError(`Cannot ${actionName} the guild owner`);
     }
-    if (
-      guild.owner_id !== actorId &&
-      this.getHighestRolePosition(guild.id, targetUserId) >= this.getHighestRolePosition(guild.id, actorId)
-    ) {
+    if (!outranksMember(this.db, guild.id, actorId, targetUserId)) {
       throw new MissingPermissionsError();
     }
   }
@@ -568,12 +571,27 @@ export class ModerationService {
   }
 
   /** Updates a guild member (nickname, roles, voice mute/deaf, or communication timeout) and writes audit logs. */
+  getMemberImages(guildId: string, userId: string): { avatar_hash: string | null; banner_hash: string | null } {
+    return (
+      (this.db.sqlite
+        .query('SELECT avatar_hash, banner_hash FROM guild_members WHERE guild_id = ? AND user_id = ?')
+        .get(guildId, userId) as { avatar_hash: string | null; banner_hash: string | null } | null) ?? {
+        avatar_hash: null,
+        banner_hash: null,
+      }
+    );
+  }
+
   updateMember(
     actorId: string,
     guildId: string,
     targetUserId: string,
     input: UpdateMemberInput,
-    options: { reason?: string | null } = {},
+    options: {
+      reason?: string | null;
+      /** Runs once the request is known to be allowed and before anything is stored; may throw to refuse it. */
+      beforeCommit?: () => void;
+    } = {},
   ): Record<string, unknown> {
     const guild = this.assertGuildMember(guildId, actorId);
     const targetMember = this.db.sqlite
@@ -613,6 +631,13 @@ export class ModerationService {
         this.assertCanActOnTarget(guild, actorId, targetUserId, 'deafen');
       }
       nextDeaf = input.deaf ? 1 : 0;
+    }
+
+    if (input.channel_id !== undefined) {
+      assertPermission(this.db, guildId, null, actorId, PermissionBits.MOVE_MEMBERS);
+      if (!isSelf) {
+        this.assertCanActOnTarget(guild, actorId, targetUserId, 'move');
+      }
     }
 
     let nextTimeout = targetMember.communication_disabled_until
@@ -689,6 +714,9 @@ export class ModerationService {
       nextRoleIds = requested;
     }
 
+    options.beforeCommit?.();
+    const previousVoiceChannelId = this.store?.getUserVoiceState(targetUserId)?.channelId ?? null;
+
     const prevSnapshot: Record<string, unknown> = {
       nick: targetMember.nick,
       mute: Boolean(targetMember.mute),
@@ -702,10 +730,19 @@ export class ModerationService {
       this.db.sqlite
         .query(
           `UPDATE guild_members
-           SET nick = ?, mute = ?, deaf = ?, communication_disabled_until = ?
+           SET nick = ?, mute = ?, deaf = ?, communication_disabled_until = ?, avatar_hash = ?, banner_hash = ?
            WHERE guild_id = ? AND user_id = ?`,
         )
-        .run(nextNick, nextMute, nextDeaf, nextTimeout, guildId, targetUserId);
+        .run(
+          nextNick,
+          nextMute,
+          nextDeaf,
+          nextTimeout,
+          input.avatar_hash !== undefined ? input.avatar_hash : targetMember.avatar_hash,
+          input.banner_hash !== undefined ? input.banner_hash : targetMember.banner_hash,
+          guildId,
+          targetUserId,
+        );
 
       if (nextRoleIds !== null) {
         this.db.sqlite
@@ -752,6 +789,19 @@ export class ModerationService {
         target_type: 'user',
         changes: memberChanges,
         reason: effectiveReason,
+      });
+    }
+
+    if (input.channel_id !== undefined && input.channel_id !== previousVoiceChannelId) {
+      this.auditLog.record({
+        guild_id: guildId,
+        actor_id: actorId,
+        action_type:
+          input.channel_id === null ? AuditLogActionType.MEMBER_DISCONNECT : AuditLogActionType.MEMBER_MOVE,
+        target_id: targetUserId,
+        target_type: 'user',
+        changes: computeAuditLogChanges({ channel_id: previousVoiceChannelId }, { channel_id: input.channel_id }),
+        reason: options.reason ?? null,
       });
     }
 

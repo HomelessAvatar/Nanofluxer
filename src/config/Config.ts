@@ -20,7 +20,7 @@ const SmtpConfigSchema = z.object({
 });
 
 const AppConfigSchema = z.object({
-  version: z.string().min(1).default('0.4.2'),
+  version: z.string().min(1).default('0.5.0'),
   server: z
     .object({
       host: z.string().min(1).default('127.0.0.1'),
@@ -72,7 +72,6 @@ const AppConfigSchema = z.object({
       livekitApiSecret: z.string().default(''),
       tcpPort: z.number().int().min(1).max(65535).default(7881),
       udpPort: z.number().int().min(1).max(65535).default(7882),
-      dynacast: z.boolean().default(true),
     })
     .default({}),
   media: z
@@ -86,6 +85,8 @@ const AppConfigSchema = z.object({
       publicCaddyServe: z.boolean().default(false),
     })
     .default({}),
+  linkPreviews: z.object({ enabled: z.boolean().default(true) }).default({}),
+  gif: z.object({ klipyApiKey: z.string().default('') }).default({}),
   push: z
     .object({
       enabled: z.boolean().default(true),
@@ -215,6 +216,8 @@ function envToPartialConfig(env: Record<string, string | undefined>): Record<str
       signedReadUrls: parseBooleanEnv(env.NANOFLUXER_MEDIA_SIGNED_READS),
       publicCaddyServe: parseBooleanEnv(env.NANOFLUXER_MEDIA_PUBLIC_CADDY_SERVE),
     },
+    linkPreviews: { enabled: parseBooleanEnv(env.NANOFLUXER_LINK_PREVIEWS) },
+    gif: { klipyApiKey: env.NANOFLUXER_KLIPY_API_KEY },
     push: {
       enabled: parseBooleanEnv(env.NANOFLUXER_PUSH_ENABLED),
       vapidSubject: env.NANOFLUXER_VAPID_SUBJECT,

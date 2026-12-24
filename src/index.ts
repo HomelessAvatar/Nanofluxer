@@ -10,6 +10,8 @@ import { openDatabase } from './db/Database';
 import { createEmailDriver } from './email/EmailDriver';
 import { GatewayServer } from './gateway/GatewayServer';
 import { GuildService } from './guild/GuildService';
+import { AssetService } from './media/AssetService';
+import { createOutboundServices } from './media/Outbound';
 import { AttachmentService } from './media/AttachmentService';
 import { MessageService } from './message/MessageService';
 import { AuditLogService } from './moderation/AuditLogService';
@@ -60,8 +62,10 @@ export function startNanofluxerServer(config: AppConfig): RunningServer & { live
     attachmentService,
     store,
   });
+  const outbound = createOutboundServices(config, db);
   const messageService = new MessageService({
     db,
+    linkPreviews: outbound.linkPreviews,
     snowflakes,
     store,
     bus,
@@ -72,6 +76,9 @@ export function startNanofluxerServer(config: AppConfig): RunningServer & { live
   const liveKitService = new LiveKitService({ db, config, store, bus, snowflakes });
   const pushDispatcher = new PushDispatcher({ db, config, bus, store, snowflakes });
   pushDispatcher.start();
+  new AssetService(db, storageDriver).importInlineImages().catch((error: unknown) => {
+    console.error('Could not convert pictures from an older version:', error);
+  });
 
   const gateway = new GatewayServer({
     db,
@@ -94,6 +101,7 @@ export function startNanofluxerServer(config: AppConfig): RunningServer & { live
     guildService,
     attachmentService,
     messageService,
+    outbound,
     searchService,
     liveKitService,
     auditLogService,

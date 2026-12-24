@@ -2,7 +2,9 @@
 
 import { randomBytes } from 'node:crypto';
 import { resolveTxt } from 'node:dns/promises';
-import type { Context, Hono } from 'hono';
+import type { AuthService } from '../auth/AuthService';
+import type { BotService } from './BotService';
+import type { Hono } from 'hono';
 import { z } from 'zod';
 import { type AppEnv, requireAuth } from '../auth/AuthMiddleware';
 import { enforceSudo, SudoProofSchema } from '../auth/MfaController';
@@ -27,6 +29,8 @@ export interface EcosystemControllerDeps {
   guildService: GuildService;
   attachmentService: AttachmentService;
   mfaService: MfaService;
+  authService: AuthService;
+  botService: BotService;
   /** DNS TXT lookup, replaceable in tests. */
   resolveTxt?: (hostname: string) => Promise<string[][]>;
 }
@@ -74,9 +78,9 @@ async function parseJson<T extends z.ZodTypeAny>(
   return parsed.data;
 }
 
-/** Registers instance badges, guild discovery, GIFs, unfurl, OAuth2 apps, memes, connections, and entrance sounds. */
+/** Registers instance badges, guild discovery, OAuth2 apps, memes, connections, and entrance sounds. */
 export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemControllerDeps): void {
-  const { db, snowflakes, bus, store, guildService, attachmentService, mfaService } = deps;
+  const { db, snowflakes, bus, store, guildService, attachmentService, mfaService, authService, botService } = deps;
   const lookupTxt = deps.resolveTxt ?? resolveTxt;
   const pendingConnections = new Map<
     string,
@@ -221,32 +225,6 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
       guild: { id: row.guild_id, name: row.guild_name, icon: row.guild_icon },
       channel: { id: row.channel_id, name: row.channel_name, type: row.channel_type },
     });
-  });
-
-  app.get('/emojis/:emoji_id/source', requireAuth, (ctx) => {
-    const row = db.sqlite
-      .query(
-        `SELECT g.id, g.name, g.icon_hash AS icon
-         FROM guild_emojis e
-         JOIN guilds g ON g.id = e.guild_id
-         WHERE e.id = ?`,
-      )
-      .get(ctx.req.param('emoji_id')) as { id: string; name: string; icon: string | null } | null;
-    if (!row) throw new NotFoundError({ message: 'Emoji not found' });
-    return ctx.json({ guild: row });
-  });
-
-  app.get('/stickers/:sticker_id/source', requireAuth, (ctx) => {
-    const row = db.sqlite
-      .query(
-        `SELECT g.id, g.name, g.icon_hash AS icon
-         FROM guild_stickers s
-         JOIN guilds g ON g.id = s.guild_id
-         WHERE s.id = ?`,
-      )
-      .get(ctx.req.param('sticker_id')) as { id: string; name: string; icon: string | null } | null;
-    if (!row) throw new NotFoundError({ message: 'Sticker not found' });
-    return ctx.json({ guild: row });
   });
 
   app.get('/guilds/:guild_id/discovery', requireAuth, (ctx) => {
@@ -414,25 +392,6 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
     });
   });
 
-  // --- GIFs, Geolocation & Unfurl ---
-  app.get('/gifs/featured', (ctx) => ctx.json({ categories: [], gifs: [] }));
-  app.get('/gifs/trending', (ctx) => ctx.json({ gifs: [] }));
-  app.get('/gifs/search', (ctx) => ctx.json({ gifs: [] }));
-  app.get('/gifs/suggest', (ctx) => ctx.json({ suggestions: [] }));
-  app.post('/gifs/register-share', requireAuth, (ctx) => ctx.body(null, 204));
-
-  app.get('/klipy/featured', (ctx) => ctx.json({ categories: [], gifs: [] }));
-  app.get('/klipy/trending-gifs', (ctx) => ctx.json([]));
-  app.get('/klipy/search', (ctx) => ctx.json([]));
-  app.get('/klipy/suggest', (ctx) => ctx.json([]));
-  app.post('/klipy/register-share', requireAuth, (ctx) => ctx.body(null, 204));
-
-  app.get('/tenor/featured', (ctx) => ctx.json({ categories: [], gifs: [] }));
-  app.get('/tenor/trending-gifs', (ctx) => ctx.json([]));
-  app.get('/tenor/search', (ctx) => ctx.json([]));
-  app.get('/tenor/suggest', (ctx) => ctx.json([]));
-  app.post('/tenor/register-share', requireAuth, (ctx) => ctx.body(null, 204));
-
   app.get('/ip', (ctx) => {
     return ctx.json({
       countryCode: null,
@@ -445,26 +404,18 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
     });
   });
 
-  app.get('/unfurl', requireAuth, (ctx) => {
-    const url = ctx.req.query('url') ?? '';
-    return ctx.json({ url, embeds: [] });
-  });
-  app.post('/unfurl', requireAuth, async (ctx) => {
-    const body = await parseJson(ctx.req.text(), z.object({ urls: z.array(z.string()).max(10).optional(), url: z.string().optional() }), true);
-    const urls = body.urls ?? (body.url ? [body.url] : []);
-    return ctx.json(urls.map((url) => ({ url, embeds: [] })));
-  });
-
   // --- OAuth2 Applications & Authorizations ---
   const APPLICATION_COLUMNS =
-    'id, owner_id, bot_user_id, name, description, icon_hash AS icon, public_key, flags, intents, created_at, redirect_uris_json';
+    'id, owner_id, bot_user_id, name, description, icon_hash AS icon, public_key, flags, intents, created_at, redirect_uris_json, bot_public, bot_require_code_grant';
   const serializeApplication = (row: Record<string, unknown>) => {
-    const { redirect_uris_json: redirectUris, ...rest } = row;
+    const { redirect_uris_json: redirectUris, bot_user_id: botUserId, ...rest } = row;
+    const bot = botService.describe(botUserId as string | null);
     return {
       ...rest,
       redirect_uris: parseRedirectUris(redirectUris as string | null),
-      bot_public: true,
-      bot_require_code_grant: false,
+      bot_public: Boolean(row.bot_public),
+      bot_require_code_grant: Boolean(row.bot_require_code_grant),
+      ...(bot ? { bot } : {}),
     };
   };
   const getOwnedApplication = (appId: string, userId: string) => {
@@ -475,6 +426,7 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
     return row;
   };
   const generateClientSecret = () => `sec_${randomBytes(32).toString('hex')}`;
+  const botOptionsSchema = { bot_public: z.boolean().optional(), bot_require_code_grant: z.boolean().optional() };
   const redirectUrisSchema = z
     .array(z.string().max(2048).refine(isValidRedirectUri, 'Redirect URIs must be absolute http(s) URLs without a fragment'))
     .max(10)
@@ -494,6 +446,17 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
 
   app.get('/oauth2/applications/@me', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
+    if (user.is_bot) {
+      const row = db.sqlite.query(`SELECT ${APPLICATION_COLUMNS} FROM bot_applications WHERE bot_user_id = ?`).get(user.id);
+      if (!row) throw new NotFoundError({ message: 'Application not found' });
+      const application = row as Record<string, unknown>;
+      const owner = authService.getUserById(application.owner_id as string);
+      return ctx.json({
+        ...serializeApplication(application),
+        verify_key: application.public_key,
+        owner: owner && authService.toPartialUser(owner),
+      });
+    }
     return ctx.json(listMyApplications(user.id));
   });
 
@@ -618,25 +581,34 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
         name: z.string().trim().min(1).max(80),
         description: z.string().max(400).nullable().optional(),
         redirect_uris: redirectUrisSchema,
+        ...botOptionsSchema,
       }),
     );
     const id = snowflakes.generateString();
     const clientSecret = generateClientSecret();
-    db.sqlite
-      .query(
-        `INSERT INTO bot_applications (id, owner_id, name, description, public_key, client_secret_hash, redirect_uris_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        id,
-        user.id,
-        body.name,
-        body.description ?? null,
-        randomBytes(32).toString('hex'),
-        sha256Hex(clientSecret),
-        JSON.stringify(body.redirect_uris ?? []),
-      );
-    return ctx.json({ ...serializeApplication(getOwnedApplication(id, user.id)), client_secret: clientSecret }, 201);
+    // One transaction, so a bot that cannot be created leaves no application behind.
+    const token = db.writeTransaction(() => {
+      db.sqlite
+        .query(
+          `INSERT INTO bot_applications
+             (id, owner_id, name, description, public_key, client_secret_hash, redirect_uris_json, bot_public, bot_require_code_grant)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          user.id,
+          body.name,
+          body.description ?? null,
+          randomBytes(32).toString('hex'),
+          sha256Hex(clientSecret),
+          JSON.stringify(body.redirect_uris ?? []),
+          body.bot_public === false ? 0 : 1,
+          body.bot_require_code_grant ? 1 : 0,
+        );
+      return botService.create(id, body.name);
+    });
+    const application = serializeApplication(getOwnedApplication(id, user.id));
+    return ctx.json({ ...application, bot: { ...application.bot, token }, client_secret: clientSecret }, 201);
   });
 
   app.get('/oauth2/applications/:application_id', requireAuth, (ctx) => {
@@ -654,15 +626,22 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
         name: z.string().trim().min(1).max(80).optional(),
         description: z.string().max(400).nullable().optional(),
         redirect_uris: redirectUrisSchema,
+        ...botOptionsSchema,
       }),
       true,
     );
     db.sqlite
-      .query('UPDATE bot_applications SET name = ?, description = ?, redirect_uris_json = ? WHERE id = ?')
+      .query(
+        `UPDATE bot_applications SET name = ?, description = ?, redirect_uris_json = ?,
+           bot_public = COALESCE(?, bot_public), bot_require_code_grant = COALESCE(?, bot_require_code_grant)
+         WHERE id = ?`,
+      )
       .run(
         body.name ?? (row.name as string),
         body.description !== undefined ? body.description : (row.description as string | null),
         body.redirect_uris !== undefined ? JSON.stringify(body.redirect_uris ?? []) : (row.redirect_uris_json as string),
+        body.bot_public === undefined ? null : Number(body.bot_public),
+        body.bot_require_code_grant === undefined ? null : Number(body.bot_require_code_grant),
         appId,
       );
     return ctx.json(serializeApplication(getOwnedApplication(appId, user.id)));
@@ -673,6 +652,7 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
     const appId = ctx.req.param('application_id');
     getOwnedApplication(appId, user.id);
     await enforceSudo(ctx, mfaService, await parseJson(ctx.req.text(), SudoProofSchema, true));
+    await botService.remove(botService.getApplication(appId)!);
     db.writeTransaction(() => {
       db.sqlite.query('DELETE FROM oauth2_tokens WHERE application_id = ?').run(appId);
       db.sqlite.query('DELETE FROM oauth2_authorizations WHERE application_id = ?').run(appId);
@@ -681,15 +661,29 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
     return ctx.body(null, 204);
   });
 
-  const botAccountsUnsupported = (ctx: Context<AppEnv>): never => {
-    getOwnedApplication(ctx.req.param('application_id')!, ctx.get('user')!.id);
-    throw new BadRequestError({
-      code: APIErrorCodes.NOT_IMPLEMENTED,
-      message: 'Bot accounts are not supported on this server',
-    });
-  };
-  app.post('/oauth2/applications/:application_id/bot/reset-token', requireAuth, botAccountsUnsupported);
-  app.patch('/oauth2/applications/:application_id/bot', requireAuth, botAccountsUnsupported);
+  app.post('/oauth2/applications/:application_id/bot/reset-token', requireAuth, async (ctx) => {
+    const appId = ctx.req.param('application_id');
+    getOwnedApplication(appId, ctx.get('user')!.id);
+    await enforceSudo(ctx, mfaService, await parseJson(ctx.req.text(), SudoProofSchema, true));
+    const token = botService.resetToken(botService.getApplication(appId)!);
+    return ctx.json({ token, bot: { ...botService.describe(botService.getApplication(appId)!.bot_user_id), token } });
+  });
+
+  app.patch('/oauth2/applications/:application_id/bot', requireAuth, async (ctx) => {
+    const appId = ctx.req.param('application_id');
+    getOwnedApplication(appId, ctx.get('user')!.id);
+    const body = await parseBodySchema(
+      ctx.req.text(),
+      z.object({
+        username: z.string().trim().regex(/^[a-zA-Z0-9_]{1,32}$/).optional(),
+        avatar: z.string().nullable().optional(),
+        banner: z.string().nullable().optional(),
+        bio: z.string().max(320).nullable().optional(),
+      }),
+      true,
+    );
+    return ctx.json(await botService.updateProfile(botService.getApplication(appId)!, body));
+  });
 
   app.post('/oauth2/applications/:application_id/client-secret/reset', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
@@ -705,10 +699,22 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
 
   app.get('/oauth2/applications/:application_id/public', (ctx) => {
     const row = db.sqlite
-      .query('SELECT id, name, description, icon_hash AS icon, flags FROM bot_applications WHERE id = ?')
-      .get(ctx.req.param('application_id'));
+      .query(`SELECT ${APPLICATION_COLUMNS} FROM bot_applications WHERE id = ?`)
+      .get(ctx.req.param('application_id')) as Record<string, unknown> | null;
     if (!row) throw new NotFoundError({ message: 'Application not found' });
-    return ctx.json(row);
+    const viewer = ctx.get('user');
+    const bot = botService.describe(row.bot_user_id as string | null);
+    return ctx.json({
+      id: row.id,
+      name: row.name,
+      icon: bot?.avatar ?? row.icon,
+      description: row.description ?? bot?.bio ?? null,
+      redirect_uris: parseRedirectUris(row.redirect_uris_json as string | null),
+      scopes: bot ? ['bot'] : [],
+      bot_public: Boolean(row.bot_public) || viewer?.id === row.owner_id,
+      bot,
+      current_user: viewer ? authService.toPartialUser(viewer) : null,
+    });
   });
 
   app.get('/oauth2/@me/authorizations', requireAuth, (ctx) => {
@@ -907,12 +913,6 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
     return { ...row, name: nextName };
   };
 
-  const handleResolveFavoriteGifs = async (bodyText: Promise<string>) => {
-    const body = await parseBodySchema(bodyText, z.object({ urls: z.array(z.string()).max(50).optional() }), true);
-    const entries = (body.urls ?? []).map((url) => ({ url, resolved: url }));
-    return { entries, gifs: entries };
-  };
-
   // Literal @me routes registered before parameterized :user_id routes
   app.get('/users/@me/memes', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
@@ -935,10 +935,6 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
     db.sqlite.query('DELETE FROM user_favorite_memes WHERE id = ? AND user_id = ?').run(ctx.req.param('meme_id'), user.id);
     return ctx.body(null, 204);
   });
-  app.post('/users/@me/favorite-gifs/resolve', requireAuth, async (ctx) => {
-    return ctx.json(await handleResolveFavoriteGifs(ctx.req.text()));
-  });
-
   app.get('/users/:user_id/memes', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
     const targetUserId = resolveMemeUserId(ctx.req.param('user_id'), user.id);
@@ -968,13 +964,6 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
     const targetUserId = resolveMemeUserId(ctx.req.param('user_id'), user.id);
     db.sqlite.query('DELETE FROM user_favorite_memes WHERE id = ? AND user_id = ?').run(ctx.req.param('meme_id'), targetUserId);
     return ctx.body(null, 204);
-  });
-
-  app.post('/users/:user_id/favorite-gifs/resolve', requireAuth, async (ctx) => {
-    const user = ctx.get('user')!;
-    resolveMemeUserId(ctx.req.param('user_id'), user.id);
-    const { gifs } = await handleResolveFavoriteGifs(ctx.req.text());
-    return ctx.json({ gifs });
   });
 
   // --- Connections ---

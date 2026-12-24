@@ -1,6 +1,6 @@
 # Deployment & Packaging Guide
 
-Nanofluxer `v0.4.2` is designed for single-host deployment with **Caddy** (TLS + `fluxer_app` SPA), **LiveKit** (WebRTC SFU), and the compiled **Nanofluxer** binary.
+Nanofluxer `v0.5.0` is designed for single-host deployment with **Caddy** (TLS + `fluxer_app` SPA), **LiveKit** (WebRTC SFU), and the compiled **Nanofluxer** binary.
 
 ---
 
@@ -10,7 +10,7 @@ Nanofluxer `v0.4.2` is designed for single-host deployment with **Caddy** (TLS +
 | :--- | :--- | :--- |
 | **Caddy** | `80/tcp`, `443/tcp` | Edge TLS, proxies API/Gateway/LiveKit, serves `fluxer_app` SPA on `/` |
 | **Nanofluxer** | `18080/tcp` (localhost) | HTTP API (`/v1/*`, `/*`), WebSocket Gateway (`/gateway`), Media, Push, optional `/admin` |
-| **LiveKit Server** | `17880/tcp` (localhost), `7881/tcp`, `7882/udp` | WebRTC SFU signaling (`/livekit*` via Caddy) and media transport (`dynacast: true`) |
+| **LiveKit Server** | `17880/tcp` (localhost), `7881/tcp`, `7882/udp` | WebRTC SFU signaling (`/livekit*` via Caddy) and media transport |
 
 > Ensure firewall rules allow `80/tcp`, `443/tcp`, `7881/tcp`, and `7882/udp`. For 4K 120 FPS screen sharing, increase Linux kernel UDP buffers (for example `net.core.rmem_max=8388608` and `net.core.wmem_max=8388608` in `/etc/sysctl.d/99-livekit.conf`) so LiveKit does not drop high-bitrate WebRTC packets.
 
@@ -34,7 +34,7 @@ Use `--no-livekit` or `--no-caddy` if you manage either service externally.
 Ready-to-use templates live in [`deploy/`](../deploy):
 
 - [`deploy/Caddyfile.template`](../deploy/Caddyfile.template): Proxies `/.well-known/*`, `/_health`, `/v1/*`, `/gateway*`, `/auth/callback`, `/admin*`, `/brand/*`, `/media*`, `/internal/*` to Nanofluxer (`127.0.0.1:18080`), `/livekit*` to LiveKit (`127.0.0.1:17880`), and falls through to `/srv/fluxer_app/index.html` (including `/auth/sso/callback` for browser OIDC).
-- [`deploy/livekit.yaml.template`](../deploy/livekit.yaml.template): Configures `rtc.tcp_port: 7881`, `rtc.udp_port: 7882`, `room.dynacast: true`, and webhook delivery to `http://127.0.0.1:18080/internal/livekit/webhook`.
+- [`deploy/livekit.yaml.template`](../deploy/livekit.yaml.template): Configures `rtc.tcp_port: 7881`, `rtc.udp_port: 7882`, and webhook delivery to `http://127.0.0.1:18080/internal/livekit/webhook`.
 - [`deploy/systemd/nanofluxer.service`](../deploy/systemd/nanofluxer.service): Hardened `systemd` unit running `nanofluxer supervisor`.
 
 ---
@@ -42,7 +42,7 @@ Ready-to-use templates live in [`deploy/`](../deploy):
 ## Option 3: Docker & Docker Compose
 
 A ready-to-use multi-service template is provided in [`deploy/compose.yaml`](../deploy/compose.yaml), which runs:
-- `nanofluxer` (`ghcr.io/homelessavatar/nanofluxer:0.4.2`)
+- `nanofluxer` (`ghcr.io/homelessavatar/nanofluxer:0.5.0`)
 - `livekit` (`livekit/livekit-server:latest` on `7881/tcp` + `7882/udp`)
 - `fluxer-app` (`ghcr.io/fluxerapp/fluxer-app-proxy:latest` serving the official Fluxer web client)
 

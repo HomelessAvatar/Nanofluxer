@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { PNG_IMAGE } from '../helpers/images';
 import { describe, expect, test } from 'bun:test';
 import { createHttpApp } from '../../src/app';
 import { loadConfig } from '../../src/config/Config';
@@ -95,6 +96,17 @@ describe('Social, Guild Extensions & Ecosystem Modules', () => {
       expect(blockRes.status).toBe(200);
       expect(((await blockRes.json()) as { type: number }).type).toBe(2);
 
+      const blockedDm = await app.request('/v1/users/@me/channels', {
+        method: 'POST',
+        headers: { Authorization: alice.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ recipient_id: bob.user_id }),
+      });
+      expect(blockedDm.status).toBe(403);
+      await app.request(`/v1/users/@me/relationships/${bob.user_id}`, {
+        method: 'DELETE',
+        headers: { Authorization: alice.token },
+      });
+
       // DM channel + Pin DM + Message + Saved Message
       const dmRes = await app.request('/v1/users/@me/channels', {
         method: 'POST',
@@ -168,9 +180,9 @@ describe('Social, Guild Extensions & Ecosystem Modules', () => {
       const emojiRes = await app.request(`/v1/guilds/${guild.id}/emojis`, {
         method: 'POST',
         headers: { Authorization: owner.token, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: 'nanowave', animated: true }),
+        body: JSON.stringify({ name: 'nanowave', image: PNG_IMAGE }),
       });
-      expect(emojiRes.status).toBe(201);
+      expect(emojiRes.status).toBe(200);
       const emoji = (await emojiRes.json()) as { id: string };
       expect((await app.request(`/v1/guilds/${guild.id}/emojis`, { headers: { Authorization: owner.token } })).status).toBe(200);
       expect((await app.request(`/v1/emojis/${emoji.id}/metadata`, { headers: { Authorization: owner.token } })).status).toBe(200);
@@ -179,9 +191,9 @@ describe('Social, Guild Extensions & Ecosystem Modules', () => {
       const stickerRes = await app.request(`/v1/guilds/${guild.id}/stickers`, {
         method: 'POST',
         headers: { Authorization: owner.token, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: 'hi_sticker', tags: 'wave' }),
+        body: JSON.stringify({ name: 'hi_sticker', tags: ['wave'], image: PNG_IMAGE }),
       });
-      expect(stickerRes.status).toBe(201);
+      expect(stickerRes.status).toBe(200);
 
       // Webhooks + Execute
       const whRes = await app.request(`/v1/channels/${guild.system_channel_id}/webhooks`, {
@@ -239,7 +251,7 @@ describe('Social, Guild Extensions & Ecosystem Modules', () => {
       });
       expect(appRes.status).toBe(201);
       const oauthApp = (await appRes.json()) as { id: string };
-      expect((await app.request(`/v1/oauth2/applications/${oauthApp.id}/bot/reset-token`, { method: 'POST', headers: { Authorization: owner.token } })).status).toBe(400);
+      expect((await app.request(`/v1/oauth2/applications/${oauthApp.id}/bot/reset-token`, { method: 'POST', headers: { Authorization: owner.token } })).status).toBe(403);
 
       // Memes & Entrance Sounds & GIFs & Unfurl
       const memeRes = await app.request('/v1/users/@me/memes', {
@@ -256,14 +268,14 @@ describe('Social, Guild Extensions & Ecosystem Modules', () => {
       });
       expect(soundRes.status).toBe(201);
 
-      expect((await app.request('/v1/gifs/trending')).status).toBe(200);
+      expect((await app.request('/v1/gifs/trending', { headers: { Authorization: owner.token } })).status).toBe(200);
       expect((await app.request('/v1/instance/badges')).status).toBe(200);
       expect(
         (
           await app.request('/v1/unfurl', {
             method: 'POST',
             headers: { Authorization: owner.token, 'Content-Type': 'application/json' },
-            body: JSON.stringify({ urls: ['https://example.com'] }),
+            body: JSON.stringify({ url: 'http://127.0.0.1/' }),
           })
         ).status,
       ).toBe(200);
@@ -544,7 +556,7 @@ describe('Social, Guild Extensions & Ecosystem Modules', () => {
         await app.request(`/v1/guilds/${guild.id}/emojis`, {
           method: 'POST',
           headers: { Authorization: alice.token, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: 'wave', animated: false }),
+          body: JSON.stringify({ name: 'wave', image: PNG_IMAGE }),
         })
       ).json()) as { id: string };
 
@@ -552,7 +564,7 @@ describe('Social, Guild Extensions & Ecosystem Modules', () => {
         await app.request(`/v1/guilds/${guild.id}/stickers`, {
           method: 'POST',
           headers: { Authorization: alice.token, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: 'party', tags: 'party', format_type: 1 }),
+          body: JSON.stringify({ name: 'party', tags: ['party'], image: PNG_IMAGE }),
         })
       ).json()) as { id: string };
 
@@ -560,13 +572,23 @@ describe('Social, Guild Extensions & Ecosystem Modules', () => {
         headers: { Authorization: bob.token },
       });
       expect(emojiSource.status).toBe(200);
-      expect(await emojiSource.json()).toEqual({ guild: { id: guild.id, name: 'Discovery Showcase', icon: null } });
+      expect(await emojiSource.json()).toEqual({
+        id: guild.id,
+        name: 'Discovery Showcase',
+        icon: null,
+        features: ['DISCOVERABLE'],
+      });
 
       const stickerSource = await app.request(`/v1/stickers/${sticker.id}/source`, {
         headers: { Authorization: bob.token },
       });
       expect(stickerSource.status).toBe(200);
-      expect(await stickerSource.json()).toEqual({ guild: { id: guild.id, name: 'Discovery Showcase', icon: null } });
+      expect(await stickerSource.json()).toEqual({
+        id: guild.id,
+        name: 'Discovery Showcase',
+        icon: null,
+        features: ['DISCOVERABLE'],
+      });
 
       expect((await app.request('/v1/emojis/999999/source', { headers: { Authorization: bob.token } })).status).toBe(404);
       expect((await app.request('/v1/stickers/999999/source', { headers: { Authorization: bob.token } })).status).toBe(404);
@@ -611,12 +633,10 @@ describe('Social, Guild Extensions & Ecosystem Modules', () => {
       const resolveById = await app.request(`/v1/users/${alice.user_id}/favorite-gifs/resolve`, {
         method: 'POST',
         headers: { Authorization: alice.token, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ urls: ['https://cdn.example.com/funny.gif'] }),
+        body: JSON.stringify({ urls: ['http://127.0.0.1/funny.gif'] }),
       });
       expect(resolveById.status).toBe(200);
-      expect(await resolveById.json()).toEqual({
-        gifs: [{ url: 'https://cdn.example.com/funny.gif', resolved: 'https://cdn.example.com/funny.gif' }],
-      });
+      expect(await resolveById.json()).toEqual({ entries: [] });
 
       const resolveOther = await app.request(`/v1/users/${alice.user_id}/favorite-gifs/resolve`, {
         method: 'POST',

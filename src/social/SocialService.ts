@@ -142,7 +142,7 @@ export class SocialService {
     } else {
       target =
         (this.db.sqlite
-          .query('SELECT * FROM users WHERE LOWER(username) = LOWER(?) AND disabled = 0')
+          .query('SELECT * FROM users WHERE LOWER(username) = LOWER(?) AND disabled = 0 AND is_bot = 0')
           .get(username.trim()) as UserRecord | null) ?? null;
     }
 
@@ -163,6 +163,10 @@ export class SocialService {
     const target = this.authService.getUserById(targetUserId);
     if (!target || target.disabled) {
       throw new NotFoundError({ message: 'User not found' });
+    }
+
+    if (target.is_bot && requestedType !== RelationshipTypes.BLOCKED) {
+      throw new BadRequestError({ code: APIErrorCodes.BAD_REQUEST, message: 'Bots cannot be added as friends' });
     }
 
     const nowIso = new Date().toISOString();

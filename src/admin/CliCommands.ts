@@ -14,7 +14,7 @@ import { AttachmentService } from '../media/AttachmentService';
 import { EphemeralStore } from '../runtime/EphemeralStore';
 import { LocalStorageDriver } from '../storage/LocalStorageDriver';
 
-export const NANOFLUXER_VERSION = '0.4.2';
+export const NANOFLUXER_VERSION = '0.5.0';
 
 export interface CliIo {
   cwd?: string;

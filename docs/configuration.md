@@ -2,7 +2,7 @@
 
 Nanofluxer loads configuration in the following precedence order (later sources override earlier ones):
 
-1. Built-in defaults (`0.4.2`)
+1. Built-in defaults (`0.5.0`)
 2. Config file (`--config <path>`, `NANOFLUXER_CONFIG`, or auto-detected `./nanofluxer.toml` / `./nanofluxer.json`)
 3. Environment variables (`NANOFLUXER_*`)
 4. CLI flags (`--host`, `--port`, `--db`, `--cli-only`, `--web-admin`)
@@ -13,7 +13,7 @@ Nanofluxer loads configuration in the following precedence order (later sources 
 ## Example `nanofluxer.toml`
 
 ```toml
-version = "0.4.2"
+version = "0.5.0"
 
 [server]
 host = "127.0.0.1"
@@ -60,7 +60,6 @@ livekitApiKey = ""
 livekitApiSecret = ""
 tcpPort = 7881
 udpPort = 7882
-dynacast = true
 
 [media]
 dataDir = "./data/media"
@@ -70,6 +69,12 @@ signedReadUrls = true
 readUrlTtlSeconds = 3600
 uploadUrlTtlSeconds = 900
 publicCaddyServe = false
+
+[linkPreviews]
+enabled = true # fetch linked pages to show previews
+
+[gif]
+klipyApiKey = "" # GIF search stays empty without a key
 
 [push]
 enabled = true
@@ -118,6 +123,8 @@ cliOnly = true
 | `NANOFLUXER_MEDIA_SIGNING_SECRET` | `media.signingSecret` | `""` |
 | `NANOFLUXER_MEDIA_SIGNED_READS` | `media.signedReadUrls` | `true` |
 | `NANOFLUXER_MEDIA_PUBLIC_CADDY_SERVE` | `media.publicCaddyServe` | `false` |
+| `NANOFLUXER_LINK_PREVIEWS` | `linkPreviews.enabled` | `true` |
+| `NANOFLUXER_KLIPY_API_KEY` | `gif.klipyApiKey` | `""` |
 | `NANOFLUXER_PUSH_ENABLED` | `push.enabled` | `true` |
 | `NANOFLUXER_VAPID_SUBJECT` | `push.vapidSubject` | `mailto:admin@localhost` |
 | `NANOFLUXER_ADMIN_WEB` | `admin.webEnabled` (`cliOnly = !webEnabled`) | `false` |
@@ -129,5 +136,6 @@ cliOnly = true
 
 - **OIDC Account Linking:** `oidc.allowVerifiedEmailLinking` defaults to `false`. Even when enabled, Nanofluxer strictly refuses to link an OIDC login to an existing local account unless both the IdP `email_verified` claim and the local account's `email_verified` status are `true`.
 - **Sliding 30-Day Sessions:** Newly issued session tokens expire after 30 days of inactivity (`expires_at`) and automatically extend by 30 days whenever used on authenticated REST or Gateway requests.
+- **Outbound Requests:** With `linkPreviews.enabled`, the server contacts the sites that members link to, which reveals the server's IP address to them. Private and reserved addresses are refused. Set it to `false` to turn previews off. GIF searches go to `api.klipy.com` only when a key is set.
 - **SQLite Storage:** Always place `db.path` on a local filesystem (not NFS/SMB) so SQLite `WAL` mode and `busy_timeout` operate reliably.
 - **VAPID & LiveKit Secrets:** If `push.vapidPublicKey`/`vapidPrivateKey` or `voice.livekitApiSecret` are omitted, Nanofluxer generates and persists them in the `instance_config` SQLite table so restarts and `supervisor` remain consistent.

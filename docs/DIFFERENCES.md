@@ -24,13 +24,20 @@ Nanofluxer is designed to be protocol-compatible with official Fluxer clients (`
 - **Desktop:** Notifications arrive directly over the WebSocket Gateway (`/gateway`).
 - **Android (Official APK):** Because Google FCM only accepts push requests signed by the Firebase project compiled into the APK, the official Fluxer Android app uses the Fluxer Push Relay unless rebuilt with custom Firebase credentials or paired with a UnifiedPush client. Nanofluxer already implements `web`, `unifiedpush`, `fcm`, and `apns` drivers in `src/push/PushDispatcher.ts`.
 
+## Direct Messages, Links & GIFs
+
+- **Direct messages:** Strangers on the same instance may write to each other unless one of them blocked the other or the recipient restricted direct messages from every community they share. Upstream requires a friendship or a shared community.
+- **Link previews and remote pictures:** Fetched by the Nanofluxer process itself instead of a separate media proxy. Only public addresses are contacted, also after redirects.
+- **GIF search:** Uses the operator's own Klipy API key. Without a key, searches return no results.
+
 ## Intentionally Omitted / Stubbed Features
 
 Self-hosted private communities do not need commercial SaaS subsystems. Nanofluxer intentionally omits or returns minimal safe responses for:
 
 - **Billing, Stripe, Premium, and Gifts:** `stripe_enabled`, `premium_enabled`, and `stripe_serviceable` are `false` in `/.well-known/fluxer`. `GET /premium/state` returns `{ active: false, plan: null }`. Gift and refund endpoints are not implemented.
 - **Phone verification:** `phone_verification_enabled` is `false`.
-- **Bot accounts & channel following:** OAuth2 applications work, but bot users and announcement followers do not exist. Their routes answer `400 NOT_IMPLEMENTED` instead of pretending to succeed.
+- **Bot sharding:** Bots connect with a single shard; `/gateway/bot` always reports `shards: 1`.
+- **Bots in group DMs:** Bot accounts cannot be added to group DMs or receive friend requests.
 - **Connections:** Only `domain` connections can be verified (DNS TXT `_fluxer.<domain>` with `fluxer-verification=<token>`). Other types are stored as unverified.
 - **Experiments & telemetry:** `GET /experiments` returns empty assignments (`{ assignments: [], guild_experiments: [] }`).
 - **External OAuth social connections & instant/unclaimed accounts:** External social OAuth link flows (Spotify, Bluesky, etc.) and unclaimed instant-account flows are out of scope; standard OIDC SSO (e.g., Authelia, Keycloak, Authentik) is supported for login and account linking.

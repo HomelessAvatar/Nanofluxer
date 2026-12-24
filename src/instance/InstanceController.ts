@@ -192,6 +192,7 @@ export function InstanceController(app: Hono<AppEnv>, deps: InstanceControllerDe
 
   app.get('/.well-known/fluxer', async (ctx) => {
     ctx.header('Access-Control-Allow-Origin', '*');
+    const gifEnabled = config.gif.klipyApiKey.trim().length > 0;
     const [sso, push] = await Promise.all([ssoProvider(), pushConfigProvider()]);
     const emailsEnabled = config.email.driver !== 'none';
     const settings = getInstanceSettings(deps.db, config);
@@ -240,8 +241,8 @@ export function InstanceController(app: Hono<AppEnv>, deps: InstanceControllerDe
             : 'local_credential',
       },
       gif: {
-        provider: 'none',
-        display_name: 'None',
+        provider: gifEnabled ? 'klipy' : 'none',
+        display_name: gifEnabled ? 'Klipy' : 'None',
         attribution_required: false,
       },
       sso,
@@ -258,7 +259,7 @@ export function InstanceController(app: Hono<AppEnv>, deps: InstanceControllerDe
         guild_create_access: settings.guild_create_access,
       },
       services: {
-        gif_enabled: false,
+        gif_enabled: gifEnabled,
         youtube_enabled: false,
         bluesky_enabled: false,
         connection_providers: [],

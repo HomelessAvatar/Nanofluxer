@@ -27,6 +27,7 @@ import { createEmailDriver, type EmailDriver } from './email/EmailDriver';
 import { GuildController } from './guild/GuildController';
 import { GuildExtensionsController } from './guild/GuildExtensionsController';
 import { GuildService } from './guild/GuildService';
+import { BotService } from './ecosystem/BotService';
 import { EcosystemController } from './ecosystem/EcosystemController';
 import { FavoritesController } from './ecosystem/FavoritesController';
 import { OAuth2Controller } from './ecosystem/OAuth2Controller';
@@ -39,9 +40,16 @@ import {
   type SsoProviderHook,
 } from './instance/InstanceController';
 import { OpenApiController } from './instance/OpenApiController';
+import { ExpressionController } from './guild/ExpressionController';
+import { AssetController } from './media/AssetController';
+import { AssetService } from './media/AssetService';
+import { ExternalMediaController } from './media/ExternalMediaController';
+import { createOutboundServices, type OutboundServices } from './media/Outbound';
+import { GifController } from './ecosystem/GifController';
 import { AttachmentController } from './media/AttachmentController';
 import { AttachmentService } from './media/AttachmentService';
 import { MessageController } from './message/MessageController';
+import { AnnouncementService } from './message/AnnouncementService';
 import { MessageService } from './message/MessageService';
 import { AuditLogService } from './moderation/AuditLogService';
 import { ModerationController } from './moderation/ModerationController';
@@ -73,6 +81,8 @@ export interface HttpAppDeps {
   /** DNS TXT lookup for domain connections, replaceable in tests. */
   resolveTxt?: (hostname: string) => Promise<string[][]>;
   messageService?: MessageService;
+  /** Without this, sending messages never contacts other sites. */
+  outbound?: OutboundServices;
   searchService?: SearchService;
   liveKitService?: LiveKitService;
   auditLogService?: AuditLogService;
@@ -121,6 +131,7 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
     });
 
   const storageDriver = deps.storageDriver ?? new LocalStorageDriver(deps.config.media.dataDir);
+  const assetService = new AssetService(deps.db, storageDriver);
   const attachmentService =
     deps.attachmentService ??
     new AttachmentService({
@@ -156,16 +167,28 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
       attachmentService,
       store: deps.store,
     });
+  const outbound = deps.outbound ?? createOutboundServices(deps.config, deps.db);
   const messageService =
     deps.messageService ??
     new MessageService({
       db: deps.db,
+      linkPreviews: deps.outbound?.linkPreviews,
       snowflakes: deps.snowflakes,
       store: deps.store,
       bus: deps.bus,
       attachmentService,
       auditLogService,
     });
+  const announcementService = new AnnouncementService({
+    db: deps.db,
+    snowflakes: deps.snowflakes,
+    store: deps.store,
+    bus: deps.bus,
+    messageService,
+    attachmentService,
+    assetService,
+    auditLogService,
+  });
   const searchService =
     deps.searchService ??
     new SearchService({
@@ -242,7 +265,7 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
     config: deps.config,
     email: emailDriver,
   });
-  AuthController(routes, { authService, oidcService, mfaService, config: deps.config });
+  AuthController(routes, { authService, oidcService, mfaService, assetService, config: deps.config });
   MfaController(routes, { mfaService, authService });
   PasskeyBridgeController(routes, {
     store: deps.store,
@@ -265,18 +288,39 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
     bus: deps.bus,
     messageService,
   });
-  SocialController(routes, { socialService, authService, mfaService, config: deps.config });
-  GatewayController(routes, { config: deps.config, db: deps.db });
-  GuildController(routes, { guildService, mfaService });
+  SocialController(routes, { socialService, authService, mfaService, assetService, config: deps.config });
+  GatewayController(routes, { config: deps.config });
+  GuildController(routes, { guildService, mfaService, assetService });
+  ExpressionController(routes, {
+    db: deps.db,
+    snowflakes: deps.snowflakes,
+    bus: deps.bus,
+    guildService,
+    assetService,
+    auditLogService,
+  });
   GuildExtensionsController(routes, {
     db: deps.db,
     snowflakes: deps.snowflakes,
     bus: deps.bus,
     guildService,
     messageService,
+    announcementService,
     mfaService,
+    assetService,
+  });
+  const botService = new BotService({
+    db: deps.db,
+    snowflakes: deps.snowflakes,
+    bus: deps.bus,
+    authService,
+    guildService,
+    assetService,
+    auditLogService,
   });
   OAuth2Controller(routes, {
+    botService,
+    publicUrl: deps.config.server.publicUrl,
     db: deps.db,
     snowflakes: deps.snowflakes,
     store: deps.store,
@@ -290,12 +334,17 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
     guildService,
     attachmentService,
     resolveTxt: deps.resolveTxt,
+    authService,
+    botService,
     mfaService,
   });
-  ModerationController(routes, { moderationService, auditLogService });
+  ModerationController(routes, { moderationService, auditLogService, assetService, liveKitService });
   ReportFlowsController(routes, { db: deps.db, snowflakes: deps.snowflakes });
+  AssetController(routes, { assetService });
+  ExternalMediaController(routes, { externalMedia: outbound.externalMedia });
+  GifController(routes, { ...outbound, store: deps.store });
   AttachmentController(routes, { attachmentService, config: deps.config });
-  MessageController(routes, { messageService });
+  MessageController(routes, { messageService, announcementService });
   SearchController(routes, { searchService });
   VoiceController(routes, { liveKitService });
   PushController(routes, { pushDispatcher });
@@ -310,6 +359,7 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
       snowflakes: deps.snowflakes,
       liveKitService,
       attachmentService,
+      assetService,
     });
   }
 

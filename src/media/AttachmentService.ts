@@ -708,7 +708,10 @@ export class AttachmentService {
 
   /** Deletes physical media objects from storage (best-effort for message/channel cleanup). */
   async deleteAttachmentFiles(storageKeys: string[]): Promise<void> {
-    if (storageKeys.length === 0) return;
-    await Promise.allSettled(storageKeys.map((key) => this.storage.deleteObject(key)));
+    // Published announcement copies share files with their source.
+    const unused = storageKeys.filter(
+      (key) => !this.db.sqlite.query('SELECT 1 FROM attachments WHERE storage_key = ? LIMIT 1').get(key),
+    );
+    await Promise.allSettled(unused.map((key) => this.storage.deleteObject(key)));
   }
 }

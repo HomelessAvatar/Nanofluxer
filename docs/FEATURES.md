@@ -25,8 +25,11 @@ Summary of implemented capabilities in Nanofluxer and what is intentionally out 
 - Forum tags, `GET`/`POST /channels/:channel_id/post-data`, `GET`/`PATCH /channels/:channel_id/slowmode`, and `POST /guilds/:guild_id/members-search` (Fluxer flat member schema with `role_ids`, Unix-second `joined_at`, `supplemental`, and `total_result_count`).
 
 ### Messaging, Polls, Search & Media
-- Message CRUD, replies, embeds, polls (`PUT .../answers/@me`, `GET .../answers/:answer_id`, `POST .../expire`, `MESSAGE_POLL_VOTE_ADD`, `MESSAGE_POLL_VOTE_REMOVE`), bulk fetch (`POST /channels/messages/bulk`), bulk delete, `@me/messages/delete`, purge, crosspost routes, pins (`CHANNEL_PINS_ACK`), reactions, read-state acks, and typing indicators.
+- Message CRUD, replies, embeds, polls (`PUT .../answers/@me`, `GET .../answers/:answer_id`, `POST .../expire`, `MESSAGE_POLL_VOTE_ADD`, `MESSAGE_POLL_VOTE_REMOVE`), bulk fetch (`POST /channels/messages/bulk`), bulk delete, `@me/messages/delete`, purge, pins (`CHANNEL_PINS_ACK`), reactions, read-state acks, and typing indicators.
 - Streaming attachment uploads (`PUT /media/upload/:id`), presign/complete/abort, single attachment removal (`DELETE /channels/:channel_id/messages/:message_id/attachments/:attachment_id`), attachment read aliases (`/channels/:channel_id/attachments/:attachment_id/:filename`), HMAC URL refresh, and range-capable serving with disk cleanup on delete.
+- Announcement channels: following from another guild (`POST /channels/:channel_id/followers`), publishing (crosspost), and keeping published copies in step with edits and deletions.
+- Link previews: pages, pictures, and videos linked in a message get embeds. Remote pictures are served through this server, so members' IP addresses stay private. Can be turned off with `linkPreviews.enabled`.
+- Direct message policy: blocks apply in both directions to messages, calls, and friend requests, and `restricted_guilds` is honored.
 - SQLite FTS5 full-text message search (`GET /guilds/:guild_id/messages/search`, `GET /channels/:channel_id/messages/search`).
 
 ### Real-Time Gateway, Stage & Voice
@@ -39,8 +42,10 @@ Summary of implemented capabilities in Nanofluxer and what is intentionally out 
 
 ### Social, Ecosystem & Moderation
 - Relationships (friends, requests, bulk-ignore, blocks), pinned DMs (`USER_PINNED_DMS_UPDATE`), saved messages, unified favorites (`/users/@me/favorites*` including search, boot, state, bulk-delete, file upload/restore), mentions, notes list/get, user settings, default guild settings, data harvest export + signed downloads (`/signed-downloads/:filename`).
-- Guild emojis & stickers (including bulk, clone, metadata, `GUILD_EMOJIS_UPDATE`, `GUILD_STICKERS_UPDATE`), webhooks (including token CRUD, webhook message GET/PATCH/DELETE, GitHub/Slack/Instatus/LibreDesk execution, `WEBHOOKS_UPDATE`), OAuth2 provider (`GET /applications/@me`, `/oauth2/authorize*`, `/oauth2/token*`, `/oauth2/introspect`, `/oauth2/userinfo`, `/oauth2/@me*`), connections CRUD (domain ownership verified through a DNS TXT record), favorite memes, Klipy/Tenor GIF compatibility stubs, entrance sounds (`ENTRANCE_SOUND_PLAY`), user reports (`POST /reports`), and multi-step report flows (`/reports/flows/:target_type`, `/submissions`).
-- Bans (with message purge), kicks, and filterable audit logs (`X-Audit-Log-Reason`).
+- Uploaded pictures (avatars, banners, guild icons and splashes, role icons, emojis, stickers) are validated, re-encoded, and stored on local disk.
+- Bot accounts: creation, hashed tokens, token reset, adding a bot to a guild through OAuth2 consent with its own role, `Bot` authorization on REST and Gateway, and `/gateway/bot`. Bot tokens only reach the routes meant for bots.
+- Guild emojis & stickers with images, custom emoji reactions, and stickers in messages (including bulk, clone, metadata, `GUILD_EMOJIS_UPDATE`, `GUILD_STICKERS_UPDATE`), webhooks (including token CRUD, webhook message GET/PATCH/DELETE, GitHub/Slack/Instatus/LibreDesk execution, `WEBHOOKS_UPDATE`), OAuth2 provider (`GET /applications/@me`, `/oauth2/authorize*`, `/oauth2/token*`, `/oauth2/introspect`, `/oauth2/userinfo`, `/oauth2/@me*`), connections CRUD (domain ownership verified through a DNS TXT record), favorite memes, GIF search through Klipy (needs `gif.klipyApiKey`), entrance sounds (`ENTRANCE_SOUND_PLAY`), user reports (`POST /reports`), and multi-step report flows (`/reports/flows/:target_type`, `/submissions`).
+- Bans (with message purge), kicks, timeouts, server mute, deafen, move, and disconnect for members in voice, and filterable audit logs (`X-Audit-Log-Reason`).
 
 ### Admin Web Console & CLI
 - Embedded `/admin` web UI and `/admin/api/*` endpoints for system status, settings, OIDC/email tests, SQLite `VACUUM INTO` backups, users, sessions, guilds, invites, active voice states, FTS5 message moderation, bans, reports, audit logs, and system DMs.
@@ -50,6 +55,6 @@ Summary of implemented capabilities in Nanofluxer and what is intentionally out 
 
 - Stripe billing, Operator Pass, donations, Premium subscriptions, and gift links.
 - SaaS email webhooks (Sweego, SendGrid), legacy hosted migration/recovery kits, and Play Integrity / App Attest / EU DSA compliance flows.
-- Bot accounts and announcement channel following (these routes answer `400 NOT_IMPLEMENTED`).
+- Gateway sharding for bots (`/gateway/bot` always reports one shard) and resizing pictures on request (`?size=` is accepted and ignored).
 - ActivityPub federation and external third-party social OAuth providers (Bluesky, Spotify, YouTube, etc.).
 - Internal RPC / multi-node voice cluster coordinator endpoints (`/internal/rpc/*`, `/voice/join*`, `/voice/node`).

@@ -1057,12 +1057,12 @@ describe('Guilds, Channels, Roles, Invites, Threads, Forums & DMs', () => {
       method: 'POST',
       headers: { Authorization: owner.token },
     });
-    expect(crosspostRes.status).toBe(200);
+    expect(crosspostRes.status).toBe(400);
 
     const crosspostSrcRes = await app.request(`/v1/channels/${channelId}/messages/${msg.id}/crosspost-source`, {
       headers: { Authorization: owner.token },
     });
-    expect(crosspostSrcRes.status).toBe(200);
+    expect(crosspostSrcRes.status).toBe(404);
 
     // Abort attachment, preload-messages, entrance sound PATCH & POST
     const abortRes = await app.request(`/v1/channels/${channelId}/attachments/abort`, {

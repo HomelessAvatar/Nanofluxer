@@ -31,7 +31,7 @@ export interface DomainEventMap {
     channel_id: string;
     message_id: string;
     guild_id?: string | null;
-    emoji: { id: string | null; name: string | null };
+    emoji: { id: string | null; name: string | null; animated?: boolean };
     [key: string]: unknown;
   };
   MESSAGE_REACTION_REMOVE: {
@@ -39,7 +39,7 @@ export interface DomainEventMap {
     channel_id: string;
     message_id: string;
     guild_id?: string | null;
-    emoji: { id: string | null; name: string | null };
+    emoji: { id: string | null; name: string | null; animated?: boolean };
     [key: string]: unknown;
   };
   MESSAGE_REACTION_REMOVE_ALL: {
@@ -52,7 +52,7 @@ export interface DomainEventMap {
     channel_id: string;
     message_id: string;
     guild_id?: string | null;
-    emoji: { id: string | null; name: string | null };
+    emoji: { id: string | null; name: string | null; animated?: boolean };
     [key: string]: unknown;
   };
   CHANNEL_CREATE: {

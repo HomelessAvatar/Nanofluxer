@@ -6,6 +6,7 @@ import { type AppEnv, requireAuth } from '../auth/AuthMiddleware';
 import { APIErrorCodes } from '../core/Constants';
 import { BadRequestError, ValidationError } from '../core/Errors';
 import { parseAuditLogReasonHeader } from '../moderation/AuditLogService';
+import type { AnnouncementService } from './AnnouncementService';
 import type { MessageService } from './MessageService';
 
 const SnowflakeSchema = z.string().regex(/^\d+$/, 'Invalid snowflake ID');
@@ -77,6 +78,7 @@ const SendMessageSchema = z.object({
     .union([z.string().min(1).max(32), z.number().int().nonnegative().transform(String)])
     .nullish(),
   tts: z.boolean().optional(),
+  sticker_ids: z.array(SnowflakeSchema).max(3).nullish(),
 });
 
 const UpdatePollVotesSchema = z.object({
@@ -219,12 +221,13 @@ function decodeEmojiParam(raw: string): string {
 }
 
 export interface MessageControllerDeps {
+  announcementService: AnnouncementService;
   messageService: MessageService;
 }
 
 /** Registers message CRUD, reaction, pin, typing, and read-state HTTP endpoints. */
 export function MessageController(app: Hono<AppEnv>, deps: MessageControllerDeps): void {
-  const { messageService } = deps;
+  const { messageService, announcementService } = deps;
 
   // ---- Messages ----
   app.post('/channels/messages/bulk', requireAuth, async (ctx) => {
@@ -332,15 +335,14 @@ export function MessageController(app: Hono<AppEnv>, deps: MessageControllerDeps
     const user = ctx.get('user')!;
     const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
     const messageId = requireSnowflakeParam(ctx.req.param('message_id'), 'message_id');
-    return ctx.json(messageService.getMessage(user.id, channelId, messageId));
+    return ctx.json(announcementService.publish(user.id, channelId, messageId));
   });
 
   app.get('/channels/:channel_id/messages/:message_id/crosspost-source', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
     const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
     const messageId = requireSnowflakeParam(ctx.req.param('message_id'), 'message_id');
-    const msg = messageService.getMessage(user.id, channelId, messageId);
-    return ctx.json({ message: msg, source_guild: null, source_channel: null });
+    return ctx.json(announcementService.describeSource(user.id, channelId, messageId));
   });
 
   app.post('/channels/:channel_id/messages/:message_id/ack', requireAuth, async (ctx) => {

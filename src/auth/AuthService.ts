@@ -453,7 +453,7 @@ function maskIpAddress(ip: string | null): string | null {
   return '***';
 }
 
-function sha256Hex(value: string): string {
+export function sha256Hex(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
 }
 
@@ -480,7 +480,7 @@ function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
 }
 
-function sanitizeUsernameSeed(raw: string): string {
+export function sanitizeUsernameSeed(raw: string): string {
   const cleaned = raw
     .trim()
     .replace(/[^a-zA-Z0-9_]/g, '_')
@@ -987,8 +987,23 @@ export class AuthService {
     return { session: { ...session, last_used_at: nowIso, expires_at: nextExpiresAt }, user };
   }
 
-  /** Read-only check that a token still maps to a live session of an enabled account. */
+  /** Returns the bot user of an `<application id>.<secret>` token while both bot and owner are enabled. */
+  resolveBotToken(token: string): UserRecord | null {
+    if (!/^\d+\.[\w-]+$/.test(token)) return null;
+    const row = this.db.sqlite
+      .query(
+        `SELECT bot.id FROM bot_applications a
+         JOIN users bot ON bot.id = a.bot_user_id AND bot.is_bot = 1 AND bot.disabled = 0
+         JOIN users owner ON owner.id = a.owner_id AND owner.disabled = 0
+         WHERE a.bot_token_hash = ?`,
+      )
+      .get(sha256Hex(token)) as { id: string } | null;
+    return row && this.getUserById(row.id);
+  }
+
+  /** Read-only check that a token still maps to a live session or bot of an enabled account. */
   isSessionActive(token: string): boolean {
+    if (token.includes('.')) return this.resolveBotToken(token) !== null;
     const row = this.db.sqlite
       .query(
         `SELECT s.expires_at FROM sessions s

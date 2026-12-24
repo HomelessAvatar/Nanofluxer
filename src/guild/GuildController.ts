@@ -8,6 +8,8 @@ import type { MfaService } from '../auth/MfaService';
 import { APIErrorCodes } from '../core/Constants';
 import { BadRequestError, ValidationError } from '../core/Errors';
 import { parseAuditLogReasonHeader } from '../moderation/AuditLogService';
+import type { AssetService } from '../media/AssetService';
+import { isValidUnicodeEmoji } from '../message/MessageService';
 import type { GuildService } from './GuildService';
 
 const SnowflakeSchema = z.string().regex(/^\d+$/, 'Invalid snowflake ID');
@@ -16,12 +18,20 @@ const PermissionMaskSchema = z.union([
   z.number().int().min(0),
 ]);
 
+/** Base64 image; `null` removes the current one. */
+const ImageSchema = z.string().min(1).nullish();
+
 const GuildCreateSchema = z.object({
+  icon: ImageSchema,
   name: z.string().trim().min(1).max(100),
   description: z.string().max(1000).nullish(),
 });
 
 const GuildUpdateSchema = z.object({
+  icon: ImageSchema,
+  banner: ImageSchema,
+  splash: ImageSchema,
+  embed_splash: ImageSchema,
   name: z.string().trim().min(1).max(100).optional(),
   description: z.string().max(1000).nullish(),
   system_channel_id: SnowflakeSchema.nullish(),
@@ -48,6 +58,8 @@ const RoleCreateSchema = z.object({
 
 const RoleUpdateSchema = RoleCreateSchema.extend({
   position: z.number().int().min(0).optional(),
+  icon: ImageSchema,
+  unicode_emoji: z.string().max(64).nullish(),
 });
 
 const OverwriteSchema = z.object({
@@ -69,6 +81,7 @@ const EmojiRefSchema = z.object({
 });
 
 const ForumTagSchema = z.object({
+  id: SnowflakeSchema.optional(),
   name: z.string().trim().min(1).max(50),
   moderated: z.boolean().optional(),
   emoji_id: SnowflakeSchema.nullish(),
@@ -97,11 +110,23 @@ const ChannelCreateSchema = z.object({
 });
 
 const ChannelUpdateSchema = z.object({
-  name: z.string().trim().min(1).max(100).optional(),
+  icon: ImageSchema,
+  name: z.string().trim().min(1).max(100).nullish(),
+  type: z.number().int().optional(),
   topic: z.string().max(4096).nullish(),
   parent_id: SnowflakeSchema.nullish(),
   position: z.number().int().min(0).optional(),
-  nsfw: z.boolean().optional(),
+  nsfw: z.boolean().nullish(),
+  nsfw_override: z.boolean().nullish(),
+  owner_id: SnowflakeSchema.nullish(),
+  rtc_region: z.string().max(64).nullish(),
+  default_auto_archive_duration: z.number().int().nullish(),
+  default_thread_rate_limit_per_user: z.number().int().min(0).max(21600).nullish(),
+  default_forum_layout: z.number().int().min(0).max(2).optional(),
+  default_sort_order: z.number().int().min(0).max(1).nullish(),
+  default_reaction_emoji: EmojiRefSchema.nullish(),
+  available_tags: z.array(ForumTagSchema).max(20).optional(),
+  permission_overwrites: z.array(OverwriteSchema).optional(),
   rate_limit_per_user: z.number().int().min(0).max(21600).nullish(),
   bitrate: z.number().int().min(8000).max(384000).nullish(),
   user_limit: z.number().int().min(0).max(99).nullish(),
@@ -193,17 +218,61 @@ async function parseJson<T extends z.ZodTypeAny>(
 export interface GuildControllerDeps {
   guildService: GuildService;
   mfaService: MfaService;
+  assetService: AssetService;
 }
 
 /** Registers guild, role, member, invite, channel, thread, forum, and DM/Group DM HTTP endpoints. */
 export function GuildController(app: Hono<AppEnv>, deps: GuildControllerDeps): void {
-  const { guildService, mfaService } = deps;
+  const { guildService, mfaService, assetService } = deps;
+
+  const updateGuildImages = (
+    guildId: string,
+    { icon, banner, splash, embed_splash, ...fields }: z.infer<typeof GuildUpdateSchema>,
+    update: (input: Parameters<GuildService['updateGuild']>[2]) => Record<string, unknown>,
+  ) => {
+    const current = assetService.currentHashes('guilds', guildId);
+    return assetService.apply(
+      [
+        { kind: 'icon', owner: `icons/${guildId}`, field: 'icon', input: icon, previousHash: current.icon_hash ?? null },
+        {
+          kind: 'banner',
+          owner: `banners/${guildId}`,
+          field: 'banner',
+          input: banner,
+          previousHash: current.banner_hash ?? null,
+        },
+        {
+          kind: 'splash',
+          owner: `splashes/${guildId}`,
+          field: 'splash',
+          input: splash,
+          previousHash: current.splash_hash ?? null,
+        },
+        {
+          kind: 'splash',
+          owner: `embed-splashes/${guildId}`,
+          field: 'embed_splash',
+          input: embed_splash,
+          previousHash: current.embed_splash_hash ?? null,
+        },
+      ],
+      ([icon_hash, banner_hash, splash_hash, embed_splash_hash]) =>
+        update({ ...fields, icon_hash, banner_hash, splash_hash, embed_splash_hash }),
+    );
+  };
 
   // ---- Guilds ----
   app.post('/guilds', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const body = await parseJson(ctx, GuildCreateSchema);
-    return ctx.json(guildService.createGuild(user.id, body));
+    // Checked first so that an unusable picture does not leave a half-made community behind.
+    if (body.icon) await assetService.process('icon', body.icon, 'icon');
+    const guild = guildService.createGuild(user.id, body);
+    if (!body.icon) return ctx.json(guild);
+    const guildId = guild.id as string;
+    return ctx.json(
+      await updateGuildImages(guildId, { icon: body.icon }, (input) => guildService.updateGuild(user.id, guildId, input)),
+    );
   });
 
   app.get('/users/@me/guilds', requireAuth, (ctx) => {
@@ -226,7 +295,10 @@ export function GuildController(app: Hono<AppEnv>, deps: GuildControllerDeps): v
     const user = ctx.get('user')!;
     const reason = parseAuditLogReasonHeader(ctx.req.header('X-Audit-Log-Reason'));
     const body = await parseJson(ctx, GuildUpdateSchema);
-    return ctx.json(guildService.updateGuild(user.id, ctx.req.param('guild_id'), body, reason));
+    const guildId = ctx.req.param('guild_id');
+    return ctx.json(
+      await updateGuildImages(guildId, body, (input) => guildService.updateGuild(user.id, guildId, input, reason)),
+    );
   });
 
   app.post('/guilds/:guild_id/delete', requireAuth, async (ctx) => {
@@ -308,8 +380,25 @@ export function GuildController(app: Hono<AppEnv>, deps: GuildControllerDeps): v
     const user = ctx.get('user')!;
     const reason = parseAuditLogReasonHeader(ctx.req.header('X-Audit-Log-Reason'));
     const body = await parseJson(ctx, RoleUpdateSchema);
+    const roleId = ctx.req.param('role_id');
+    const { icon, ...fields } = body;
+    if (fields.unicode_emoji && !isValidUnicodeEmoji(fields.unicode_emoji)) {
+      throw ValidationError.fromPath('unicode_emoji', APIErrorCodes.INVALID_FORM_BODY, 'Must be a single emoji');
+    }
     return ctx.json(
-      guildService.updateRole(user.id, ctx.req.param('guild_id'), ctx.req.param('role_id'), body, reason),
+      await assetService.apply(
+        [
+          {
+            kind: 'role_icon',
+            owner: `role-icons/${roleId}`,
+            field: 'icon',
+            input: icon,
+            previousHash: assetService.currentHashes('roles', roleId).icon_hash ?? null,
+          },
+        ],
+        ([icon_hash]) =>
+          guildService.updateRole(user.id, ctx.req.param('guild_id'), roleId, { ...fields, icon_hash }, reason),
+      ),
     );
   });
 
@@ -460,7 +549,22 @@ export function GuildController(app: Hono<AppEnv>, deps: GuildControllerDeps): v
     const user = ctx.get('user')!;
     const reason = parseAuditLogReasonHeader(ctx.req.header('X-Audit-Log-Reason'));
     const body = await parseJson(ctx, ChannelUpdateSchema);
-    return ctx.json(guildService.updateChannel(user.id, ctx.req.param('channel_id'), body, reason));
+    const channelId = ctx.req.param('channel_id');
+    const { icon, ...fields } = body;
+    return ctx.json(
+      await assetService.apply(
+        [
+          {
+            kind: 'icon',
+            owner: `icons/${channelId}`,
+            field: 'icon',
+            input: icon,
+            previousHash: assetService.currentHashes('channels', channelId).icon_hash ?? null,
+          },
+        ],
+        ([icon_hash]) => guildService.updateChannel(user.id, channelId, { ...fields, icon_hash }, reason),
+      ),
+    );
   });
 
   app.delete('/channels/:channel_id', requireAuth, async (ctx) => {
@@ -588,6 +692,7 @@ export function GuildController(app: Hono<AppEnv>, deps: GuildControllerDeps): v
     return ctx.json(
       guildService.listArchivedThreads(user.id, ctx.req.param('channel_id'), {
         privateThreads: false,
+        before: ctx.req.query('before'),
         limit: limit && Number.isFinite(limit) ? limit : undefined,
       }),
     );
@@ -600,6 +705,7 @@ export function GuildController(app: Hono<AppEnv>, deps: GuildControllerDeps): v
     return ctx.json(
       guildService.listArchivedThreads(user.id, ctx.req.param('channel_id'), {
         privateThreads: true,
+        before: ctx.req.query('before'),
         limit: limit && Number.isFinite(limit) ? limit : undefined,
       }),
     );
@@ -613,6 +719,7 @@ export function GuildController(app: Hono<AppEnv>, deps: GuildControllerDeps): v
       guildService.listArchivedThreads(user.id, ctx.req.param('channel_id'), {
         privateThreads: true,
         joinedOnly: true,
+        before: ctx.req.query('before'),
         limit: limit && Number.isFinite(limit) ? limit : undefined,
       }),
     );

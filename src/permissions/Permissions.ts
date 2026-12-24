@@ -338,6 +338,28 @@ export function getMemberRoleIds(db: AppDatabase, guildId: string, userId: strin
 }
 
 /** Computes a user's guild-level base permissions across `@everyone` and assigned roles. */
+function highestRolePosition(db: AppDatabase, guildId: string, userId: string): number {
+  const row = db.sqlite
+    .query(
+      `SELECT MAX(r.position) AS max_pos
+       FROM member_roles mr
+       JOIN roles r ON r.id = mr.role_id AND r.guild_id = mr.guild_id
+       WHERE mr.guild_id = ? AND mr.user_id = ?`,
+    )
+    .get(guildId, userId) as { max_pos: number | null } | null;
+  return row?.max_pos ?? 0;
+}
+
+/** Whether `actorId` ranks above another member: nobody outranks the owner, equal top roles do not count. */
+export function outranksMember(db: AppDatabase, guildId: string, actorId: string, targetUserId: string): boolean {
+  const guild = db.sqlite.query('SELECT owner_id FROM guilds WHERE id = ?').get(guildId) as {
+    owner_id: string;
+  } | null;
+  if (!guild || guild.owner_id === targetUserId) return false;
+  if (guild.owner_id === actorId) return true;
+  return highestRolePosition(db, guildId, actorId) > highestRolePosition(db, guildId, targetUserId);
+}
+
 export function computeBasePermissions(db: AppDatabase, guildId: string, userId: string): bigint {
   const guild = db.sqlite.query('SELECT owner_id FROM guilds WHERE id = ?').get(guildId) as {
     owner_id: string;

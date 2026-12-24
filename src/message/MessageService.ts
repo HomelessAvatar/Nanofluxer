@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { getEmojiRow, getStickerRow, sanitizeCustomEmojis } from '../guild/Expressions';
+import { assertCanDirectMessage } from '../social/DirectMessagePolicy';
+import { type Embed, extractPreviewUrls, type LinkPreviewService } from '../media/LinkPreviewService';
 import type { UserPartialResponse } from '../auth/AuthService';
 import type {
   AttachmentRow,
@@ -11,6 +14,7 @@ import {
   APIErrorCodes,
   AuditLogActionType,
   ChannelTypes,
+  MessageFlags,
   MessageTypes,
   PermissionBits,
   ReadStateFlags,
@@ -49,7 +53,11 @@ export interface MessageServiceDeps {
   bus?: EventBus;
   attachmentService?: AttachmentService;
   auditLogService?: AuditLogService;
+  linkPreviews?: LinkPreviewService;
 }
+
+const MAX_EMBEDS_PER_MESSAGE = 10;
+const PREVIEW_TYPES = new Set(['link', 'article', 'image', 'video', 'audio', 'gifv']);
 
 export interface ChannelRow {
   id: string;
@@ -93,6 +101,7 @@ export interface MessageRow {
   message_reference_json: string | null;
   thread_id: string | null;
   poll_json?: string | null;
+  stickers_json?: string | null;
   edited_timestamp: string | null;
   created_at: string;
 }
@@ -213,6 +222,7 @@ export interface SendMessageInput {
   flags?: number;
   nonce?: string | null;
   tts?: boolean;
+  sticker_ids?: string[] | null;
 }
 
 export interface EditMessageInput {
@@ -229,8 +239,20 @@ export interface ListMessagesQuery {
   around?: string;
 }
 
+export interface MessageSticker {
+  id: string;
+  name: string;
+  animated: boolean;
+}
+
+export interface ReactionEmoji {
+  id: string | null;
+  name: string;
+  animated?: boolean;
+}
+
 export interface ReactionSummary {
-  emoji: { id: null; name: string };
+  emoji: ReactionEmoji;
   count: number;
   me: boolean;
 }
@@ -252,6 +274,7 @@ export interface SerializedMessage {
   embeds: unknown[];
   attachments: SerializedAttachment[];
   reactions: ReactionSummary[];
+  stickers?: MessageSticker[];
   poll?: SerializedPoll;
   message_reference?: {
     channel_id: string;
@@ -365,7 +388,8 @@ export function loadReactionsMap(
   const placeholders = unique.map(() => '?').join(', ');
   const rows = db.sqlite
     .query(
-      `SELECT message_id, emoji, COUNT(*) AS count,
+      `SELECT message_id, emoji, emoji_id, MAX(emoji_name) AS emoji_name, MAX(emoji_animated) AS emoji_animated,
+              COUNT(*) AS count,
               MAX(CASE WHEN user_id = ? THEN 1 ELSE 0 END) AS me
        FROM reactions
        WHERE message_id IN (${placeholders})
@@ -375,6 +399,9 @@ export function loadReactionsMap(
     .all(viewerUserId ?? '', ...unique) as Array<{
     message_id: string;
     emoji: string;
+    emoji_id: string | null;
+    emoji_name: string | null;
+    emoji_animated: number;
     count: number;
     me: number;
   }>;
@@ -386,7 +413,9 @@ export function loadReactionsMap(
       result.set(row.message_id, list);
     }
     list.push({
-      emoji: { id: null, name: row.emoji },
+      emoji: row.emoji_id
+        ? { id: row.emoji_id, name: row.emoji_name ?? '', animated: Boolean(row.emoji_animated) }
+        : { id: null, name: row.emoji },
       count: row.count,
       me: Boolean(row.me),
     });
@@ -664,6 +693,7 @@ export function serializeMessageRows(
       embeds: safeJsonParse<unknown[]>(row.embeds_json, []),
       attachments: attachmentsMap.get(row.id) ?? [],
       reactions: reactionsMap.get(row.id) ?? [],
+      ...(row.stickers_json ? { stickers: safeJsonParse<MessageSticker[]>(row.stickers_json, []) } : {}),
       ...(serializedPoll ? { poll: serializedPoll } : {}),
       ...(parsedRef ? { message_reference: parsedRef } : {}),
       timestamp: toIsoTimestamp(row.created_at),
@@ -919,6 +949,23 @@ function extractMentions(
   };
 }
 
+/** Embeds sent by a client or webhook. Always `rich`, which keeps them apart from link previews. */
+export function toRichEmbeds(embeds: unknown[]): Embed[] {
+  return embeds.map((embed) => {
+    if (typeof embed !== 'object' || embed === null || Array.isArray(embed)) {
+      throw new BadRequestError({ code: APIErrorCodes.INVALID_FORM_BODY, message: 'Embeds must be objects' });
+    }
+    // Proxy addresses are ours to fill in.
+    const text = JSON.stringify(embed, (key, value) => (key === 'proxy_url' || key === 'proxy_icon_url' ? undefined : value));
+    return { ...(JSON.parse(text) as Embed), type: 'rich' };
+  });
+}
+
+/** Embeds that survive an edit of the links in a message. */
+export function keepRichEmbeds(embedsJson: string): Embed[] {
+  return safeJsonParse<Embed[]>(embedsJson, []).filter((embed) => embed && !PREVIEW_TYPES.has(embed.type));
+}
+
 /** Domain service managing channel messages, slowmode, Unicode reactions, pins, typing, and read states. */
 export class MessageService {
   private readonly db: AppDatabase;
@@ -927,9 +974,14 @@ export class MessageService {
   private readonly bus?: EventBus;
   private readonly attachmentService?: AttachmentService;
   private readonly auditLog: AuditLogService;
+  private readonly linkPreviews?: LinkPreviewService;
+  private readonly pendingPreviews = new Set<Promise<void>>();
 
   constructor(deps: MessageServiceDeps) {
     this.db = deps.db;
+    this.linkPreviews = deps.linkPreviews;
+    // Covers messages from members, webhooks and new forum posts alike.
+    if (deps.linkPreviews) deps.bus?.on('MESSAGE_CREATE', ({ channel_id, id }) => this.updatePreviews(channel_id, id));
     this.snowflakes = deps.snowflakes;
     this.store = deps.store;
     this.bus = deps.bus;
@@ -1102,6 +1154,22 @@ export class MessageService {
     }
   }
 
+  private resolveStickers(access: ChannelAccessInfo, stickerIds: string[]): MessageSticker[] {
+    return [...new Set(stickerIds)].map((id) => {
+      const sticker = getStickerRow(this.db, id);
+      if (!sticker) {
+        throw new BadRequestError({ code: APIErrorCodes.INVALID_FORM_BODY, message: 'Unknown sticker' });
+      }
+      if (
+        sticker.guild_id !== access.channel.guild_id &&
+        !this.canUseExternal(access, PermissionBits.USE_EXTERNAL_STICKERS)
+      ) {
+        throw new MissingPermissionsError();
+      }
+      return { id, name: sticker.name, animated: Boolean(sticker.animated) };
+    });
+  }
+
   /** Sends a new message (or reply) to a guild text channel, thread, or DM. */
   sendMessage(userId: string, channelId: string, input: SendMessageInput): SerializedMessage {
     const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
@@ -1117,9 +1185,22 @@ export class MessageService {
       }
     }
 
-    const rawContent = input.content ?? '';
+    if (!access.isGuild && access.channel.type === ChannelTypes.DM) {
+      const recipient = this.db.sqlite
+        .query('SELECT user_id FROM dm_recipients WHERE channel_id = ? AND user_id != ?')
+        .get(channelId, userId) as { user_id: string } | null;
+      if (recipient) assertCanDirectMessage(this.db, userId, recipient.user_id);
+    }
+
+    const rawContent = sanitizeCustomEmojis(
+      this.db,
+      input.content ?? '',
+      access.channel.guild_id,
+      this.canUseExternal(access, PermissionBits.USE_EXTERNAL_EMOJIS),
+    );
+    const stickers = this.resolveStickers(access, input.sticker_ids ?? []);
     const trimmedContent = rawContent.trim();
-    const embeds = Array.isArray(input.embeds) ? input.embeds : [];
+    const embeds = toRichEmbeds(input.embeds ?? []);
     const attachmentInputs = Array.isArray(input.attachments) ? input.attachments : [];
 
     if (attachmentInputs.length > 0 && access.isGuild && !access.isOwner) {
@@ -1128,7 +1209,7 @@ export class MessageService {
       }
     }
 
-    if (!trimmedContent && embeds.length === 0 && attachmentInputs.length === 0 && !input.poll) {
+    if (!trimmedContent && embeds.length === 0 && attachmentInputs.length === 0 && !input.poll && stickers.length === 0) {
       throw new BadRequestError({
         code: APIErrorCodes.CANNOT_SEND_EMPTY_MESSAGE,
         message: 'Cannot send an empty message',
@@ -1191,8 +1272,8 @@ export class MessageService {
           `INSERT INTO messages (
             id, channel_id, guild_id, author_id, type, content, flags, tts,
             mention_everyone, mentions_json, mention_roles_json, embeds_json,
-            referenced_message_id, message_reference_json, poll_json, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            referenced_message_id, message_reference_json, poll_json, stickers_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           messageId,
@@ -1210,6 +1291,7 @@ export class MessageService {
           referencedMessageId,
           messageReferenceJson,
           pollJson,
+          stickers.length > 0 ? JSON.stringify(stickers) : null,
           nowIso,
         );
 
@@ -1285,6 +1367,57 @@ export class MessageService {
     });
 
     return serialized;
+  }
+
+  /** Adds link previews in the background and announces them with `MESSAGE_UPDATE`. */
+  updatePreviews(channelId: string, messageId: string): void {
+    if (!this.linkPreviews) return;
+    const task = this.buildPreviews(this.linkPreviews, channelId, messageId)
+      .catch((error: unknown) => console.warn('Could not create link previews:', error))
+      .finally(() => this.pendingPreviews.delete(task));
+    this.pendingPreviews.add(task);
+  }
+
+  /** Resolves when all previews started so far are done. */
+  async settlePreviews(): Promise<void> {
+    await Promise.all(this.pendingPreviews);
+  }
+
+  private async buildPreviews(previews: LinkPreviewService, channelId: string, messageId: string): Promise<void> {
+    const read = () =>
+      this.db.sqlite
+        .query('SELECT * FROM messages WHERE channel_id = ? AND id = ?')
+        .get(channelId, messageId) as MessageRow | null;
+    const row = read();
+    // Copies of published messages take over the embeds of their source.
+    if (!row || (row.flags & (MessageFlags.SUPPRESS_EMBEDS | MessageFlags.IS_CROSSPOST)) !== 0) return;
+
+    const supplied = keepRichEmbeds(row.embeds_json);
+    const [completed, generated] = await Promise.all([
+      previews.completeEmbeds(supplied),
+      this.mayEmbedLinks(row) ? previews.previewContent(row.content) : [],
+    ]);
+    const embedsJson = JSON.stringify([...completed, ...generated].slice(0, MAX_EMBEDS_PER_MESSAGE));
+
+    // The message may have been edited or deleted while the pages were loading.
+    const latest = read();
+    if (!latest || latest.content !== row.content || latest.embeds_json !== row.embeds_json) return;
+    if ((latest.flags & MessageFlags.SUPPRESS_EMBEDS) !== 0 || latest.embeds_json === embedsJson) return;
+    this.db.sqlite.query('UPDATE messages SET embeds_json = ? WHERE id = ?').run(embedsJson, messageId);
+    this.bus?.emit('MESSAGE_UPDATE', {
+      ...this.serializeSingle({ ...latest, embeds_json: embedsJson }, latest.author_id ?? ''),
+      guild_id: latest.guild_id,
+    } as unknown as { id: string; channel_id: string; guild_id?: string | null; [key: string]: unknown });
+  }
+
+  private mayEmbedLinks(row: MessageRow): boolean {
+    if (!row.author_id || !row.guild_id) return true;
+    try {
+      const access = resolveChannelAccess(this.db, row.channel_id, row.author_id, { requireTextCapable: true });
+      return access.isOwner || hasPermission(access.permissions, PermissionBits.EMBED_LINKS);
+    } catch {
+      return false;
+    }
   }
 
   /** Lists channel messages in reverse chronological order with Snowflake cursor pagination. */
@@ -1394,12 +1527,27 @@ export class MessageService {
       }
     }
 
-    const nextContent = input.content !== undefined ? (input.content ?? '') : existing.content;
-    const nextEmbeds = input.embeds !== undefined ? input.embeds : safeJsonParse<unknown[]>(existing.embeds_json, []);
+    const nextContent =
+      input.content !== undefined
+        ? sanitizeCustomEmojis(
+            this.db,
+            input.content ?? '',
+            access.channel.guild_id,
+            this.canUseExternal(access, PermissionBits.USE_EXTERNAL_EMOJIS),
+          )
+        : existing.content;
+    const linksChanged =
+      extractPreviewUrls(nextContent).join(' ') !== extractPreviewUrls(existing.content).join(' ');
+    const nextEmbeds =
+      input.embeds !== undefined
+        ? toRichEmbeds(input.embeds)
+        : linksChanged
+          ? keepRichEmbeds(existing.embeds_json)
+          : safeJsonParse<Embed[]>(existing.embeds_json, []);
     const hasAttachments = Boolean(
       this.db.sqlite.query('SELECT 1 FROM attachments WHERE message_id = ? LIMIT 1').get(messageId),
     );
-    if (!nextContent.trim() && nextEmbeds.length === 0 && !hasAttachments) {
+    if (!nextContent.trim() && nextEmbeds.length === 0 && !hasAttachments && !existing.stickers_json) {
       throw new BadRequestError({
         code: APIErrorCodes.CANNOT_SEND_EMPTY_MESSAGE,
         message: 'Cannot edit a message to be empty',
@@ -1463,6 +1611,8 @@ export class MessageService {
       guild_id?: string | null;
       [key: string]: unknown;
     });
+    const unsuppressed = (existing.flags & ~nextFlags & MessageFlags.SUPPRESS_EMBEDS) !== 0;
+    if (linksChanged || input.embeds !== undefined || unsuppressed) this.updatePreviews(channelId, messageId);
 
     return serialized;
   }
@@ -1655,24 +1805,40 @@ export class MessageService {
     }
   }
 
-  private validateEmojiOrThrow(emoji: string): string {
+  /** Turns a reaction path segment (`👍` or `name:id`) into its storage key and wire format. */
+  private resolveReactionEmoji(emoji: string): { key: string; emoji: ReactionEmoji; guildId: string | null } {
+    const custom = /^(?:a:)?([\w-]{1,32}):(\d+)$/.exec(emoji);
+    if (custom) {
+      const [, name, id] = custom as unknown as [string, string, string];
+      const row = getEmojiRow(this.db, id);
+      return {
+        key: `custom:${id}`,
+        emoji: { id, name: row?.name ?? name, animated: Boolean(row?.animated) },
+        guildId: row?.guild_id ?? null,
+      };
+    }
     if (!isValidUnicodeEmoji(emoji)) {
       throw new BadRequestError({
         code: APIErrorCodes.INVALID_FORM_BODY,
-        message: 'Emoji must be a valid single Unicode emoji',
+        message: 'Emoji must be a custom emoji or a single Unicode emoji',
       });
     }
-    return emoji;
+    return { key: emoji, emoji: { id: null, name: emoji }, guildId: null };
   }
 
-  /** Toggles a Unicode reaction on a message for `userId`, returning whether it was added or removed. */
+  /** Custom emojis of other communities need USE_EXTERNAL_EMOJIS inside a community. */
+  private canUseExternal(access: ChannelAccessInfo, permission: bigint): boolean {
+    return !access.isGuild || access.isOwner || hasPermission(access.permissions, permission);
+  }
+
+  /** Toggles a reaction on a message for `userId`, returning whether it was added or removed. */
   toggleReaction(
     userId: string,
     channelId: string,
     messageId: string,
     emoji: string,
   ): { added: boolean } {
-    const validEmoji = this.validateEmojiOrThrow(emoji);
+    const { key: validEmoji } = this.resolveReactionEmoji(emoji);
     const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
     this.assertCanReadHistory(access);
     assertThreadMutable(access);
@@ -1683,16 +1849,16 @@ export class MessageService {
       .get(messageId, userId, validEmoji);
 
     if (existing) {
-      this.removeOwnReaction(userId, channelId, messageId, validEmoji);
+      this.removeOwnReaction(userId, channelId, messageId, emoji);
       return { added: false };
     }
-    this.addReaction(userId, channelId, messageId, validEmoji);
+    this.addReaction(userId, channelId, messageId, emoji);
     return { added: true };
   }
 
-  /** Adds a Unicode reaction for `userId` on a message (idempotent if already present). */
+  /** Adds a reaction for `userId` on a message (idempotent if already present). */
   addReaction(userId: string, channelId: string, messageId: string, emoji: string): void {
-    const validEmoji = this.validateEmojiOrThrow(emoji);
+    const { key: validEmoji, emoji: wireEmoji, guildId: emojiGuildId } = this.resolveReactionEmoji(emoji);
     const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
     assertNotTimedOut(access);
     assertThreadMutable(access);
@@ -1703,6 +1869,17 @@ export class MessageService {
       .query('SELECT 1 FROM reactions WHERE message_id = ? AND user_id = ? AND emoji = ?')
       .get(messageId, userId, validEmoji);
     if (alreadyReacted) return;
+    if (wireEmoji.id !== null) {
+      if (emojiGuildId === null) {
+        throw new BadRequestError({ code: APIErrorCodes.INVALID_FORM_BODY, message: 'Unknown custom emoji' });
+      }
+      if (
+        emojiGuildId !== access.channel.guild_id &&
+        !this.canUseExternal(access, PermissionBits.USE_EXTERNAL_EMOJIS)
+      ) {
+        throw new MissingPermissionsError();
+      }
+    }
 
     const existingEmojiCount = (
       this.db.sqlite
@@ -1728,21 +1905,32 @@ export class MessageService {
     }
 
     this.db.sqlite
-      .query('INSERT OR IGNORE INTO reactions (message_id, user_id, emoji, created_at) VALUES (?, ?, ?, ?)')
-      .run(messageId, userId, validEmoji, new Date().toISOString());
+      .query(
+        `INSERT OR IGNORE INTO reactions (message_id, user_id, emoji, emoji_id, emoji_name, emoji_animated, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        messageId,
+        userId,
+        validEmoji,
+        wireEmoji.id,
+        wireEmoji.id === null ? null : wireEmoji.name,
+        wireEmoji.animated ? 1 : 0,
+        new Date().toISOString(),
+      );
 
     this.bus?.emit('MESSAGE_REACTION_ADD', {
       user_id: userId,
       channel_id: channelId,
       message_id: messageId,
       guild_id: access.channel.guild_id,
-      emoji: { id: null, name: validEmoji },
+      emoji: wireEmoji,
     });
   }
 
-  /** Removes `userId`'s own Unicode reaction from a message. */
+  /** Removes `userId`'s own reaction from a message. */
   removeOwnReaction(userId: string, channelId: string, messageId: string, emoji: string): void {
-    const validEmoji = this.validateEmojiOrThrow(emoji);
+    const { key: validEmoji, emoji: wireEmoji } = this.resolveReactionEmoji(emoji);
     const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
     assertThreadMutable(access);
     this.assertCanReadHistory(access);
@@ -1757,7 +1945,7 @@ export class MessageService {
         channel_id: channelId,
         message_id: messageId,
         guild_id: access.channel.guild_id,
-        emoji: { id: null, name: validEmoji },
+        emoji: wireEmoji,
       });
     }
   }
@@ -1774,7 +1962,7 @@ export class MessageService {
       this.removeOwnReaction(userId, channelId, messageId, emoji);
       return;
     }
-    const validEmoji = this.validateEmojiOrThrow(emoji);
+    const { key: validEmoji, emoji: wireEmoji } = this.resolveReactionEmoji(emoji);
     const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
     assertThreadMutable(access);
     if (!access.isGuild || (!access.isOwner && !hasPermission(access.permissions, PermissionBits.MANAGE_MESSAGES))) {
@@ -1791,14 +1979,14 @@ export class MessageService {
         channel_id: channelId,
         message_id: messageId,
         guild_id: access.channel.guild_id,
-        emoji: { id: null, name: validEmoji },
+        emoji: wireEmoji,
       });
     }
   }
 
   /** Removes all reactions of a specific emoji from a message (requires `MANAGE_MESSAGES`). */
   removeAllReactionsForEmoji(userId: string, channelId: string, messageId: string, emoji: string): void {
-    const validEmoji = this.validateEmojiOrThrow(emoji);
+    const { key: validEmoji, emoji: wireEmoji } = this.resolveReactionEmoji(emoji);
     const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
     assertThreadMutable(access);
     if (!access.isGuild || (!access.isOwner && !hasPermission(access.permissions, PermissionBits.MANAGE_MESSAGES))) {
@@ -1814,7 +2002,7 @@ export class MessageService {
         channel_id: channelId,
         message_id: messageId,
         guild_id: access.channel.guild_id,
-        emoji: { id: null, name: validEmoji },
+        emoji: wireEmoji,
       });
     }
   }
@@ -1838,7 +2026,7 @@ export class MessageService {
     }
   }
 
-  /** Lists users who reacted to a message with a given Unicode emoji. */
+  /** Lists users who reacted to a message with a given emoji. */
   listReactionUsers(
     userId: string,
     channelId: string,
@@ -1846,7 +2034,7 @@ export class MessageService {
     emoji: string,
     options: { limit?: number; after?: string } = {},
   ): { items: UserPartialResponse[]; has_more: boolean; next_after: string | null } {
-    const validEmoji = this.validateEmojiOrThrow(emoji);
+    const { key: validEmoji } = this.resolveReactionEmoji(emoji);
     const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
     this.assertCanReadHistory(access);
     this.getMessageRowOrThrow(channelId, messageId);

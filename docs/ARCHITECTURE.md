@@ -34,21 +34,21 @@ Inside the Nanofluxer binary (`src/index.ts`):
 | `src/assets/` | Embedded brand assets (`src/assets/brand/*`) served at `/brand/*` and `/favicon.ico`. |
 | `src/auth/` | Local auth (`argon2id` via `Bun.password`), sliding 30-day sessions, OIDC SSO (`OidcService.ts`), TOTP + WebAuthn MFA (`MfaService.ts`). |
 | `src/config/` | Typed environment/CLI config loader (`Config.ts`) and version constant. |
-| `src/core/` | Protocol constants (`ChannelTypes`, `PermissionBits`, `GatewayOpcodes`, `APIErrorCodes`), Snowflake ID generator, error classes. |
-| `src/db/` | SQLite wrapper (`Database.ts`) with WAL mode, foreign keys, `writeTransaction`, and ordered SQL migrations (`src/db/migrations/0001`..`0007`). |
-| `src/ecosystem/` | Guild discovery, OAuth2 bot applications & authorizations, webhooks, GIFs, favorite memes, user connections, entrance sounds, mobile device registration, experiments stub. |
+| `src/core/` | Protocol constants (`ChannelTypes`, `PermissionBits`, `GatewayOpcodes`, `APIErrorCodes`), Snowflake ID generator, error classes, `SafeFetch.ts` (the only way to fetch addresses chosen by users; refuses private networks). |
+| `src/db/` | SQLite wrapper (`Database.ts`) with WAL mode, foreign keys, `writeTransaction`, and ordered SQL migrations (`src/db/migrations/0001`..`0008`). |
+| `src/ecosystem/` | Guild discovery, OAuth2 applications & authorizations, bot accounts (`BotService.ts`), webhooks, Klipy GIF search (`GifService.ts`), favorite memes, user connections, entrance sounds, mobile device registration, experiments stub. |
 | `src/email/` | Pluggable email drivers (`none`, `smtp`, `resend`) for verification, password resets, and sudo email codes. |
 | `src/gateway/` | Real-time WebSocket Gateway v1 (`GatewayServer.ts`, `GatewayController.ts`), `zstd-stream` compression, `READY`/`RESUME` replay, presence, lazy guild lists, voice state hooks. |
 | `src/guild/` | Guilds, channels, categories, channel/role position reordering, threads/forums/tags, invites, vanity URLs, DMs, `members-search`. |
 | `src/instance/` | `/.well-known/fluxer` discovery, `/_health`, `/brand/*`, runtime instance settings (`instance_config`). |
-| `src/media/` | Streaming `PUT /media/upload/:id`, presign/complete/abort flows, HMAC-signed URL refresh, range-capable file serving. |
-| `src/message/` | Message CRUD, bulk fetch/delete, attachments, reactions, pins, read-state acks, typing indicators, crosspost routes. |
+| `src/media/` | Streaming `PUT /media/upload/:id`, presign/complete/abort flows, HMAC-signed URL refresh, range-capable file serving, picture processing (`AssetService.ts`), link previews (`LinkPreviewService.ts`), signed proxy for remote pictures (`ExternalMediaService.ts`). |
+| `src/message/` | Message CRUD, bulk fetch/delete, attachments, reactions, pins, read-state acks, typing indicators, announcement following and publishing (`AnnouncementService.ts`). |
 | `src/moderation/` | Bans, kicks, audit logs (`X-Audit-Log-Reason`), user reports. |
 | `src/permissions/` | Bitfield permission calculator (`Permissions.ts`) supporting guild owner, `@everyone`, role allow-over-deny, category/channel overwrites, and thread inheritance. |
 | `src/push/` | VAPID key management, RFC 8291 `aes128gcm` Web Push encryption, 2713-byte payload truncation, UnifiedPush/ntfy, optional FCM/APNs. Recipients are filtered by channel access, blocks, and their notification settings. |
 | `src/runtime/` | In-process `EventBus` and `EphemeralStore` (presence, typing TTL, active voice states, rate limits, single-use OIDC/flow state). |
 | `src/search/` | SQLite FTS5 full-text message search (`messages_fts`) with guild/channel/author filters. |
-| `src/social/` | Relationships (friends/blocks), pinned DMs, saved messages, mentions, username checks, data harvest export. |
+| `src/social/` | Relationships (friends/blocks), direct message policy (`DirectMessagePolicy.ts`), pinned DMs, saved messages, mentions, username checks, data harvest export. |
 | `src/storage/` | Local filesystem attachment storage driver (`LocalStorageDriver`). |
 | `src/supervisor/` | Config generators for LiveKit (`livekit.yaml`) and Caddy (`Caddyfile`). |
 | `src/voice/` | LiveKit room token minting (HS256 JWT with 4K 120fps screen share/camera grants), DM call ringing/state, stream previews, LiveKit webhook verification, participant eviction. |
@@ -63,6 +63,7 @@ Inside the Nanofluxer binary (`src/index.ts`):
   - `0005_social_and_extensions.sql`
   - `0006_upstream_parity.sql`
   - `0007_account_and_webhook_state.sql` (webhook author names in history, reversible self-disable, connections reset to unverified)
+  - `0008_images_and_expressions.sql` (picture hashes, stickers in messages, custom emoji reactions, followed announcement channels, bot tokens)
 - **Backups:** Hot online backups use SQLite `VACUUM INTO` (exposed via `/admin/api/backup` and `nanofluxer ctl backup`).
 - **EphemeralStore:** Volatile runtime state (presences, typing indicators, voice states, OIDC PKCE/state nonces, sudo codes) is held in memory with TTL cleanup and does not require Redis.
 

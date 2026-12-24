@@ -143,7 +143,6 @@ function createVoiceHarness(): VoiceHarness {
       livekitApiSecret: LIVEKIT_API_SECRET,
       tcpPort: 7881,
       udpPort: 7882,
-      dynacast: true,
     },
   });
   const db = openDatabase(':memory:');
@@ -593,10 +592,11 @@ describe('Voice, DM Calls & LiveKit Integration', () => {
     expect(harness.store.getChannelVoiceStates(voiceChannelId)).toEqual([]);
   });
 
-  test('generates livekit.yaml with dynacast: true, 7881/tcp, 7882/udp and verifies LiveKit webhook JWT + sha256', async () => {
+  test('generates livekit.yaml with 7881/tcp, 7882/udp and verifies LiveKit webhook JWT + sha256', async () => {
     const harness = createVoiceHarness();
     const yaml = generateLiveKitConfigYaml(harness.config);
-    expect(yaml).toContain('dynacast: true');
+    // LiveKit refuses to start on unknown keys, and dynacast is a client option.
+    expect(yaml).not.toContain('dynacast');
     expect(yaml).toContain('tcp_port: 7881');
     expect(yaml).toContain('udp_port: 7882');
     expect(yaml).toContain(LIVEKIT_API_KEY);
@@ -805,7 +805,8 @@ describe('Voice, DM Calls & LiveKit Integration', () => {
       expect(svc2.getApiSecret()).toBe(svc1.getApiSecret());
 
       const yaml = svc1.generateConfigYaml();
-      expect(yaml).toContain('dynacast: true');
+      // LiveKit refuses to start on unknown keys, and dynacast is a client option.
+    expect(yaml).not.toContain('dynacast');
       expect(yaml).toContain('tcp_port: 7881');
       expect(yaml).toContain('udp_port: 7882');
 
@@ -1215,5 +1216,88 @@ describe('Voice, DM Calls & LiveKit Integration', () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  test('PATCH /guilds/:guild_id/members/:user_id mutes, moves and disconnects the live voice session', async () => {
+    const harness = createVoiceHarness();
+    const alice = await registerUser(harness.baseUrl, 'mm_alice');
+    const bob = await registerUser(harness.baseUrl, 'mm_bob');
+    const { guildId, voiceChannelId } = await setupGuildWithVoice(harness.baseUrl, alice.token, bob.token);
+    const request = (token: string, method: string, path: string, body?: unknown) =>
+      fetch(`${harness.baseUrl}/v1${path}`, {
+        method,
+        headers: { 'Content-Type': 'application/json', Authorization: token },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+    const patchMember = (token: string, userId: string, body: unknown) =>
+      request(token, 'PATCH', `/guilds/${guildId}/members/${userId}`, body);
+    const state = (userId: string) => harness.store.getUserVoiceState(userId);
+
+    const created = await request(alice.token, 'POST', `/guilds/${guildId}/channels`, {
+      name: 'Voice 2',
+      type: ChannelTypes.GUILD_VOICE,
+    });
+    const voice2 = (await created.json()) as { id: string };
+
+    // Not in voice: refused, and nothing is stored.
+    const early = await patchMember(alice.token, bob.userId, { mute: true, nick: 'Quiet' });
+    expect(early.status).toBe(400);
+    expect(((await early.json()) as { code: string }).code).toBe('USER_NOT_IN_VOICE');
+    const untouched = await request(alice.token, 'GET', `/guilds/${guildId}/members/${bob.userId}`);
+    expect(await untouched.json()).toMatchObject({ mute: false, nick: null });
+
+    const bobConn = await connectAndIdentify(harness, bob.token);
+    const aliceConn = await connectAndIdentify(harness, alice.token);
+    for (const conn of [bobConn, aliceConn]) {
+      conn.client.send({
+        op: GatewayOpcodes.VOICE_STATE_UPDATE,
+        d: { guild_id: guildId, channel_id: voiceChannelId },
+      });
+      await conn.client.waitFor((f) => f.t === 'VOICE_SERVER_UPDATE');
+    }
+
+    const muted = await patchMember(alice.token, bob.userId, { mute: true });
+    expect(muted.status).toBe(200);
+    expect(((await muted.json()) as { mute: boolean }).mute).toBe(true);
+    expect(state(bob.userId)).toMatchObject({ mute: true, deaf: false, channelId: voiceChannelId });
+
+    // Even with every voice permission, a member cannot act on the owner, on either route.
+    const everyone = (PermissionBits.VIEW_CHANNEL | PermissionBits.CONNECT | PermissionBits.SPEAK |
+      PermissionBits.MUTE_MEMBERS | PermissionBits.MOVE_MEMBERS).toString();
+    const granted = await request(alice.token, 'PATCH', `/guilds/${guildId}/roles/${guildId}`, { permissions: everyone });
+    expect(granted.status).toBe(200);
+    for (const path of ['members', 'voice-states']) {
+      const res = await request(bob.token, 'PATCH', `/guilds/${guildId}/${path}/${alice.userId}`, { mute: true });
+      expect(res.status).toBe(403);
+    }
+    expect(state(alice.userId)?.mute).toBe(false);
+
+    // A member is not dragged into a channel they may not join.
+    const overwrite = `/channels/${voice2.id}/permissions/${bob.userId}`;
+    const denied = await request(alice.token, 'PUT', overwrite, {
+      type: 1,
+      allow: '0',
+      deny: PermissionBits.CONNECT.toString(),
+    });
+    expect(denied.status).toBeLessThan(300);
+    expect((await patchMember(alice.token, bob.userId, { channel_id: voice2.id })).status).toBe(403);
+    expect((await request(alice.token, 'DELETE', overwrite)).status).toBeLessThan(300);
+
+    bobConn.client.frames.length = 0;
+    expect((await patchMember(alice.token, bob.userId, { channel_id: voice2.id })).status).toBe(200);
+    const moved = await bobConn.client.waitFor((f) => f.t === 'VOICE_SERVER_UPDATE');
+    expect(moved.d.channel_id).toBe(voice2.id);
+    expect(state(bob.userId)).toMatchObject({ channelId: voice2.id, mute: true });
+
+    const wrongConnection = await patchMember(alice.token, bob.userId, { channel_id: null, connection_id: 'other' });
+    expect(wrongConnection.status).toBe(400);
+    expect((await patchMember(alice.token, bob.userId, { channel_id: null })).status).toBe(200);
+    expect(state(bob.userId)).toBeUndefined();
+
+    const logs = await request(alice.token, 'GET', `/guilds/${guildId}/audit-logs`);
+    const actions = ((await logs.json()) as { audit_log_entries: Array<{ action_type: number }> }).audit_log_entries.map(
+      (entry) => entry.action_type,
+    );
+    expect(actions.filter((type) => type === 26 || type === 27)).toEqual([27, 26]);
   });
 });

@@ -3,6 +3,7 @@
 import { createMiddleware } from 'hono/factory';
 import { APIErrorCodes } from '../core/Constants';
 import { ForbiddenError, UnauthorizedError } from '../core/Errors';
+import { isBotRequestAllowed } from './BotAccess';
 import type { AuthService, SessionRecord, UserRecord } from './AuthService';
 
 export type AuthTokenType = 'session' | 'bearer' | 'bot';
@@ -64,6 +65,12 @@ export function createAuthMiddleware(authService: AuthService) {
         ctx.set('authTokenType', 'session');
       }
     }
+    const bot = parsed?.type === 'bot' ? authService.resolveBotToken(parsed.token) : null;
+    if (bot) {
+      ctx.set('user', bot);
+      ctx.set('authToken', parsed!.token);
+      ctx.set('authTokenType', 'bot');
+    }
     await next();
   });
 }
@@ -72,6 +79,9 @@ export function createAuthMiddleware(authService: AuthService) {
 export const requireAuth = createMiddleware<AppEnv>(async (ctx, next) => {
   if (!ctx.get('user')) {
     throw new UnauthorizedError({ code: APIErrorCodes.UNAUTHORIZED });
+  }
+  if (ctx.get('authTokenType') === 'bot' && !isBotRequestAllowed(ctx.req.method, ctx.req.path)) {
+    throw new ForbiddenError({ message: 'Bots cannot use this endpoint' });
   }
   await next();
 });

@@ -2,7 +2,7 @@
 
 # Nanofluxer
 
-**Nanofluxer** (`v0.4.2`) is a single-binary self-hosted server compatible with official [`fluxerapp/fluxer`](https://github.com/fluxerapp/fluxer) Web and Desktop clients.
+**Nanofluxer** (`v0.5.0`) is a single-binary self-hosted server compatible with official [`fluxerapp/fluxer`](https://github.com/fluxerapp/fluxer) Web and Desktop clients.
 
 Licensed under **AGPL-3.0-or-later**. See [LICENSE](LICENSE).
 
@@ -17,7 +17,7 @@ Nanofluxer packages the core server into a single executable:
 - **Voice, Video & Screen Sharing**: Server voice and stage channels, and DM calls via LiveKit, with configurable quality limits up to 4K / 120 FPS.
 - **Authentication & SSO**: Local accounts, invite-only or SSO-only registration, email verification, OIDC single sign-on, TOTP/WebAuthn MFA, Desktop Handoff, and Passkey Bridge.
 - **User Profiles & Social**: Persistent client settings, customizable profiles, friends and blocking, personal notes, and connections.
-- **Community & Extensions**: Role permissions, self-assignable role sections, bulk custom emojis and stickers, webhooks (including token/GitHub/Slack/Instatus/LibreDesk), server discovery, and full OAuth2 provider support.
+- **Community & Extensions**: Role permissions, self-assignable role sections, bulk custom emojis and stickers, webhooks (including token/GitHub/Slack/Instatus/LibreDesk), server discovery, bot accounts, announcement channel following, link previews, and full OAuth2 provider support.
 - **Moderation & Audit Logs**: Kicks, bans, timeouts, multi-step report flows, message purging, and audit logs.
 - **Push Notifications**: Web Push, UnifiedPush/ntfy, and mobile push support.
 - **CLI & Web Admin**: Manage the server with `nanofluxer ctl` or enable the `/admin` web console.

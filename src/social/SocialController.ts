@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import type { AssetService } from '../media/AssetService';
 import type { Hono } from 'hono';
 import { z } from 'zod';
 import { type AppEnv, requireAuth } from '../auth/AuthMiddleware';
@@ -93,6 +94,7 @@ export interface SocialControllerDeps {
   socialService: SocialService;
   authService: AuthService;
   mfaService: MfaService;
+  assetService: AssetService;
   config: AppConfig;
 }
 
@@ -287,7 +289,10 @@ export function SocialController(app: Hono<AppEnv>, deps: SocialControllerDeps):
   app.post('/users/@me/delete', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     await enforceSudo(ctx, mfaService, await parseJson(ctx.req.text(), SudoProofSchema, true));
+    const pictures = deps.assetService.currentHashes('users', user.id);
     socialService.disableOrDeleteAccount(user.id, 'delete');
+    await deps.assetService.removeOwned(`avatars/${user.id}`, pictures.avatar_hash ?? null);
+    await deps.assetService.removeOwned(`banners/${user.id}`, pictures.banner_hash ?? null);
     return ctx.body(null, 204);
   });
 

@@ -10,6 +10,7 @@ import userGuildSettingsAndNotesSql from './migrations/0004_user_guild_settings_
 import socialAndExtensionsSql from './migrations/0005_social_and_extensions.sql' with { type: 'text' };
 import upstreamParitySql from './migrations/0006_upstream_parity.sql' with { type: 'text' };
 import accountAndWebhookStateSql from './migrations/0007_account_and_webhook_state.sql' with { type: 'text' };
+import imagesAndExpressionsSql from './migrations/0008_images_and_expressions.sql' with { type: 'text' };
 
 export interface MigrationDefinition {
   version: string;
@@ -75,6 +76,11 @@ const DEFAULT_MIGRATIONS: ReadonlyArray<MigrationDefinition> = [
     version: '0007',
     name: '0007_account_and_webhook_state.sql',
     sql: accountAndWebhookStateSql,
+  },
+  {
+    version: '0008',
+    name: '0008_images_and_expressions.sql',
+    sql: imagesAndExpressionsSql,
   },
 ];
 

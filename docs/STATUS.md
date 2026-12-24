@@ -1,11 +1,21 @@
 # Project Status
 
-- **Current Version:** `0.4.2`
-- **Test Baseline:** `187 pass, 0 fail` across 27 test files (`tests/`), `0` TypeScript errors (`bunx tsc --noEmit`), `0` missing in-scope REST routes or Gateway events (`bun run upstream:check`).
+- **Current Version:** `0.5.0`
+- **Test Baseline:** `247 pass, 0 fail` across 33 test files (`tests/`), `0` TypeScript errors (`bunx tsc --noEmit`), `0` missing in-scope REST routes or Gateway events (`bun run upstream:check`).
 - **Build & CI:** Automated CI (`.github/workflows/ci.yml`) and tag-driven multi-platform releases (`.github/workflows/release.yml` for Linux x64/arm64, Windows x64, and multi-arch GHCR Docker images).
 
 ## Recent Compatibility Milestones
 
+- **`v0.5.0`:** Pictures, bots, link previews, and access fixes.
+  - Pictures for avatars, banners, icons, emojis, and stickers are stored and served. Emojis and stickers created before this change have no picture and must be uploaded again.
+  - Added link previews, GIF search through Klipy, bot accounts, and announcement channel following.
+  - Direct messages and calls respect blocks and `restricted_guilds`.
+  - The Gateway no longer reveals hidden channels, their voice states, or invite and webhook changes to members without access, and members who gain or lose access get `CHANNEL_CREATE` or `CHANNEL_DELETE`.
+  - `PATCH /channels/:channel_id` stores permission overwrites, forum settings, voice region, and group DM owner changes, and channel drag and drop follows `preceding_sibling_id`.
+  - `PATCH /guilds/:guild_id/members/:user_id` applies `mute`, `deaf`, and `channel_id` to the live voice session. Server mute, deafen, and move now respect the role hierarchy.
+  - The generated `livekit.yaml` no longer contains `room.dynacast`. LiveKit rejects unknown keys, so it refused to start with that file.
+  - Voice was checked against a real LiveKit `1.14.1` server with two clients: joining, publishing, mute, move, kick, and dropped connections.
+  - Added SQLite migration `0008_images_and_expressions.sql`.
 - **`v0.4.2`:** Security and parity review.
   - Added `GET /guilds/:guild_id/roles/member-counts`, the one route reported missing by the upstream watch.
   - Passkey login, MFA, sudo, and the Passkey Bridge now verify real WebAuthn signatures and limit guesses.
@@ -26,6 +36,14 @@
 - **`v0.3.19`:** Added `/oauth2/applications` and `/users/@me/sessions` route aliases and normalized session `approx_last_used_at` timestamps to ISO 8601.
 - **`v0.3.18`:** Updated `POST /guilds/:guild_id/members-search` response to Fluxer's flat member format (`user_id`, `role_ids`, Unix-second `joined_at`, `supplemental`, `total_result_count`, `indexing: false`).
 - **`v0.3.17` / `v0.3.16`:** Added `PATCH /guilds/:guild_id/channels`, `PATCH /guilds/:guild_id/roles`, unshadowed `PATCH`/`DELETE /guilds/:guild_id/roles/hoist-positions`, and filled Fluxer client HTTP method counterparts (`GET .../slowmode`, `POST .../post-data`, `POST /channels/messages/bulk`, `DELETE .../attachments/:attachment_id`, `POST .../attachments/abort`, `POST .../crosspost`, `GET .../crosspost-source`, `PATCH /users/@me/entrance-sounds/:sound_id`, `POST /voice/channels/:channel_id/entrance-sound`, `PUT /users/@me/mfa/webauthn/two-factor`, `POST /users/@me/preload-messages`).
+
+## Known Limitations
+
+- `DELETE /users/@me/mentions/:message_id` is accepted without hiding the mention.
+- Deleting a guild leaves its image files on disk.
+- Published announcement copies stay when the whole source channel or guild is deleted.
+- Losing the Connect permission does not end a voice session that is already running.
+- Klipy GIF search is only tested against a fake API.
 
 ## Known Optional Gaps
 

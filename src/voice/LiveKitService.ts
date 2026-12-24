@@ -2,6 +2,7 @@
 
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { jwtVerify, SignJWT } from 'jose';
+import { isBlockedBetween } from '../social/DirectMessagePolicy';
 import type { UserPartialResponse } from '../auth/AuthService';
 import type { AppConfig } from '../config/Config';
 import {
@@ -29,9 +30,17 @@ import {
   computeChannelPermissions,
   hasPermission,
   isMemberTimedOut,
+  outranksMember,
 } from '../permissions/Permissions';
 import type { EphemeralStore, VoiceStateEntry } from '../runtime/EphemeralStore';
 import type { EventBus } from '../runtime/EventBus';
+
+export interface GuildVoiceStateChange {
+  channel_id?: string | null;
+  mute?: boolean;
+  deaf?: boolean;
+  suppress?: boolean;
+}
 
 export const LIVEKIT_TRACK_SOURCES = {
   MICROPHONE: 'microphone',
@@ -260,8 +269,6 @@ export function generateLiveKitConfigYaml(cfg: AppConfig, secretOverride?: strin
     `  tcp_port: ${cfg.voice.tcpPort}`,
     `  udp_port: ${cfg.voice.udpPort}`,
     '  use_external_ip: true',
-    'room:',
-    `  dynacast: ${cfg.voice.dynacast ? 'true' : 'false'}`,
     'keys:',
     `  ${yamlScalar(apiKey)}: ${yamlScalar(apiSecret)}`,
     'webhook:',
@@ -856,12 +863,7 @@ export class LiveKitService {
     actorId: string,
     guildId: string,
     targetUserIdParam: string,
-    input: {
-      channel_id?: string | null;
-      mute?: boolean;
-      deaf?: boolean;
-      suppress?: boolean;
-    },
+    input: GuildVoiceStateChange,
   ): Promise<void> {
     const guild = this.db.sqlite.query('SELECT id FROM guilds WHERE id = ?').get(guildId);
     if (!guild) {
@@ -876,6 +878,36 @@ export class LiveKitService {
     const existing = this.store.getUserVoiceState(targetUserId);
     if (!existing || existing.guildId !== guildId) {
       throw new NotFoundError({ message: 'User is not connected to voice in this guild' });
+    }
+
+    this.assertCanUpdateGuildVoiceState(actorId, guildId, targetUserId, input);
+    await this.applyGuildVoiceState(guildId, targetUserId, input);
+  }
+
+  /** Refuses with `USER_NOT_IN_VOICE` unless the member is in voice in this guild (on that connection, if given). */
+  assertInGuildVoice(guildId: string, userId: string, connectionId?: string | null): void {
+    const state = this.store.getUserVoiceState(userId);
+    const connected = state?.guildId === guildId;
+    if (!connected || (connectionId && this.connectionIdsByUser.get(userId) !== connectionId)) {
+      throw new BadRequestError({
+        code: APIErrorCodes.USER_NOT_IN_VOICE,
+        message: 'User is not connected to voice in this guild',
+      });
+    }
+  }
+
+  /** Checks a voice state change of a connected member without applying it. */
+  assertCanUpdateGuildVoiceState(
+    actorId: string,
+    guildId: string,
+    targetUserId: string,
+    input: GuildVoiceStateChange,
+  ): void {
+    const existing = this.store.getUserVoiceState(targetUserId);
+    if (!existing) return;
+    const moderates = input.mute !== undefined || input.deaf !== undefined || input.channel_id !== undefined;
+    if (moderates && targetUserId !== actorId && !outranksMember(this.db, guildId, actorId, targetUserId)) {
+      throw new MissingPermissionsError();
     }
 
     const perms = computeChannelPermissions(this.db, guildId, existing.channelId, actorId);
@@ -909,6 +941,13 @@ export class LiveKitService {
         ) {
           throw new MissingPermissionsError();
         }
+        const memberPerms = computeChannelPermissions(this.db, guildId, targetChannel.id, targetUserId);
+        if (
+          !hasPermission(memberPerms, PermissionBits.VIEW_CHANNEL) ||
+          !hasPermission(memberPerms, PermissionBits.CONNECT)
+        ) {
+          throw new MissingPermissionsError('The member cannot join that channel');
+        }
       }
     }
     // Members may silence themselves, but only someone allowed to speak can lift the suppression.
@@ -923,6 +962,13 @@ export class LiveKitService {
     if (input.suppress !== undefined && targetUserId !== actorId && !hasPermission(perms, PermissionBits.MUTE_MEMBERS)) {
       throw new MissingPermissionsError();
     }
+
+  }
+
+  /** Applies an already authorised voice state change to the live session. Does nothing if the member has left. */
+  async applyGuildVoiceState(guildId: string, targetUserId: string, input: GuildVoiceStateChange): Promise<void> {
+    const existing = this.store.getUserVoiceState(targetUserId);
+    if (!existing || existing.guildId !== guildId) return;
 
     if (input.channel_id === null) {
       this.disconnectUser(targetUserId);
@@ -1056,8 +1102,10 @@ export class LiveKitService {
       }
     }
 
-    const recipientsToRing =
-      explicitRecipients !== undefined ? [...new Set(explicitRecipients)] : otherRecipients;
+    // Blocked people stay in shared group chats but never make each other's devices ring.
+    const recipientsToRing = [...new Set(explicitRecipients ?? otherRecipients)].filter(
+      (id) => !isBlockedBetween(this.db, userId, id),
+    );
 
     // Reopen DM channel for participants if closed
     this.db.sqlite

@@ -5,7 +5,6 @@ import { type AppEnv, parseAuthHeader } from '../auth/AuthMiddleware';
 import type { AppConfig } from '../config/Config';
 import { APIErrorCodes } from '../core/Constants';
 import { UnauthorizedError } from '../core/Errors';
-import type { AppDatabase } from '../db/Database';
 
 export interface GatewayBotResponse {
   url: string;
@@ -20,10 +19,7 @@ export interface GatewayBotResponse {
 
 export interface GatewayControllerDeps {
   config: AppConfig;
-  db: AppDatabase;
 }
-
-const GUILDS_PER_SHARD = 2500;
 
 function toWebSocketBase(publicUrl: string): string {
   return publicUrl.replace(/\/+$/, '').replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
@@ -49,14 +45,10 @@ export function GatewayController(app: Hono<AppEnv>, deps: GatewayControllerDeps
       });
     }
 
-    const row = deps.db.sqlite
-      .query('SELECT COUNT(*) AS count FROM guild_members WHERE user_id = ?')
-      .get(user.id) as { count: number } | null;
-    const guildCount = row?.count ?? 0;
-
     const response: GatewayBotResponse = {
       url: gatewayUrl,
-      shards: Math.max(1, Math.ceil(guildCount / GUILDS_PER_SHARD)),
+      // One process serves every community, so the gateway accepts only a single shard.
+      shards: 1,
       session_start_limit: {
         total: 1000,
         remaining: 999,

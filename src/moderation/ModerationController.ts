@@ -5,6 +5,8 @@ import { z } from 'zod';
 import { type AppEnv, requireAuth } from '../auth/AuthMiddleware';
 import { APIErrorCodes } from '../core/Constants';
 import { BadRequestError, ValidationError } from '../core/Errors';
+import type { LiveKitService } from '../voice/LiveKitService';
+import type { AssetService } from '../media/AssetService';
 import { type AuditLogService, parseAuditLogReasonHeader } from './AuditLogService';
 import type { ModerationService } from './ModerationService';
 
@@ -29,11 +31,16 @@ const MemberUpdateSchema = z.object({
   roles: z.array(SnowflakeSchema).max(250).optional(),
   mute: z.boolean().optional(),
   deaf: z.boolean().optional(),
+  channel_id: SnowflakeSchema.nullish(),
+  connection_id: z.string().max(128).nullish(),
   communication_disabled_until: z.string().nullish(),
   timeout_reason: z.string().max(512).nullish(),
 });
 
-const MyMemberUpdateSchema = MemberUpdateSchema.pick({ nick: true });
+const MyMemberUpdateSchema = MemberUpdateSchema.pick({ nick: true }).extend({
+  avatar: z.string().min(1).nullish(),
+  banner: z.string().min(1).nullish(),
+});
 
 async function parseJson<T extends z.ZodTypeAny>(
   ctx: Context<AppEnv>,
@@ -91,11 +98,13 @@ function requireSnowflakeParam(value: string, field: string): string {
 export interface ModerationControllerDeps {
   moderationService: ModerationService;
   auditLogService: AuditLogService;
+  assetService: AssetService;
+  liveKitService: LiveKitService;
 }
 
 /** Registers guild moderation (kick, ban/unban, timeout/member update) and audit log query HTTP routes. */
 export function ModerationController(app: Hono<AppEnv>, deps: ModerationControllerDeps): void {
-  const { moderationService, auditLogService } = deps;
+  const { moderationService, auditLogService, liveKitService } = deps;
 
   app.get('/guilds/:guild_id/audit-logs', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
@@ -109,7 +118,36 @@ export function ModerationController(app: Hono<AppEnv>, deps: ModerationControll
     const guildId = requireSnowflakeParam(ctx.req.param('guild_id'), 'guild_id');
     const reason = parseAuditLogReasonHeader(ctx.req.header('X-Audit-Log-Reason'));
     const body = await parseJson(ctx, MyMemberUpdateSchema);
-    return ctx.json(moderationService.updateMember(user.id, guildId, user.id, body, { reason }));
+    const folder = `guilds/${guildId}/users/${user.id}`;
+    const current = moderationService.getMemberImages(guildId, user.id);
+    return ctx.json(
+      await deps.assetService.apply(
+        [
+          {
+            kind: 'avatar',
+            owner: `${folder}/avatars`,
+            field: 'avatar',
+            input: body.avatar,
+            previousHash: current.avatar_hash,
+          },
+          {
+            kind: 'banner',
+            owner: `${folder}/banners`,
+            field: 'banner',
+            input: body.banner,
+            previousHash: current.banner_hash,
+          },
+        ],
+        ([avatarHash, bannerHash]) =>
+          moderationService.updateMember(
+            user.id,
+            guildId,
+            user.id,
+            { nick: body.nick, avatar_hash: avatarHash, banner_hash: bannerHash },
+            { reason },
+          ),
+      ),
+    );
   });
 
   app.patch('/guilds/:guild_id/members/:user_id', requireAuth, async (ctx) => {
@@ -118,7 +156,19 @@ export function ModerationController(app: Hono<AppEnv>, deps: ModerationControll
     const targetId = requireSnowflakeParam(ctx.req.param('user_id'), 'user_id');
     const reason = parseAuditLogReasonHeader(ctx.req.header('X-Audit-Log-Reason'));
     const body = await parseJson(ctx, MemberUpdateSchema);
-    return ctx.json(moderationService.updateMember(user.id, guildId, targetId, body, { reason }));
+    const { connection_id: connectionId, ...input } = body;
+    const voice = { mute: input.mute, deaf: input.deaf, channel_id: input.channel_id };
+    const touchesVoice = Object.values(voice).some((value) => value !== undefined);
+    const member = moderationService.updateMember(user.id, guildId, targetId, input, {
+      reason,
+      beforeCommit: () => {
+        if (!touchesVoice) return;
+        liveKitService.assertInGuildVoice(guildId, targetId, connectionId);
+        liveKitService.assertCanUpdateGuildVoiceState(user.id, guildId, targetId, voice);
+      },
+    });
+    if (touchesVoice) await liveKitService.applyGuildVoiceState(guildId, targetId, voice);
+    return ctx.json(member);
   });
 
   app.delete('/guilds/:guild_id/members/:user_id', requireAuth, (ctx) => {

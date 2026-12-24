@@ -9,6 +9,7 @@ import { type AppEnv, requireAuth } from './AuthMiddleware';
 import type { AuthService, SessionOrigin } from './AuthService';
 import { DesktopHandoffService } from './DesktopHandoffService';
 import { enforceSudo, SudoProofSchema } from './MfaController';
+import type { AssetService } from '../media/AssetService';
 import type { MfaService } from './MfaService';
 import type { OidcService } from './OidcService';
 
@@ -169,8 +170,8 @@ const UpdateCurrentUserBodySchema = z.object({
   bio: z.string().max(320).nullable().optional(),
   pronouns: z.string().max(40).nullable().optional(),
   accent_color: z.number().int().min(0).max(0xffffff).nullable().optional(),
-  avatar: z.string().max(4_000_000).nullable().optional(),
-  banner: z.string().max(8_000_000).nullable().optional(),
+  avatar: z.string().min(1).nullable().optional(),
+  banner: z.string().min(1).nullable().optional(),
   password: z.string().min(1).max(256).optional(),
   new_password: z.string().min(8).max(256).optional(),
 });
@@ -295,12 +296,13 @@ export interface AuthControllerDeps {
   authService: AuthService;
   oidcService?: OidcService;
   mfaService: MfaService;
+  assetService: AssetService;
   config: AppConfig;
 }
 
 /** Registers local authentication, OIDC/SSO, and current-user (`/users/@me`) endpoints on the Hono router. */
 export function AuthController(app: Hono<AppEnv>, deps: AuthControllerDeps): void {
-  const { authService, oidcService, mfaService, config } = deps;
+  const { authService, oidcService, mfaService, assetService, config } = deps;
   const trustProxy = config.server.trustProxy;
   const handoffService = new DesktopHandoffService(authService);
 
@@ -486,7 +488,27 @@ export function AuthController(app: Hono<AppEnv>, deps: AuthControllerDeps): voi
   app.patch('/users/@me', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const body = await parseJsonBody(ctx, UpdateCurrentUserBodySchema);
-    const updated = await authService.updateCurrentUser(user.id, body, ctx.get('authSession')?.id);
+    const current = assetService.currentHashes('users', user.id);
+    const updated = await assetService.apply(
+      [
+        {
+          kind: 'avatar',
+          owner: `avatars/${user.id}`,
+          field: 'avatar',
+          input: body.avatar,
+          previousHash: current.avatar_hash ?? null,
+        },
+        {
+          kind: 'banner',
+          owner: `banners/${user.id}`,
+          field: 'banner',
+          input: body.banner,
+          previousHash: current.banner_hash ?? null,
+        },
+      ],
+      ([avatar, banner]) =>
+        authService.updateCurrentUser(user.id, { ...body, avatar, banner }, ctx.get('authSession')?.id),
+    );
     return ctx.json(updated);
   });
 

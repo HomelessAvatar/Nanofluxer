@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import type { BotService } from './BotService';
 import type { Context, Hono } from 'hono';
 import { z } from 'zod';
 import { type AppEnv, requireAuth } from '../auth/AuthMiddleware';
@@ -16,6 +17,8 @@ export interface OAuth2ControllerDeps {
   snowflakes: SnowflakeGenerator;
   store: EphemeralStore;
   authService: AuthService;
+  botService: BotService;
+  publicUrl: string;
 }
 
 interface BotAppRow {
@@ -30,6 +33,9 @@ interface BotAppRow {
   intents: number;
   client_secret_hash?: string | null;
   redirect_uris_json?: string | null;
+  bot_token_hash: string | null;
+  bot_public: number;
+  bot_require_code_grant: number;
 }
 
 interface StoredOAuth2Code {
@@ -157,8 +163,8 @@ function serializeAppSummary(row: BotAppRow, authService: AuthService) {
     name: row.name,
     icon: row.icon_hash,
     description: row.description ?? '',
-    bot_public: true,
-    bot_require_code_grant: false,
+    bot_public: Boolean(row.bot_public),
+    bot_require_code_grant: Boolean(row.bot_require_code_grant),
     verify_key: row.public_key,
     owner: ownerRow ? authService.toPartialUser(ownerRow) : null,
     bot: botRow ? authService.toPartialUser(botRow) : null,
@@ -181,7 +187,7 @@ const ConsentBodySchema = z.object({
 
 /** Registers OAuth2 provider consent, token exchange, introspection, userinfo, and authorization revocation endpoints. */
 export function OAuth2Controller(app: Hono<AppEnv>, deps: OAuth2ControllerDeps): void {
-  const { db, snowflakes, store, authService } = deps;
+  const { db, snowflakes, store, authService, botService } = deps;
 
   app.get('/applications/@me', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
@@ -220,8 +226,31 @@ export function OAuth2Controller(app: Hono<AppEnv>, deps: OAuth2ControllerDeps):
     const appRow = db.sqlite.query('SELECT * FROM bot_applications WHERE id = ?').get(body.client_id) as BotAppRow | null;
     if (!appRow) throw new NotFoundError({ message: 'OAuth2 application not found' });
 
-    const redirectUri = resolveRedirectUri(appRow, body.redirect_uri);
     const scopes = parseScopes(body.scope);
+    const isBotOnly = scopes.length === 1 && scopes[0] === 'bot';
+    // Adding a bot needs no redirect; the official client then shows its own success screen.
+    const redirectUri =
+      isBotOnly && body.redirect_uri === undefined
+        ? `${deps.publicUrl.replace(/\/+$/, '')}/oauth2/authorized`
+        : resolveRedirectUri(appRow, body.redirect_uri);
+    if (scopes.includes('bot')) {
+      if (body.channel_id) {
+        throw new BadRequestError({ code: APIErrorCodes.INVALID_FORM_BODY, message: 'Bots can only be added to communities' });
+      }
+      const permissions = String(body.permissions ?? '0');
+      if (!/^\d{1,20}$/.test(permissions)) {
+        throw new BadRequestError({ code: APIErrorCodes.INVALID_FORM_BODY, message: 'Invalid permissions' });
+      }
+      if (isBotOnly && !body.guild_id) {
+        throw new BadRequestError({ code: APIErrorCodes.INVALID_FORM_BODY, message: 'Choose a community to add the bot to' });
+      }
+      if (body.guild_id) botService.addToGuild(user.id, appRow, body.guild_id, BigInt(permissions));
+    }
+    if (isBotOnly) {
+      const target = new URL(redirectUri);
+      if (body.state) target.searchParams.set('state', body.state);
+      return ctx.json({ redirect_to: target.toString() });
+    }
     const existingAuth = db.sqlite
       .query('SELECT id FROM oauth2_authorizations WHERE user_id = ? AND application_id = ?')
       .get(user.id, body.client_id) as { id: string } | null;

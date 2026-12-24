@@ -28,7 +28,7 @@ Always run both typecheck and `bun test` after code changes and confirm 0 errors
 - `src/index.ts` - CLI entrypoint (`serve`, `ctl`, `--version`) and HTTP/WebSocket server wiring.
 - `src/app.ts` - Hono HTTP app composition; mounts all controllers at both `/v1` and `/`.
 - `src/gateway/GatewayServer.ts` - Real-time WebSocket Gateway v1 (`HELLO`, `IDENTIFY`, `READY`, `RESUME`, `LAZY_REQUEST`, `VOICE_STATE_UPDATE`, `zstd-stream`).
-- `src/db/Database.ts` & `src/db/migrations/` - SQLite connection, WAL pragmas, and ordered SQL migrations (`0001` through `0007`).
+- `src/db/Database.ts` & `src/db/migrations/` - SQLite connection, WAL pragmas, and ordered SQL migrations (`0001` through `0008`).
 - `src/auth/` - Sessions, local auth, OIDC SSO (`OidcService.ts`), MFA/WebAuthn (`MfaService.ts`).
 - `src/guild/` - Guilds, channels, categories, threads/forums, roles, invites (`GuildController.ts`, `GuildService.ts`, `GuildExtensionsController.ts`).
 - `src/message/` & `src/media/` & `src/search/` - Messages, reactions, pins, streaming attachment uploads, FTS5 search.
@@ -36,7 +36,7 @@ Always run both typecheck and `bun test` after code changes and confirm 0 errors
 - `src/push/` - Direct VAPID Web Push (RFC 8291 `aes128gcm`), UnifiedPush/ntfy, optional FCM/APNs.
 - `src/admin/` - Embedded `/admin` web console (`src/admin/web/`) and `nanofluxer ctl` CLI.
 - `src/ecosystem/` & `src/social/` - Relationships, saved messages, OAuth2 apps, webhooks, discovery, entrance sounds, memes.
-- `tests/` - 27 integration/unit test files mirroring `src/` using in-memory SQLite (`:memory:`).
+- `tests/` - 33 integration/unit test files mirroring `src/` using in-memory SQLite (`:memory:`).
 
 ## Deeper Documentation
 

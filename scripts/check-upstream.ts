@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { Glob } from 'bun';
+import { createHttpApp } from '../src/app';
+import { loadConfig } from '../src/config/Config';
+import { SnowflakeGenerator } from '../src/core/Snowflake';
+import { openDatabase } from '../src/db/Database';
+import { EphemeralStore } from '../src/runtime/EphemeralStore';
 
 export const OPENAPI_URL = 'https://api.fluxer.app/v1/openapi.json';
 export const GATEWAY_EVENTS_DOC_URL =
@@ -75,8 +79,6 @@ export interface UpstreamReport {
   hasDrift: boolean;
 }
 
-const ROUTE_REGEX = /\b(?:app|routes)\.(get|post|put|patch|delete)\(\s*["'`]([^"'`]+)["'`]/g;
-const ON_METHODS_REGEX = /\b(?:app|routes)\.on\(\s*\[([^\]]+)\]\s*,\s*["'`]([^"'`]+)["'`]/g;
 
 const OUT_OF_SCOPE_PATTERNS: ReadonlyArray<{ label: string; test: (method: string, path: string) => boolean }> = [
   { label: 'Admin', test: (_m, p) => p === '/admin' || p.startsWith('/admin/') },
@@ -388,30 +390,19 @@ export function formatMarkdownReport(report: UpstreamReport): string {
   return lines.join('\n');
 }
 
-async function collectLocalRoutes(): Promise<Set<string>> {
-  const routes = new Set<string>();
-  const glob = new Glob('src/**/*.ts');
-
-  for await (const file of glob.scan('.')) {
-    const content = await Bun.file(file).text();
-    for (const m of content.matchAll(ROUTE_REGEX)) {
-      const method = m[1]!.toUpperCase();
-      const norm = normalizePath(m[2]!);
-      routes.add(`${method} ${norm}`);
-    }
-    for (const m of content.matchAll(ON_METHODS_REGEX)) {
-      const methods = m[1]!
-        .split(',')
-        .map((s) => s.replace(/['"\s]/g, '').toUpperCase())
-        .filter(Boolean);
-      const norm = normalizePath(m[2]!);
-      for (const method of methods) {
-        routes.add(`${method} ${norm}`);
-      }
-    }
+/** Reads the routes from the real application, so it does not matter how they were registered. */
+export function collectLocalRoutes(): Set<string> {
+  const db = openDatabase(':memory:');
+  const store = new EphemeralStore();
+  try {
+    const config = loadConfig({ admin: { webEnabled: true }, push: { enabled: false } }, {});
+    const app = createHttpApp({ config, db, store, snowflakes: new SnowflakeGenerator({ workerId: 1 }) });
+    const routes = app.routes.filter((route) => route.method !== 'ALL' && !/^\/v1(\/|$)/.test(route.path));
+    return new Set(routes.map((route) => `${route.method} ${normalizePath(route.path.replace(/\{[^/]*\}/g, ''))}`));
+  } finally {
+    store.dispose();
+    db.close();
   }
-
-  return routes;
 }
 
 async function collectLocalEvents(): Promise<Set<string>> {
@@ -487,7 +478,7 @@ async function readBaselineFile(path: string): Promise<UpstreamBaseline | null> 
 
 async function main(): Promise<void> {
   const args = parseCliArgs(process.argv.slice(2));
-  const localRoutes = await collectLocalRoutes();
+  const localRoutes = collectLocalRoutes();
   const localEvents = await collectLocalEvents();
   const warnings: string[] = [];
 

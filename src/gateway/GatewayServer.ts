@@ -2,8 +2,9 @@
 
 import { randomBytes } from 'node:crypto';
 import * as zlib from 'node:zlib';
+import { listEmojiRows, listStickerRows, serializeEmoji, serializeSticker } from '../guild/Expressions';
 import type { Server, ServerWebSocket, WebSocketHandler } from 'bun';
-import { hashSessionId, type AuthService, type UserPartialResponse, type UserRecord } from '../auth/AuthService';
+import { hashSessionId, type AuthService, type SessionRecord, type UserPartialResponse, type UserRecord } from '../auth/AuthService';
 import {
   ChannelTypes,
   ForumLayoutTypes,
@@ -186,6 +187,7 @@ interface StoredGatewaySession {
   presence: SessionPresenceSnapshot;
   guildIds: Set<string>;
   subscriptions: Map<string, Record<string, unknown>>;
+  ignoredEvents: Set<string>;
   activeSocket: ServerWebSocket<GatewaySocketData> | null;
   disconnectedAt: number | null;
   expiryTimer: ReturnType<typeof setTimeout> | null;
@@ -203,6 +205,7 @@ interface GuildRow {
   icon_hash: string | null;
   banner_hash: string | null;
   splash_hash: string | null;
+  embed_splash_hash: string | null;
   owner_id: string;
   description: string | null;
   vanity_url_code: string | null;
@@ -258,6 +261,8 @@ interface RoleRow {
   hoist: number;
   mentionable: number;
   hoist_position: number | null;
+  icon_hash: string | null;
+  unicode_emoji: string | null;
 }
 
 interface MemberWithUserRow {
@@ -290,6 +295,9 @@ interface UserRow {
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 45_000;
 const DEFAULT_RESUME_TTL_MS = 180_000;
 const DEFAULT_REPLAY_BUFFER_LIMIT = 1024;
+const MAX_IGNORED_EVENTS = 256;
+const MEMBERS_PER_CHUNK = 1000;
+const MAX_REQUESTED_MEMBERS = 100_000;
 const THREAD_MEMBER_COUNT_CAP = 50;
 const DEFAULT_THREAD_AUTO_ARCHIVE_DURATION = 4320;
 const VALID_PRESENCE_STATUSES = new Set<PresenceStatus>(['online', 'idle', 'dnd', 'invisible', 'offline']);
@@ -344,6 +352,12 @@ export class GatewayServer {
   private readonly sessionsById = new Map<string, StoredGatewaySession>();
   private readonly sessionsByUser = new Map<string, Set<StoredGatewaySession>>();
   private readonly presenceMeta = new Map<string, PresenceMetadata>();
+  /** Channels each connected user was told about, by user and guild. */
+  private readonly visibleChannels = new Map<string, Map<string, Set<string>>>();
+  /** Last voice channel by guild, user and session, so that people who saw someone join also see them leave. */
+  private readonly lastVoiceChannels = new Map<string, string>();
+  /** Public profile that other people last received for a connected user. */
+  private readonly sentProfiles = new Map<string, string>();
   private readonly unsubscribeBus: () => void;
   private disposing = false;
 
@@ -698,7 +712,7 @@ export class GatewayServer {
           suppress: false,
         };
         if (voiceState.guildId) {
-          this.broadcastToGuild(voiceState.guildId, 'VOICE_STATE_UPDATE', leavePayload);
+          this.fanOutGuildVoiceState(voiceState.guildId, leavePayload);
         } else {
           this.fanOutToDmRecipients(voiceState.channelId, 'VOICE_STATE_UPDATE', leavePayload);
         }
@@ -735,6 +749,11 @@ export class GatewayServer {
     this.sendRawFrame(ws, { op: GatewayOpcodes.HEARTBEAT_ACK });
   }
 
+  private resolveToken(token: string): { user: UserRecord; session: SessionRecord | null } | null {
+    const bot = this.authService.resolveBotToken(token);
+    return bot ? { user: bot, session: null } : this.authService.resolveSession(token);
+  }
+
   private handleIdentify(ws: ServerWebSocket<GatewaySocketData>, data: unknown): void {
     if (ws.data.authenticated) {
       this.closeSocket(ws, GatewayCloseCodes.ALREADY_AUTHENTICATED, 'Already authenticated');
@@ -763,7 +782,7 @@ export class GatewayServer {
     }
 
     const token = extractToken(data.token);
-    const resolved = this.authService.resolveSession(token);
+    const resolved = this.resolveToken(token);
     if (!resolved) {
       this.closeSocket(ws, GatewayCloseCodes.AUTHENTICATION_FAILED, 'Authentication failed');
       return;
@@ -771,6 +790,19 @@ export class GatewayServer {
 
     const user = resolved.user;
     const isBot = Boolean(user.is_bot);
+    if (data.shard !== undefined && JSON.stringify(data.shard) !== '[0,1]') {
+      this.closeSocket(ws, GatewayCloseCodes.INVALID_SHARD, 'Invalid shard');
+      return;
+    }
+    const ignoredEvents = data.ignored_events ?? [];
+    if (
+      !Array.isArray(ignoredEvents) ||
+      ignoredEvents.length > MAX_IGNORED_EVENTS ||
+      ignoredEvents.some((name) => typeof name !== 'string')
+    ) {
+      this.closeSocket(ws, GatewayCloseCodes.DECODE_ERROR, 'Invalid ignored_events');
+      return;
+    }
     const effectiveIntents = isBot ? intents : 0;
     const sessionId = randomBytes(16).toString('hex');
     const guildIds = this.getUserGuildIds(user.id);
@@ -789,16 +821,26 @@ export class GatewayServer {
       presence: initialPresence,
       guildIds,
       subscriptions: new Map(),
+      ignoredEvents: new Set(ignoredEvents as string[]),
       activeSocket: ws,
       disconnectedAt: null,
       expiryTimer: null,
     };
 
     this.attachSocketToSession(ws, session);
+    this.sentProfiles.set(user.id, JSON.stringify(this.getPartialUser(user.id)));
 
     const authSessionIdHash = resolved.session?.id ? hashSessionId(resolved.session.id) : null;
     const readyPayload = this.buildReadyPayload(user, sessionId, authSessionIdHash);
-    this.dispatchToSession(session, 'READY', readyPayload);
+    if (isBot) {
+      // Bots first learn which guilds exist, then receive each one as its own event.
+      const guilds = readyPayload.guilds as Array<Record<string, unknown>>;
+      const stubs = guilds.map((guild) => ({ id: guild.id, unavailable: true }));
+      this.dispatchToSession(session, 'READY', { ...readyPayload, guilds: stubs, shard: [0, 1] });
+      for (const guild of guilds) this.dispatchToSession(session, 'GUILD_CREATE', guild);
+    } else {
+      this.dispatchToSession(session, 'READY', readyPayload);
+    }
 
     if (initialPresence.status !== 'invisible' && initialPresence.status !== 'offline') {
       this.broadcastPresence(user.id, initialPresence.status, { skipSelf: true });
@@ -826,7 +868,7 @@ export class GatewayServer {
     }
 
     const token = extractToken(data.token);
-    const resolved = this.authService.resolveSession(token);
+    const resolved = this.resolveToken(token);
     if (!resolved) {
       this.closeSocket(ws, GatewayCloseCodes.AUTHENTICATION_FAILED, 'Authentication failed');
       return;
@@ -1164,19 +1206,34 @@ export class GatewayServer {
 
   private handleRequestGuildMembers(ws: ServerWebSocket<GatewaySocketData>, data: unknown): void {
     if (!isPlainRecord(data)) return;
-    const guildId = typeof data.guild_id === 'string' ? data.guild_id : null;
-    if (!guildId || !this.isGuildMember(guildId, ws.data.userId!)) return;
+    const session = ws.data.sessionId ? this.sessionsById.get(ws.data.sessionId) : undefined;
+    if (!session) return;
+    const requested = Array.isArray(data.guild_ids) && data.guild_ids.length > 0 ? data.guild_ids : [data.guild_id];
+    const guildIds = requested.filter(
+      (id): id is string => typeof id === 'string' && this.isGuildMember(id, session.userId),
+    );
+    const nonce = requested.length === 1 && typeof data.nonce === 'string' ? { nonce: data.nonce } : {};
+    for (const guildId of new Set(guildIds)) this.sendGuildMembers(session, guildId, data, nonce);
+  }
 
+  private sendGuildMembers(
+    session: StoredGatewaySession,
+    guildId: string,
+    data: Record<string, unknown>,
+    nonce: { nonce?: string },
+  ): void {
     const query = typeof data.query === 'string' ? data.query.toLowerCase() : '';
     const userIds = Array.isArray(data.user_ids)
       ? data.user_ids.filter((id): id is string => typeof id === 'string')
-      : null;
-    const limit = typeof data.limit === 'number' && data.limit > 0 ? Math.min(100, Math.trunc(data.limit)) : 100;
+      : [];
+    const requestedLimit = typeof data.limit === 'number' && data.limit > 0 ? Math.min(100, Math.trunc(data.limit)) : 0;
+    let limit = requestedLimit || 100;
 
     let members = this.serializeGuildMembers(guildId);
-    if (userIds && userIds.length > 0) {
+    if (userIds.length > 0) {
       const targetSet = new Set(userIds);
       members = members.filter((m) => targetSet.has((m.user as { id: string }).id));
+      limit = 100;
     } else if (query.length > 0) {
       members = members.filter((m) => {
         const u = m.user as { username: string; global_name: string | null };
@@ -1187,18 +1244,34 @@ export class GatewayServer {
           nick.toLowerCase().includes(query)
         );
       });
+    } else if (requestedLimit === 0 && this.mayListAllMembers(session, guildId)) {
+      limit = MAX_REQUESTED_MEMBERS;
     }
 
-    const session = ws.data.sessionId ? this.sessionsById.get(ws.data.sessionId) : undefined;
-    if (!session) return;
+    const selected = members.slice(0, limit);
+    const chunkCount = Math.max(1, Math.ceil(selected.length / MEMBERS_PER_CHUNK));
+    for (let index = 0; index < chunkCount; index += 1) {
+      const chunk = selected.slice(index * MEMBERS_PER_CHUNK, (index + 1) * MEMBERS_PER_CHUNK);
+      const presences = chunk.flatMap((member) => {
+        const user = member.user as UserPartialResponse;
+        const status = this.store.getPresence(user.id)?.status ?? 'offline';
+        return status === 'offline' || status === 'invisible' ? [] : [this.buildPresenceRecord(user, status)];
+      });
+      this.dispatchToSession(session, 'GUILD_MEMBERS_CHUNK', {
+        guild_id: guildId,
+        members: chunk,
+        chunk_index: index,
+        chunk_count: chunkCount,
+        ...(data.presences === true ? { presences } : {}),
+        ...nonce,
+      });
+    }
+  }
 
-    this.dispatchToSession(session, 'GUILD_MEMBERS_CHUNK', {
-      guild_id: guildId,
-      members: members.slice(0, limit),
-      chunk_index: 0,
-      chunk_count: 1,
-      ...(typeof data.nonce === 'string' ? { nonce: data.nonce } : {}),
-    });
+  /** Bots may read the full list; people need the permissions to manage members. */
+  private mayListAllMembers(session: StoredGatewaySession, guildId: string): boolean {
+    const needed = PermissionBits.MANAGE_ROLES | PermissionBits.KICK_MEMBERS | PermissionBits.BAN_MEMBERS;
+    return session.isBot || hasPermission(computeBasePermissions(this.db, guildId, session.userId), needed);
   }
 
   // ==================== Session & Socket Helpers ====================
@@ -1240,11 +1313,22 @@ export class GatewayServer {
       userSessions.delete(session);
       if (userSessions.size === 0) {
         this.sessionsByUser.delete(session.userId);
+        this.visibleChannels.delete(session.userId);
+        this.sentProfiles.delete(session.userId);
       }
     }
   }
 
+  /** Messages that mention the user arrive even when the session ignores new messages. */
+  private isIgnored(session: StoredGatewaySession, eventType: string, data: unknown): boolean {
+    if (!session.ignoredEvents.has(eventType) || eventType === 'READY' || eventType === 'RESUMED') return false;
+    if (eventType !== 'MESSAGE_CREATE' || !isPlainRecord(data)) return true;
+    const mentions = Array.isArray(data.mentions) ? (data.mentions as Array<{ id?: string }>) : [];
+    return !data.mention_everyone && !mentions.some((user) => user.id === session.userId);
+  }
+
   private dispatchToSession(session: StoredGatewaySession, eventType: string, data: unknown): boolean {
+    if (this.isIgnored(session, eventType, data)) return false;
     const seq = ++session.seq;
     session.replayBuffer.push({ s: seq, t: eventType, d: data });
     if (session.replayBuffer.length > this.replayBufferLimit) {
@@ -1387,7 +1471,7 @@ export class GatewayServer {
       status,
       afk: meta?.afk ?? false,
       mobile: meta?.mobile ?? false,
-      custom_status: meta?.customStatus ?? null,
+      custom_status: status === 'offline' ? null : (meta?.customStatus ?? null),
     };
   }
 
@@ -1416,6 +1500,10 @@ export class GatewayServer {
       }
     }
 
+    for (const contactId of this.getContactIds(userId)) {
+      if (this.sessionsByUser.has(contactId)) peerIds.add(contactId);
+    }
+
     for (const peerId of peerIds) {
       this.sendToUser(peerId, 'PRESENCE_UPDATE', peerRecord);
     }
@@ -1423,6 +1511,21 @@ export class GatewayServer {
     for (const guildId of this.getUserGuildIds(userId)) {
       this.refreshGuildMemberListsAndCounts(guildId);
     }
+  }
+
+  /** Friends and members of shared group direct messages, who see each other's status without a shared guild. */
+  private getContactIds(userId: string): string[] {
+    const rows = this.db.sqlite
+      .query(
+        `SELECT target_user_id AS id FROM relationships WHERE user_id = ?1 AND type = 1
+         UNION
+         SELECT other.user_id FROM dm_recipients own
+         JOIN channels c ON c.id = own.channel_id AND c.type = ?2
+         JOIN dm_recipients other ON other.channel_id = own.channel_id AND other.user_id <> ?1
+         WHERE own.user_id = ?1`,
+      )
+      .all(userId, ChannelTypes.GROUP_DM) as Array<{ id: string }>;
+    return rows.map((row) => row.id);
   }
 
   private refreshGuildMemberListsAndCounts(guildId: string): void {
@@ -1502,7 +1605,8 @@ export class GatewayServer {
         return;
 
       case 'GUILD_UPDATE':
-        this.broadcastToGuild(event.payload.id, 'GUILD_UPDATE', event.payload);
+        this.fanOutGuildUpdate(event.payload);
+        this.syncVisibleChannels(event.payload.id);
         return;
 
       case 'GUILD_DELETE':
@@ -1513,6 +1617,7 @@ export class GatewayServer {
       case 'GUILD_ROLE_UPDATE':
       case 'GUILD_ROLE_DELETE':
         this.broadcastToGuild(event.payload.guild_id, event.type, event.payload);
+        if (event.type !== 'GUILD_ROLE_CREATE') this.syncVisibleChannels(event.payload.guild_id);
         return;
 
       case 'GUILD_MEMBER_ADD':
@@ -1522,6 +1627,9 @@ export class GatewayServer {
 
       case 'GUILD_MEMBER_UPDATE':
         this.broadcastToGuild(event.payload.guild_id, 'GUILD_MEMBER_UPDATE', event.payload);
+        if (typeof event.payload.user?.id === 'string') {
+          this.syncVisibleChannels(event.payload.guild_id, event.payload.user.id);
+        }
         return;
 
       case 'GUILD_MEMBER_REMOVE':
@@ -1547,6 +1655,7 @@ export class GatewayServer {
 
       case 'USER_UPDATE':
         this.sendToUser(event.payload.id, 'USER_UPDATE', event.payload);
+        this.fanOutProfile(event.payload.id);
         return;
 
       case 'USER_SETTINGS_UPDATE':
@@ -1612,7 +1721,7 @@ export class GatewayServer {
           _dmChannelId?: string;
         };
         if (wirePayload.guild_id) {
-          this.broadcastToGuild(wirePayload.guild_id, 'VOICE_STATE_UPDATE', wirePayload);
+          this.fanOutGuildVoiceState(wirePayload.guild_id, wirePayload);
         } else if (wirePayload.channel_id) {
           this.fanOutToDmRecipients(wirePayload.channel_id, 'VOICE_STATE_UPDATE', wirePayload);
         } else if (typeof _dmChannelId === 'string') {
@@ -1643,19 +1752,28 @@ export class GatewayServer {
       case 'GUILD_EMOJIS_UPDATE':
       case 'GUILD_STICKERS_UPDATE':
       case 'GUILD_ROLE_UPDATE_BULK':
+        this.broadcastToGuild(event.payload.guild_id, event.type, event.payload);
+        return;
+
       case 'CHANNEL_UPDATE_BULK':
+        this.fanOutChannelBulkUpdate(event.payload);
+        return;
+
       case 'WEBHOOKS_UPDATE':
       case 'STAGE_INSTANCE_CREATE':
       case 'STAGE_INSTANCE_UPDATE':
       case 'STAGE_INSTANCE_DELETE':
-        this.broadcastToGuild(event.payload.guild_id, event.type, event.payload);
+      case 'ENTRANCE_SOUND_PLAY': {
+        const { guild_id: guildId, channel_id: channelId } = event.payload;
+        this.broadcastToGuild(guildId, event.type, event.payload, (userId) =>
+          this.canViewGuildChannel(guildId, channelId, userId),
+        );
         return;
+      }
 
       case 'INVITE_CREATE':
       case 'INVITE_DELETE':
-        if (event.payload.guild_id) {
-          this.broadcastToGuild(event.payload.guild_id, event.type, event.payload);
-        }
+        this.fanOutInvite(event.type, event.payload);
         return;
 
       case 'CHANNEL_RECIPIENT_ADD':
@@ -1689,10 +1807,6 @@ export class GatewayServer {
           channel_id: event.payload.channel_id,
           timestamp: event.payload.timestamp,
         });
-        return;
-
-      case 'ENTRANCE_SOUND_PLAY':
-        this.broadcastToGuild(event.payload.guild_id, 'ENTRANCE_SOUND_PLAY', event.payload);
         return;
 
       case 'MESSAGE_POLL_VOTE_ADD':
@@ -1744,14 +1858,162 @@ export class GatewayServer {
     }
 
     const guildId = payload.guild_id;
+    if (eventType === 'CHANNEL_CREATE') {
+      // Everyone who can see the new channel gets it below, so the sync only has to add what it reveals.
+      for (const userId of this.getGuildMemberUserIds(guildId)) {
+        if (this.canViewGuildChannel(guildId, payload.id, userId)) this.knownChannels(guildId, userId)?.add(payload.id);
+      }
+    }
+    this.syncVisibleChannels(guildId);
     this.broadcastToGuild(guildId, eventType, payload, (userId) =>
-      this.canViewGuildChannel(guildId, payload.id, userId),
+      Boolean(this.knownChannels(guildId, userId)?.has(payload.id)),
     );
   }
 
+  private fanOutChannelBulkUpdate(payload: DomainEventMap['CHANNEL_UPDATE_BULK']): void {
+    this.syncVisibleChannels(payload.guild_id);
+    for (const userId of this.getGuildMemberUserIds(payload.guild_id)) {
+      const known = this.knownChannels(payload.guild_id, userId);
+      const channels = (payload.channels as Array<{ id: string }>).filter((channel) => known?.has(channel.id));
+      if (channels.length > 0) this.sendToUser(userId, 'CHANNEL_UPDATE_BULK', { ...payload, channels });
+    }
+  }
+
+  /** Invite codes let people in, so only those who manage the channel receive them. */
+  private fanOutInvite(
+    eventType: 'INVITE_CREATE' | 'INVITE_DELETE',
+    payload: DomainEventMap['INVITE_CREATE'] | DomainEventMap['INVITE_DELETE'],
+  ): void {
+    const { guild_id: guildId, channel_id: channelId } = payload;
+    if (!guildId) {
+      this.fanOutToDmRecipients(channelId, eventType, payload);
+      return;
+    }
+    const channelExists = this.channelExists(channelId);
+    this.broadcastToGuild(guildId, eventType, payload, (userId) =>
+      hasPermission(
+        channelExists
+          ? computeChannelPermissions(this.db, guildId, channelId, userId)
+          : computeBasePermissions(this.db, guildId, userId),
+        PermissionBits.MANAGE_CHANNELS,
+      ),
+    );
+  }
+
+  /** Sends a voice state to the member and to people who can see the channel they are in or just left. */
+  private fanOutGuildVoiceState(
+    guildId: string,
+    payload: { user_id: string; session_id?: unknown; channel_id: string | null; [key: string]: unknown },
+  ): void {
+    const key = `${guildId}:${payload.user_id}:${String(payload.session_id ?? '')}`;
+    const channels = [payload.channel_id, this.lastVoiceChannels.get(key)].filter((id): id is string => Boolean(id));
+    if (payload.channel_id) this.lastVoiceChannels.set(key, payload.channel_id);
+    else this.lastVoiceChannels.delete(key);
+    const isPublic = channels.length === 0 || channels.some((id) => !this.channelExists(id));
+    this.broadcastToGuild(
+      guildId,
+      'VOICE_STATE_UPDATE',
+      payload,
+      (userId) =>
+        isPublic || userId === payload.user_id || channels.some((id) => this.canSeeVoiceChannel(guildId, id, userId)),
+    );
+  }
+
+  /** People keep seeing the voice channel they are in, even one they were moved into. */
+  private canSeeVoiceChannel(guildId: string, channelId: string, userId: string): boolean {
+    return (
+      this.canViewGuildChannel(guildId, channelId, userId) ||
+      this.store.getGuildVoiceStates(guildId).some((state) => state.userId === userId && state.channelId === channelId)
+    );
+  }
+
+  /** Shows a changed name or avatar to everyone who shares a guild, friendship or group with the user. */
+  private fanOutProfile(userId: string): void {
+    const user = this.getPartialUser(userId);
+    const profile = JSON.stringify(user);
+    if (!user || this.sentProfiles.get(userId) === profile) return;
+    if (this.sessionsByUser.has(userId)) this.sentProfiles.set(userId, profile);
+    for (const guildId of this.getUserGuildIds(userId)) {
+      const [member] = this.serializeGuildMembers(guildId, userId);
+      if (member) this.broadcastToGuild(guildId, 'GUILD_MEMBER_UPDATE', { guild_id: guildId, ...member });
+    }
+    this.broadcastPresence(userId, this.store.getPresence(userId)?.status ?? 'offline', { skipSelf: true });
+  }
+
+  private channelExists(channelId: string): boolean {
+    return Boolean(this.db.sqlite.query('SELECT 1 FROM channels WHERE id = ?').get(channelId));
+  }
+
+  private knownChannels(guildId: string, userId: string): Set<string> | undefined {
+    return this.visibleChannels.get(userId)?.get(guildId);
+  }
+
+  private rememberChannels(guildId: string, userId: string, channelIds: Set<string>): void {
+    let guilds = this.visibleChannels.get(userId);
+    if (!guilds) this.visibleChannels.set(userId, (guilds = new Map()));
+    guilds.set(guildId, channelIds);
+  }
+
+  /** Tells connected members about channels that a role, overwrite or ownership change revealed or hid. */
+  private syncVisibleChannels(guildId: string, onlyUserId?: string): void {
+    for (const userId of onlyUserId ? [onlyUserId] : this.getGuildMemberUserIds(guildId)) {
+      const known = this.knownChannels(guildId, userId);
+      if (!known || !this.sessionsByUser.has(userId)) continue;
+      const { channels, threads } = this.listVisibleChannelRows(guildId, userId);
+      const visible = new Set(channels.map((channel) => channel.id));
+      const lost: ChannelRow[] = [];
+      for (const id of known) {
+        if (visible.has(id)) continue;
+        const row = this.db.sqlite.query('SELECT * FROM channels WHERE id = ?').get(id) as ChannelRow | null;
+        if (row) lost.push(row);
+        else visible.add(id); // Deleted: its own event follows and needs to know who saw the channel.
+      }
+      this.rememberChannels(guildId, userId, visible);
+
+      const gained = channels.filter((channel) => !known.has(channel.id));
+      gained.sort((a, b) => Number(b.type === ChannelTypes.GUILD_CATEGORY) - Number(a.type === ChannelTypes.GUILD_CATEGORY));
+      for (const row of gained) this.sendToUser(userId, 'CHANNEL_CREATE', this.serializeChannel(row, userId));
+      for (const row of lost) this.sendToUser(userId, 'CHANNEL_DELETE', this.serializeChannel(row, userId));
+      if (gained.length > 0) this.sendChannelContents(guildId, userId, new Set(gained.map((row) => row.id)), threads);
+    }
+  }
+
+  /** Active threads and people in voice of channels that just became visible to a user. */
+  private sendChannelContents(guildId: string, userId: string, channelIds: Set<string>, threads: ChannelRow[]): void {
+    const revealed = threads.filter((thread) => thread.parent_id && channelIds.has(thread.parent_id));
+    if (revealed.length > 0) {
+      const memberships = this.db.sqlite
+        .query('SELECT thread_id, user_id, join_timestamp, flags FROM thread_members WHERE user_id = ? AND thread_id IN (SELECT value FROM json_each(?))')
+        .all(userId, JSON.stringify(revealed.map((thread) => thread.id))) as Array<{
+        thread_id: string;
+        user_id: string;
+        join_timestamp: string;
+        flags: number;
+      }>;
+      this.sendToUser(userId, 'THREAD_LIST_SYNC', {
+        guild_id: guildId,
+        channel_ids: [...new Set(revealed.map((thread) => thread.parent_id))],
+        threads: revealed.map((thread) => this.serializeChannel(thread, userId)),
+        members: memberships.map((row) => ({
+          id: row.thread_id,
+          user_id: row.user_id,
+          join_timestamp: toIsoTimestamp(row.join_timestamp),
+          flags: row.flags,
+        })),
+      });
+    }
+    for (const state of this.store.getGuildVoiceStates(guildId)) {
+      if (channelIds.has(state.channelId)) this.sendToUser(userId, 'VOICE_STATE_UPDATE', this.serializeVoiceState(state));
+    }
+  }
+
   private fanOutChannelDelete(payload: DomainEventMap['CHANNEL_DELETE']): void {
-    if (payload.guild_id) {
-      this.broadcastToGuild(payload.guild_id, 'CHANNEL_DELETE', payload);
+    const guildId = payload.guild_id;
+    if (guildId) {
+      this.broadcastToGuild(guildId, 'CHANNEL_DELETE', payload, (userId) =>
+        Boolean(this.knownChannels(guildId, userId)?.delete(payload.id)),
+      );
+      this.syncVisibleChannels(guildId);
       return;
     }
     this.fanOutToDmRecipients(payload.id, 'CHANNEL_DELETE', payload);
@@ -1791,11 +2053,22 @@ export class GatewayServer {
     }
   }
 
+  /** The event describes the guild as the editor sees it, so their channels and permissions are left out. */
+  private fanOutGuildUpdate(payload: DomainEventMap['GUILD_UPDATE']): void {
+    const { channels: _channels, permissions: _permissions, ...shared } = payload;
+    for (const userId of this.getGuildMemberUserIds(payload.id)) {
+      if (!this.sessionsByUser.has(userId)) continue;
+      const permissions = computeBasePermissions(this.db, payload.id, userId).toString();
+      this.sendToUser(userId, 'GUILD_UPDATE', { ...shared, guild_id: payload.id, permissions });
+    }
+  }
+
   private fanOutGuildDelete(payload: DomainEventMap['GUILD_DELETE']): void {
     for (const session of this.sessionsById.values()) {
       if (session.guildIds.has(payload.id)) {
         if (!payload.unavailable) {
           session.guildIds.delete(payload.id);
+          this.visibleChannels.get(session.userId)?.delete(payload.id);
         }
         this.dispatchToSession(session, 'GUILD_DELETE', payload);
       }
@@ -1830,6 +2103,7 @@ export class GatewayServer {
     this.broadcastToGuild(payload.guild_id, 'GUILD_MEMBER_REMOVE', payload);
 
     if (removedUserId) {
+      this.visibleChannels.get(removedUserId)?.delete(payload.guild_id);
       const removedSessions = this.sessionsByUser.get(removedUserId);
       if (removedSessions) {
         for (const session of removedSessions) {
@@ -1939,6 +2213,13 @@ export class GatewayServer {
       guilds.push(guildReady);
     }
 
+    for (const contactId of this.getContactIds(user.id)) {
+      const status = this.store.getPresence(contactId)?.status ?? 'offline';
+      if (presenceMap.has(contactId) || status === 'offline' || status === 'invisible') continue;
+      const contact = this.getPartialUser(contactId);
+      if (contact) presenceMap.set(contactId, this.buildPresenceRecord(contact, status));
+    }
+
     const privateChannels = this.listPrivateChannels(user.id, userCache);
     const readStates = this.listReadStates(user.id);
 
@@ -2037,7 +2318,7 @@ export class GatewayServer {
     presenceMap?: Map<string, Record<string, unknown>>,
   ): Record<string, unknown> {
     const roleRows = this.db.sqlite
-      .query('SELECT id, name, color, permissions, position, hoist, mentionable, hoist_position FROM roles WHERE guild_id = ? ORDER BY position ASC, id ASC')
+      .query('SELECT id, name, color, permissions, position, hoist, mentionable, hoist_position, icon_hash, unicode_emoji FROM roles WHERE guild_id = ? ORDER BY position ASC, id ASC')
       .all(guild.id) as RoleRow[];
     const roles = roleRows.map((r) => ({
       id: r.id,
@@ -2048,8 +2329,8 @@ export class GatewayServer {
       permissions: r.permissions,
       hoist: Boolean(r.hoist),
       mentionable: Boolean(r.mentionable),
-      icon: null,
-      unicode_emoji: null,
+      icon: r.icon_hash,
+      unicode_emoji: r.unicode_emoji,
     }));
 
     const members = this.serializeGuildMembers(guild.id);
@@ -2071,8 +2352,14 @@ export class GatewayServer {
       }
     }
 
-    const { channels, threads } = this.listVisibleGuildChannelsAndThreads(guild.id, userId);
-    const voiceStates = this.store.getGuildVoiceStates(guild.id).map((vs) => this.serializeVoiceState(vs));
+    const visible = this.listVisibleChannelRows(guild.id, userId);
+    const channels = visible.channels.map((row) => this.serializeChannel(row, userId));
+    const threads = visible.threads.map((row) => this.serializeChannel(row, userId));
+    this.rememberChannels(guild.id, userId, new Set(visible.channels.map((row) => row.id)));
+    const voiceStates = this.store
+      .getGuildVoiceStates(guild.id)
+      .filter((vs) => vs.userId === userId || this.canSeeVoiceChannel(guild.id, vs.channelId, userId))
+      .map((vs) => this.serializeVoiceState(vs));
     const permissions = computeBasePermissions(this.db, guild.id, userId).toString();
 
     return {
@@ -2083,6 +2370,7 @@ export class GatewayServer {
         icon: guild.icon_hash,
         banner: guild.banner_hash,
         splash: guild.splash_hash,
+        embed_splash: guild.embed_splash_hash,
         owner_id: guild.owner_id,
         description: guild.description,
         vanity_url_code: guild.vanity_url_code,
@@ -2105,8 +2393,8 @@ export class GatewayServer {
       roles,
       channels,
       threads,
-      emojis: [],
-      stickers: [],
+      emojis: listEmojiRows(this.db, guild.id).map(serializeEmoji),
+      stickers: listStickerRows(this.db, guild.id).map(serializeSticker),
       members,
       member_count: members.length,
       online_count: guildPresences.length,
@@ -2116,7 +2404,7 @@ export class GatewayServer {
     };
   }
 
-  private serializeGuildMembers(guildId: string): Array<Record<string, unknown>> {
+  private serializeGuildMembers(guildId: string, onlyUserId: string | null = null): Array<Record<string, unknown>> {
     const memberRows = this.db.sqlite
       .query(
         `SELECT gm.user_id, gm.nick, gm.avatar_hash, gm.banner_hash, gm.joined_at,
@@ -2125,10 +2413,10 @@ export class GatewayServer {
                 u.flags AS user_flags, u.is_bot
          FROM guild_members gm
          JOIN users u ON u.id = gm.user_id
-         WHERE gm.guild_id = ?
+         WHERE gm.guild_id = ?1 AND (?2 IS NULL OR gm.user_id = ?2)
          ORDER BY gm.user_id ASC`,
       )
-      .all(guildId) as MemberWithUserRow[];
+      .all(guildId, onlyUserId) as MemberWithUserRow[];
 
     const roleMappings = this.db.sqlite
       .query('SELECT user_id, role_id FROM member_roles WHERE guild_id = ?')
@@ -2167,10 +2455,7 @@ export class GatewayServer {
     }));
   }
 
-  private listVisibleGuildChannelsAndThreads(
-    guildId: string,
-    userId: string,
-  ): { channels: Array<Record<string, unknown>>; threads: Array<Record<string, unknown>> } {
+  private listVisibleChannelRows(guildId: string, userId: string): { channels: ChannelRow[]; threads: ChannelRow[] } {
     const rows = this.db.sqlite
       .query('SELECT * FROM channels WHERE guild_id = ? ORDER BY position ASC, id ASC')
       .all(guildId) as ChannelRow[];
@@ -2188,21 +2473,18 @@ export class GatewayServer {
       }
     }
 
-    const channels = nonThreads
-      .filter((ch) => {
-        if (ch.type === ChannelTypes.GUILD_CATEGORY) {
-          return this.canViewGuildChannel(guildId, ch.id, userId) || visibleParentIds.has(ch.id);
-        }
-        return visibleNonCategory.has(ch.id);
-      })
-      .map((ch) => this.serializeChannel(ch, userId));
+    const channels = nonThreads.filter((ch) =>
+      ch.type === ChannelTypes.GUILD_CATEGORY
+        ? visibleParentIds.has(ch.id) || this.canViewGuildChannel(guildId, ch.id, userId)
+        : visibleNonCategory.has(ch.id),
+    );
 
-    const threads: Array<Record<string, unknown>> = [];
+    const threads: ChannelRow[] = [];
     for (const th of threadRows) {
       const meta = safeJsonParse<{ archived?: boolean }>(th.thread_metadata_json, {});
       if (meta.archived) continue;
       if (!this.canViewGuildChannel(guildId, th.id, userId)) continue;
-      threads.push(this.serializeChannel(th, userId));
+      threads.push(th);
     }
 
     return { channels, threads };

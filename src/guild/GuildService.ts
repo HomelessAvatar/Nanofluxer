@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { toRichEmbeds } from '../message/MessageService';
 import { randomBytes } from 'node:crypto';
 import type { UserPartialResponse } from '../auth/AuthService';
 import {
@@ -32,6 +33,7 @@ import {
   MissingAccessError,
   MissingPermissionsError,
   NotFoundError,
+  ValidationError,
 } from '../core/Errors';
 import type { SnowflakeGenerator } from '../core/Snowflake';
 import type { AppDatabase } from '../db/Database';
@@ -59,6 +61,7 @@ import {
 import type { AttachmentService } from '../media/AttachmentService';
 import { AuditLogService, computeAuditLogChanges } from '../moderation/AuditLogService';
 import { cleanupGuildThreadMemberships, ModerationService } from '../moderation/ModerationService';
+import { assertCanDirectMessage } from '../social/DirectMessagePolicy';
 import type { EphemeralStore } from '../runtime/EphemeralStore';
 import type { EventBus } from '../runtime/EventBus';
 
@@ -77,6 +80,7 @@ export interface GuildRow {
   icon_hash: string | null;
   banner_hash: string | null;
   splash_hash: string | null;
+  embed_splash_hash: string | null;
   owner_id: string;
   description: string | null;
   vanity_url_code: string | null;
@@ -102,6 +106,8 @@ interface RoleRow {
   hoist: number;
   mentionable: number;
   hoist_position: number | null;
+  icon_hash: string | null;
+  unicode_emoji: string | null;
   created_at: string;
 }
 
@@ -231,6 +237,8 @@ const MAX_FORUM_TAGS = 20;
 const MAX_APPLIED_TAGS = 5;
 const MAX_PINNED_THREADS_PER_FORUM = 1;
 const MAX_GROUP_DM_OTHER_RECIPIENTS = 9;
+/** New roles start at the bottom, where whoever may manage roles can still move and assign them. */
+const NEW_ROLE_POSITION = 1;
 const THREAD_MEMBER_COUNT_CAP = 50;
 
 function toIsoTimestamp(value: string | null | undefined): string {
@@ -304,7 +312,10 @@ export class GuildService {
   private readonly attachmentService?: AttachmentService;
   private readonly moderation: ModerationService;
 
+  private readonly store?: EphemeralStore;
+
   constructor(deps: GuildServiceDeps) {
+    this.store = deps.store;
     this.db = deps.db;
     this.snowflakes = deps.snowflakes;
     this.bus = deps.bus;
@@ -423,8 +434,8 @@ export class GuildService {
       permissions: row.permissions,
       hoist: Boolean(row.hoist),
       mentionable: Boolean(row.mentionable),
-      icon: null,
-      unicode_emoji: null,
+      icon: row.icon_hash,
+      unicode_emoji: row.unicode_emoji,
     };
   }
 
@@ -627,6 +638,7 @@ export class GuildService {
       icon: guild.icon_hash,
       banner: guild.banner_hash,
       splash: guild.splash_hash,
+      embed_splash: guild.embed_splash_hash,
       owner_id: guild.owner_id,
       description: guild.description,
       vanity_url_code: guild.vanity_url_code,
@@ -870,6 +882,10 @@ export class GuildService {
       verification_level?: number;
       explicit_content_filter?: number;
       default_message_notifications?: number;
+      icon_hash?: string | null;
+      banner_hash?: string | null;
+      splash_hash?: string | null;
+      embed_splash_hash?: string | null;
     },
     auditLogReason?: string | null,
   ): Record<string, unknown> {
@@ -887,7 +903,20 @@ export class GuildService {
       verification_level: guild.verification_level,
       explicit_content_filter: guild.explicit_content_filter,
       default_message_notifications: guild.default_message_notifications,
+      icon_hash: guild.icon_hash,
+      banner_hash: guild.banner_hash,
+      splash_hash: guild.splash_hash,
     };
+
+    for (const field of ['system_channel_id', 'rules_channel_id', 'afk_channel_id'] as const) {
+      const channelId = input[field];
+      if (
+        channelId &&
+        !this.db.sqlite.query('SELECT 1 FROM channels WHERE id = ? AND guild_id = ?').get(channelId, guildId)
+      ) {
+        throw ValidationError.fromPath(field, APIErrorCodes.INVALID_FORM_BODY, 'Channel must belong to this guild');
+      }
+    }
 
     const nextName = input.name !== undefined ? input.name.trim() : guild.name;
     const nextDescription = input.description !== undefined ? input.description : guild.description;
@@ -913,7 +942,8 @@ export class GuildService {
         `UPDATE guilds
          SET name = ?, description = ?, system_channel_id = ?, system_channel_flags = ?,
              rules_channel_id = ?, afk_channel_id = ?, afk_timeout = ?,
-             verification_level = ?, explicit_content_filter = ?, default_message_notifications = ?
+             verification_level = ?, explicit_content_filter = ?, default_message_notifications = ?,
+             icon_hash = ?, banner_hash = ?, splash_hash = ?, embed_splash_hash = ?
          WHERE id = ?`,
       )
       .run(
@@ -927,6 +957,10 @@ export class GuildService {
         nextVerificationLevel,
         nextExplicitContentFilter,
         nextDefaultNotifs,
+        input.icon_hash !== undefined ? input.icon_hash : guild.icon_hash,
+        input.banner_hash !== undefined ? input.banner_hash : guild.banner_hash,
+        input.splash_hash !== undefined ? input.splash_hash : guild.splash_hash,
+        input.embed_splash_hash !== undefined ? input.embed_splash_hash : guild.embed_splash_hash,
         guildId,
       );
 
@@ -942,6 +976,9 @@ export class GuildService {
       verification_level: updated.verification_level,
       explicit_content_filter: updated.explicit_content_filter,
       default_message_notifications: updated.default_message_notifications,
+      icon_hash: updated.icon_hash,
+      banner_hash: updated.banner_hash,
+      splash_hash: updated.splash_hash,
     };
     const changes = computeAuditLogChanges(beforeSnapshot, afterSnapshot);
     if (changes.length > 0) {
@@ -1073,11 +1110,6 @@ export class GuildService {
       permissionsStr = everyone?.permissions ?? '0';
     }
 
-    const maxPosRow = this.db.sqlite
-      .query('SELECT MAX(position) AS max_pos FROM roles WHERE guild_id = ?')
-      .get(guildId) as { max_pos: number | null };
-    const nextPosition = (maxPosRow?.max_pos ?? 0) + 1;
-
     const roleId = this.snowflakes.generateString();
     const nowIso = new Date().toISOString();
     this.db.sqlite
@@ -1091,7 +1123,7 @@ export class GuildService {
         input.name?.trim() || 'new role',
         input.color ?? 0,
         permissionsStr,
-        nextPosition,
+        NEW_ROLE_POSITION,
         input.hoist ? 1 : 0,
         input.mentionable ? 1 : 0,
         nowIso,
@@ -1129,6 +1161,8 @@ export class GuildService {
       hoist?: boolean;
       mentionable?: boolean;
       position?: number;
+      icon_hash?: string | null;
+      unicode_emoji?: string | null;
     },
     auditLogReason?: string | null,
   ): Record<string, unknown> {
@@ -1175,7 +1209,8 @@ export class GuildService {
     this.db.sqlite
       .query(
         `UPDATE roles
-         SET name = ?, color = ?, permissions = ?, hoist = ?, mentionable = ?, position = ?
+         SET name = ?, color = ?, permissions = ?, hoist = ?, mentionable = ?, position = ?,
+             icon_hash = ?, unicode_emoji = ?
          WHERE id = ? AND guild_id = ?`,
       )
       .run(
@@ -1185,6 +1220,8 @@ export class GuildService {
         input.hoist !== undefined ? (input.hoist ? 1 : 0) : role.hoist,
         input.mentionable !== undefined ? (input.mentionable ? 1 : 0) : role.mentionable,
         input.position !== undefined && role.id !== guildId ? input.position : role.position,
+        input.icon_hash !== undefined ? input.icon_hash : role.icon_hash,
+        input.unicode_emoji !== undefined ? input.unicode_emoji : role.unicode_emoji,
         roleId,
         guildId,
       );
@@ -1512,6 +1549,16 @@ export class GuildService {
 
   // ======================== INVITES ========================
 
+  private countOnlineMembers(guildId: string): number {
+    const members = this.db.sqlite.query('SELECT user_id FROM guild_members WHERE guild_id = ?').all(guildId) as Array<{
+      user_id: string;
+    }>;
+    return members.filter(({ user_id: userId }) => {
+      const status = this.store?.getPresence(userId)?.status ?? 'offline';
+      return status !== 'offline' && status !== 'invisible';
+    }).length;
+  }
+
   private serializeInvite(invite: InviteRow, includeMetadata: boolean): Record<string, unknown> {
     const inviter = invite.inviter_id
       ? (this.db.sqlite
@@ -1570,7 +1617,7 @@ export class GuildService {
         : null,
       channel: channel ? { id: channel.id, name: channel.name, type: channel.type } : null,
       member_count: memberCount,
-      presence_count: memberCount,
+      presence_count: guild ? this.countOnlineMembers(guild.id) : 0,
       ...(includeMetadata
         ? {
             created_at: toIsoTimestamp(invite.created_at),
@@ -1725,7 +1772,7 @@ export class GuildService {
         ? { id: vanity.channel.id, name: vanity.channel.name, type: vanity.channel.type }
         : null,
       member_count: memberCount,
-      presence_count: memberCount,
+      presence_count: this.countOnlineMembers(vanity.guild.id),
     };
   }
 
@@ -1747,6 +1794,7 @@ export class GuildService {
         this.db.sqlite.query('DELETE FROM guild_vanity_urls WHERE guild_id = ?').run(guildId);
         this.db.sqlite.query('UPDATE guilds SET vanity_url_code = NULL WHERE id = ?').run(guildId);
       });
+      this.emitGuildUpdate(guildId, userId);
       return { code: null, uses: 0 };
     }
 
@@ -1768,6 +1816,7 @@ export class GuildService {
         .run(guildId, code, nowIso);
       this.db.sqlite.query('UPDATE guilds SET vanity_url_code = ? WHERE id = ?').run(code, guildId);
     });
+    this.emitGuildUpdate(guildId, userId);
     return { code, uses: 0 };
   }
 
@@ -1778,6 +1827,7 @@ export class GuildService {
       this.db.sqlite.query('DELETE FROM guild_vanity_urls WHERE guild_id = ?').run(guildId);
       this.db.sqlite.query('UPDATE guilds SET vanity_url_code = NULL WHERE id = ?').run(guildId);
     });
+    this.emitGuildUpdate(guildId, userId);
   }
 
   getInvite(code: string): Record<string, unknown> {
@@ -1928,6 +1978,40 @@ export class GuildService {
       } as { guild_id: string; user: Record<string, unknown>; [key: string]: unknown });
     }
     return { alreadyMember: joined === null };
+  }
+
+  /** Adds a bot after the caller checked the inviter's rights. */
+  addBotMember(inviterId: string, guildId: string, botUserId: string, role: { name: string; permissions: bigint }): void {
+    const bot = this.getUserOrThrow(botUserId);
+    const guild = this.getGuildOrThrow(guildId);
+    const roleId = role.permissions > 0n ? this.snowflakes.generateString() : null;
+    this.db.writeTransaction(() => {
+      const nowIso = new Date().toISOString();
+      this.db.sqlite
+        .query('INSERT INTO guild_members (guild_id, user_id, joined_at) VALUES (?, ?, ?)')
+        .run(guildId, botUserId, nowIso);
+      if (!roleId) return;
+      // Never above the inviter, otherwise the bot could be used to manage people the inviter cannot.
+      const top = this.db.sqlite.query('SELECT MAX(position) AS top FROM roles WHERE guild_id = ?').get(guildId) as { top: number | null };
+      const position = guild.owner_id === inviterId ? (top.top ?? 0) + 1 : Math.max(1, this.getHighestRolePosition(guildId, inviterId));
+      this.db.sqlite
+        .query(
+          `INSERT INTO roles (id, guild_id, name, permissions, position, bot_user_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(roleId, guildId, role.name, role.permissions.toString(), position, botUserId, nowIso);
+      this.db.sqlite.query('INSERT INTO member_roles (guild_id, user_id, role_id) VALUES (?, ?, ?)').run(guildId, botUserId, roleId);
+    });
+    if (roleId) {
+      const row = this.db.sqlite.query('SELECT * FROM roles WHERE id = ?').get(roleId) as RoleRow;
+      this.bus?.emit('GUILD_ROLE_CREATE', { guild_id: guildId, role: this.serializeRole(row) });
+    }
+    const member = this.db.sqlite
+      .query('SELECT * FROM guild_members WHERE guild_id = ? AND user_id = ?')
+      .get(guildId, botUserId) as GuildMemberRow;
+    this.bus?.emit('GUILD_MEMBER_ADD', {
+      guild_id: guildId,
+      ...this.serializeMember(guildId, member, bot),
+    } as { guild_id: string; user: Record<string, unknown>; [key: string]: unknown });
   }
 
   acceptInvite(userId: string, code: string): Record<string, unknown> {
@@ -2181,20 +2265,7 @@ export class GuildService {
         userId,
         PermissionBits.MANAGE_ROLES,
       );
-      const isOwner = guild.owner_id === userId;
-      for (const ow of input.permission_overwrites) {
-        const allowBits = parsePermissionBits(ow.allow);
-        const denyBits = parsePermissionBits(ow.deny);
-        if (!isOwner && !hasPermission(actorPerms, PermissionBits.ADMINISTRATOR) && (allowBits & ~actorPerms) !== 0n) {
-          throw new MissingPermissionsError();
-        }
-        overwritesToInsert.push({
-          target_id: ow.id,
-          type: ow.id === guildId ? ChannelOverwriteTypes.ROLE : ow.type,
-          allow: allowBits.toString(),
-          deny: denyBits.toString(),
-        });
-      }
+      overwritesToInsert = this.resolveOverwrites(guild, userId, actorPerms, input.permission_overwrites, []);
     } else if (parentChannel) {
       overwritesToInsert = this.db.sqlite
         .query('SELECT target_id, type, allow, deny FROM channel_overwrites WHERE channel_id = ?')
@@ -2213,25 +2284,7 @@ export class GuildService {
 
     let availableTagsJson: string | null = null;
     if (THREAD_ONLY_CHANNEL_TYPES.has(channelType)) {
-      const tags: ForumTag[] = [];
-      const seenNames = new Set<string>();
-      for (const t of input.available_tags ?? []) {
-        const norm = t.name.trim().toLowerCase();
-        if (seenNames.has(norm)) {
-          throw new BadRequestError({ code: APIErrorCodes.FORUM_TAG_NAMES_MUST_BE_UNIQUE });
-        }
-        seenNames.add(norm);
-        tags.push({
-          id: this.snowflakes.generateString(),
-          name: t.name.trim(),
-          moderated: Boolean(t.moderated),
-          emoji_id: t.emoji_id ?? null,
-          emoji_name: t.emoji_name ?? null,
-        });
-      }
-      if (tags.length > MAX_FORUM_TAGS) {
-        throw new BadRequestError({ code: APIErrorCodes.MAX_FORUM_TAGS });
-      }
+      const tags = this.resolveForumTags(input.available_tags ?? [], []);
       availableTagsJson = JSON.stringify(tags);
     }
 
@@ -2286,12 +2339,7 @@ export class GuildService {
           nowIso,
         );
 
-      const insertOverwrite = this.db.sqlite.query(
-        'INSERT INTO channel_overwrites (channel_id, target_id, type, allow, deny) VALUES (?, ?, ?, ?, ?)',
-      );
-      for (const ow of overwritesToInsert) {
-        insertOverwrite.run(channelId, ow.target_id, ow.type, ow.allow, ow.deny);
-      }
+      this.replaceOverwrites(channelId, overwritesToInsert);
     });
 
     const created = this.getChannelOrThrow(channelId);
@@ -2312,6 +2360,66 @@ export class GuildService {
     });
     this.emitChannelEvent('CHANNEL_CREATE', payload);
     return payload;
+  }
+
+  /** Validates a full overwrite list. Nobody can newly allow a permission they lack themselves. */
+  private resolveOverwrites(
+    guild: GuildRow,
+    userId: string,
+    actorPerms: bigint,
+    requested: Array<{ id: string; type: number; allow?: string | number; deny?: string | number }>,
+    current: Array<{ id: string; allow: string }>,
+  ): Array<{ target_id: string; type: number; allow: string; deny: string }> {
+    const unrestricted = guild.owner_id === userId || hasPermission(actorPerms, PermissionBits.ADMINISTRATOR);
+    const byTarget = new Map(requested.map((overwrite) => [overwrite.id, overwrite]));
+    return [...byTarget.values()].map((overwrite) => {
+      const allow = parsePermissionBits(overwrite.allow);
+      const already = parsePermissionBits(current.find((entry) => entry.id === overwrite.id)?.allow);
+      if (!unrestricted && (allow & ~already & ~actorPerms) !== 0n) throw new MissingPermissionsError();
+      return {
+        target_id: overwrite.id,
+        type: overwrite.id === guild.id ? ChannelOverwriteTypes.ROLE : overwrite.type,
+        allow: allow.toString(),
+        deny: parsePermissionBits(overwrite.deny).toString(),
+      };
+    });
+  }
+
+  private replaceOverwrites(
+    channelId: string,
+    overwrites: Array<{ target_id: string; type: number; allow: string; deny: string }>,
+  ): void {
+    this.db.sqlite.query('DELETE FROM channel_overwrites WHERE channel_id = ?').run(channelId);
+    const insert = this.db.sqlite.query(
+      'INSERT INTO channel_overwrites (channel_id, target_id, type, allow, deny) VALUES (?, ?, ?, ?, ?)',
+    );
+    for (const row of overwrites) insert.run(channelId, row.target_id, row.type, row.allow, row.deny);
+  }
+
+  /** Gives new tags an id; tags sent with the id of an existing tag stay the same tag. */
+  private resolveForumTags(
+    requested: Array<{ id?: string; name: string; moderated?: boolean; emoji_id?: string | null; emoji_name?: string | null }>,
+    current: ForumTag[],
+  ): ForumTag[] {
+    if (requested.length > MAX_FORUM_TAGS) {
+      throw new BadRequestError({ code: APIErrorCodes.MAX_FORUM_TAGS });
+    }
+    const unused = new Set(current.map((tag) => tag.id));
+    const names = new Set<string>();
+    return requested.map((tag) => {
+      const name = tag.name.trim();
+      if (names.has(name.toLowerCase())) {
+        throw new BadRequestError({ code: APIErrorCodes.FORUM_TAG_NAMES_MUST_BE_UNIQUE });
+      }
+      names.add(name.toLowerCase());
+      return {
+        id: tag.id && unused.delete(tag.id) ? tag.id : this.snowflakes.generateString(),
+        name,
+        moderated: Boolean(tag.moderated),
+        emoji_id: tag.emoji_id ?? null,
+        emoji_name: tag.emoji_name ?? null,
+      };
+    });
   }
 
   private assertChannelViewAccess(userId: string, channel: ChannelRow): void {
@@ -2382,7 +2490,19 @@ export class GuildService {
         throw new MissingAccessError();
       }
       const nextName = input.name !== undefined ? (input.name as string | null) : channel.name;
-      this.db.sqlite.query('UPDATE channels SET name = ? WHERE id = ?').run(nextName, channelId);
+      const nextIcon = input.icon_hash !== undefined ? (input.icon_hash as string | null) : channel.icon_hash;
+      const nextOwner = typeof input.owner_id === 'string' ? input.owner_id : channel.owner_id;
+      if (nextOwner !== channel.owner_id) {
+        if (channel.owner_id !== userId) throw new MissingPermissionsError('Only the group DM owner can transfer it');
+        if (
+          !this.db.sqlite.query('SELECT 1 FROM dm_recipients WHERE channel_id = ? AND user_id = ?').get(channelId, nextOwner)
+        ) {
+          throw new NotFoundError({ code: APIErrorCodes.UNKNOWN_USER });
+        }
+      }
+      this.db.sqlite
+        .query('UPDATE channels SET name = ?, icon_hash = ?, owner_id = ? WHERE id = ?')
+        .run(nextName, nextIcon, nextOwner, channelId);
       const updated = this.getChannelOrThrow(channelId);
       this.emitChannelEvent('CHANNEL_UPDATE', this.serializeChannel(updated));
       return this.serializeChannel(updated, userId);
@@ -2392,7 +2512,31 @@ export class GuildService {
       throw new BadRequestError({ code: APIErrorCodes.CANNOT_EXECUTE_ON_DM });
     }
 
-    assertPermission(this.db, channel.guild_id, channel.id, userId, PermissionBits.MANAGE_CHANNELS);
+    const actorPerms = assertPermission(this.db, channel.guild_id, channel.id, userId, PermissionBits.MANAGE_CHANNELS);
+
+    const nextType = typeof input.type === 'number' ? input.type : channel.type;
+    const convertible: number[] = [ChannelTypes.GUILD_TEXT, ChannelTypes.GUILD_ANNOUNCEMENT];
+    if (nextType !== channel.type && !(convertible.includes(nextType) && convertible.includes(channel.type))) {
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_CHANNEL_TYPE,
+        message: 'Only text and announcement channels can be converted into each other',
+      });
+    }
+    if (!isValidAutoArchiveDuration((input.default_auto_archive_duration as number | null | undefined) ?? undefined)) {
+      throw new BadRequestError({
+        code: APIErrorCodes.VALIDATION_ERROR,
+        message: 'Invalid default_auto_archive_duration',
+      });
+    }
+    const overwrites = Array.isArray(input.permission_overwrites)
+      ? this.resolveOverwrites(
+          this.getGuildOrThrow(channel.guild_id),
+          userId,
+          assertPermission(this.db, channel.guild_id, channel.id, userId, PermissionBits.MANAGE_ROLES) & actorPerms,
+          input.permission_overwrites as Parameters<GuildService['resolveOverwrites']>[3],
+          this.getChannelOverwrites(channel.id),
+        )
+      : null;
 
     if (input.parent_id !== undefined && input.parent_id !== null) {
       if (channel.type === ChannelTypes.GUILD_CATEGORY) {
@@ -2418,9 +2562,10 @@ export class GuildService {
 
     const nextName = typeof input.name === 'string' ? input.name.trim() : channel.name;
     const nextTopic = input.topic !== undefined ? (input.topic as string | null) : channel.topic;
-    const nextNsfw = input.nsfw !== undefined ? (input.nsfw ? 1 : 0) : channel.nsfw;
+    const requestedNsfw = input.nsfw_override !== undefined ? input.nsfw_override : input.nsfw;
+    const nextNsfw = requestedNsfw !== undefined ? (requestedNsfw ? 1 : 0) : channel.nsfw;
     const nextSlowmode =
-      typeof input.rate_limit_per_user === 'number' ? input.rate_limit_per_user : channel.rate_limit_per_user;
+      input.rate_limit_per_user !== undefined ? ((input.rate_limit_per_user as number | null) ?? 0) : channel.rate_limit_per_user;
     const nextPosition = typeof input.position === 'number' ? input.position : channel.position;
     const nextParentId = input.parent_id !== undefined ? (input.parent_id as string | null) : channel.parent_id;
     const nextFlags =
@@ -2433,6 +2578,45 @@ export class GuildService {
       typeof input.user_limit === 'number' && channel.type === ChannelTypes.GUILD_VOICE
         ? input.user_limit
         : channel.user_limit;
+    const isVoice = channel.type === ChannelTypes.GUILD_VOICE;
+    const isThreadParent = THREAD_PARENT_CHANNEL_TYPES.has(channel.type);
+    const isForum = THREAD_ONLY_CHANNEL_TYPES.has(channel.type);
+    const pick = <T>(applies: boolean, field: string, current: T): T =>
+      applies && input[field] !== undefined ? (input[field] as T) : current;
+    const nextTagsJson =
+      isForum && Array.isArray(input.available_tags)
+        ? JSON.stringify(
+            this.resolveForumTags(
+              input.available_tags as Parameters<GuildService['resolveForumTags']>[0],
+              safeJsonParse<ForumTag[]>(channel.available_tags_json, []),
+            ),
+          )
+        : channel.available_tags_json;
+    const reaction = input.default_reaction_emoji as DefaultReactionEmoji | null | undefined;
+    const nextReactionJson =
+      isForum && reaction !== undefined
+        ? reaction && JSON.stringify({ emoji_id: reaction.emoji_id ?? null, emoji_name: reaction.emoji_name ?? null })
+        : channel.default_reaction_emoji_json;
+
+    this.db.sqlite
+      .query(
+        `UPDATE channels
+         SET type = ?, rtc_region = ?, default_auto_archive_duration = ?, default_thread_rate_limit_per_user = ?,
+             default_forum_layout = ?, default_sort_order = ?, available_tags_json = ?, default_reaction_emoji_json = ?
+         WHERE id = ?`,
+      )
+      .run(
+        nextType,
+        pick(isVoice, 'rtc_region', channel.rtc_region),
+        pick(isThreadParent, 'default_auto_archive_duration', channel.default_auto_archive_duration),
+        pick(isThreadParent, 'default_thread_rate_limit_per_user', channel.default_thread_rate_limit_per_user),
+        pick(isForum, 'default_forum_layout', channel.default_forum_layout),
+        pick(isForum, 'default_sort_order', channel.default_sort_order),
+        nextTagsJson,
+        nextReactionJson,
+        channelId,
+      );
+    if (overwrites) this.db.writeTransaction(() => this.replaceOverwrites(channelId, overwrites));
 
     this.db.sqlite
       .query(
@@ -2456,6 +2640,7 @@ export class GuildService {
     const updated = this.getChannelOrThrow(channelId);
     const changes = computeAuditLogChanges(
       {
+        type: channel.type,
         name: channel.name,
         topic: channel.topic,
         nsfw: Boolean(channel.nsfw),
@@ -2466,6 +2651,7 @@ export class GuildService {
         user_limit: channel.user_limit,
       },
       {
+        type: updated.type,
         name: updated.name,
         topic: updated.topic,
         nsfw: Boolean(updated.nsfw),
@@ -2512,7 +2698,51 @@ export class GuildService {
       return;
     }
 
-    const updatedChannelIds: string[] = [];
+    const { moved, changed } = this.db.writeTransaction(() =>
+      this.applyChannelPositions(userId, guildId, positions, auditLogReason),
+    );
+    for (const channelId of moved) {
+      this.emitChannelEvent('CHANNEL_UPDATE', this.serializeChannel(this.getChannelOrThrow(channelId), userId));
+    }
+    if (changed.length > 0) {
+      this.bus?.emit('CHANNEL_UPDATE_BULK', {
+        guild_id: guildId,
+        channels: changed.map((channelId) => this.serializeChannel(this.getChannelOrThrow(channelId), userId)),
+      });
+    }
+  }
+
+  /** Puts a channel directly behind a sibling, or first in its category, and renumbers the guild. */
+  private placeChannelAfter(guildId: string, channelId: string, parentId: string | null, siblingId: string | null): string[] {
+    const rows = this.db.sqlite
+      .query('SELECT id, parent_id, position FROM channels WHERE guild_id = ? AND type NOT IN (?, ?, ?) ORDER BY position ASC, id ASC')
+      .all(guildId, ChannelTypes.ANNOUNCEMENT_THREAD, ChannelTypes.PUBLIC_THREAD, ChannelTypes.PRIVATE_THREAD) as Array<{
+      id: string;
+      parent_id: string | null;
+      position: number;
+    }>;
+    const order = rows.filter((row) => row.id !== channelId);
+    const siblingIndex = siblingId ? order.findIndex((row) => row.id === siblingId) : -1;
+    const firstInParent = order.findIndex((row) => row.parent_id === parentId);
+    const target = siblingIndex >= 0 ? siblingIndex + 1 : firstInParent >= 0 ? firstInParent : order.length;
+    order.splice(target, 0, rows.find((row) => row.id === channelId)!);
+    const changed: string[] = [];
+    for (const [position, row] of order.entries()) {
+      if (row.position === position) continue;
+      this.db.sqlite.query('UPDATE channels SET position = ? WHERE id = ?').run(position, row.id);
+      changed.push(row.id);
+    }
+    return changed;
+  }
+
+  private applyChannelPositions(
+    userId: string,
+    guildId: string,
+    positions: Parameters<GuildService['modifyGuildChannelPositions']>[2],
+    auditLogReason?: string | null,
+  ): { moved: string[]; changed: string[] } {
+    const moved: string[] = [];
+    const allChanged = new Set<string>();
 
     for (const item of positions) {
       const channel = this.getChannelOrThrow(item.id);
@@ -2547,29 +2777,20 @@ export class GuildService {
         }
       }
 
-      let nextPosition = channel.position;
+      this.db.sqlite.query('UPDATE channels SET parent_id = ? WHERE id = ?').run(nextParentId, channel.id);
       if (typeof item.position === 'number') {
-        nextPosition = item.position;
+        this.db.sqlite.query('UPDATE channels SET position = ? WHERE id = ?').run(item.position, channel.id);
       } else if (item.preceding_sibling_id !== undefined) {
-        if (item.preceding_sibling_id === null) {
-          nextPosition = 0;
-        } else {
-          const sibling = this.db.sqlite
-            .query('SELECT position, guild_id FROM channels WHERE id = ?')
-            .get(String(item.preceding_sibling_id)) as { position: number; guild_id: string | null } | null;
-          if (sibling && sibling.guild_id === guildId) {
-            nextPosition = sibling.position + 1;
-          }
-        }
+        const siblingId = item.preceding_sibling_id === null ? null : String(item.preceding_sibling_id);
+        for (const id of this.placeChannelAfter(guildId, channel.id, nextParentId, siblingId)) allChanged.add(id);
       }
-
-      if (nextPosition === channel.position && nextParentId === channel.parent_id) {
-        continue;
+      const parentChanged = nextParentId !== channel.parent_id;
+      if (item.lock_permissions && nextParentId && parentChanged) {
+        this.replaceOverwrites(
+          channel.id,
+          this.getChannelOverwrites(nextParentId).map(({ id, ...overwrite }) => ({ target_id: id, ...overwrite })),
+        );
       }
-
-      this.db.sqlite
-        .query('UPDATE channels SET position = ?, parent_id = ? WHERE id = ?')
-        .run(nextPosition, nextParentId, channel.id);
 
       const updated = this.getChannelOrThrow(channel.id);
       const changes = computeAuditLogChanges(
@@ -2588,22 +2809,12 @@ export class GuildService {
           reason: auditLogReason ?? null,
         });
       }
-      updatedChannelIds.push(channel.id);
+      if (parentChanged || updated.position !== channel.position) {
+        moved.push(channel.id);
+        allChanged.add(channel.id);
+      }
     }
-
-    const updatedPayloads: Record<string, unknown>[] = [];
-    for (const channelId of updatedChannelIds) {
-      const updated = this.getChannelOrThrow(channelId);
-      const payload = this.serializeChannel(updated, userId);
-      updatedPayloads.push(payload);
-      this.emitChannelEvent('CHANNEL_UPDATE', payload);
-    }
-    if (updatedPayloads.length > 0) {
-      this.bus?.emit('CHANNEL_UPDATE_BULK', {
-        guild_id: guildId,
-        channels: updatedPayloads,
-      });
-    }
+    return { moved: [...new Set(moved)], changed: [...allChanged] };
   }
 
   async deleteChannel(userId: string, channelId: string, auditLogReason?: string | null): Promise<void> {
@@ -3119,7 +3330,7 @@ export class GuildService {
       assertThreadAllowed(canCreateThread(actor, 'forum_post'));
 
       const content = input.message?.content?.trim() ?? '';
-      const embeds = input.message?.embeds ?? [];
+      const embeds = toRichEmbeds(input.message?.embeds ?? []);
       if (!content && embeds.length === 0) {
         throw new BadRequestError({
           code: APIErrorCodes.CANNOT_SEND_EMPTY_MESSAGE,
@@ -3769,7 +3980,7 @@ export class GuildService {
   listArchivedThreads(
     userId: string,
     channelId: string,
-    options: { privateThreads: boolean; joinedOnly?: boolean; limit?: number },
+    options: { privateThreads: boolean; joinedOnly?: boolean; before?: string; limit?: number },
   ): { threads: Array<Record<string, unknown>>; members: Array<Record<string, unknown>>; has_more: boolean } {
     const parent = this.getChannelOrThrow(channelId);
     if (!parent.guild_id || !THREAD_PARENT_CHANNEL_TYPES.has(parent.type)) {
@@ -3783,6 +3994,9 @@ export class GuildService {
       canListArchivedThreads(actor, { privateThreads: options.privateThreads && !options.joinedOnly }),
     );
 
+    // The joined list pages by thread id, the other two by the time a thread was archived.
+    const beforeId = options.joinedOnly && /^\d+$/.test(options.before ?? '') ? BigInt(options.before!) : null;
+    const beforeTime = options.joinedOnly ? Number.NaN : Date.parse(options.before ?? '');
     const limit = Math.max(2, Math.min(100, options.limit ?? 50));
     const rows = this.db.sqlite
       .query('SELECT * FROM channels WHERE parent_id = ? ORDER BY id DESC')
@@ -3796,6 +4010,8 @@ export class GuildService {
       if (!options.privateThreads && isPrivate) continue;
       const meta = this.serializeThreadMetadata(row);
       if (!meta.archived) continue;
+      if (beforeId !== null && BigInt(row.id) >= beforeId) continue;
+      if (Date.parse(meta.archive_timestamp) >= beforeTime) continue;
       if (options.joinedOnly) {
         const isMember = this.db.sqlite
           .query('SELECT 1 FROM thread_members WHERE thread_id = ? AND user_id = ?')
@@ -3805,6 +4021,12 @@ export class GuildService {
       matching.push(row);
     }
 
+    if (!options.joinedOnly) {
+      const archivedAt = new Map(
+        matching.map((row) => [row.id, Date.parse(this.serializeThreadMetadata(row).archive_timestamp)]),
+      );
+      matching.sort((a, b) => archivedAt.get(b.id)! - archivedAt.get(a.id)!);
+    }
     const sliced = matching.slice(0, limit);
     const members: Array<Record<string, unknown>> = [];
     for (const row of sliced) {
@@ -3871,6 +4093,7 @@ export class GuildService {
           return { channel: existing, createdNew: false };
         }
 
+        assertCanDirectMessage(this.db, userId, recipientId);
         const channelId = this.snowflakes.generateString();
         const nowIso = new Date().toISOString();
         this.db.sqlite
@@ -3907,7 +4130,9 @@ export class GuildService {
       }
       for (const id of otherIds) {
         this.getUserOrThrow(id);
+        assertCanDirectMessage(this.db, userId, id);
       }
+      this.assertNoBots([userId, ...otherIds]);
 
       const channelId = this.snowflakes.generateString();
       const nowIso = new Date().toISOString();
@@ -3935,8 +4160,16 @@ export class GuildService {
     });
   }
 
+  private assertNoBots(userIds: string[]): void {
+    if (userIds.some((id) => this.getUserOrThrow(id).is_bot)) {
+      throw new BadRequestError({ code: APIErrorCodes.BAD_REQUEST, message: 'Bots cannot take part in group direct messages' });
+    }
+  }
+
   addGroupDmRecipient(userId: string, channelId: string, recipientId: string): void {
     this.getUserOrThrow(recipientId);
+    assertCanDirectMessage(this.db, userId, recipientId);
+    this.assertNoBots([recipientId]);
 
     const added = this.db.writeTransaction(() => {
       const channel = this.getChannelOrThrow(channelId);
@@ -4002,6 +4235,7 @@ export class GuildService {
       throw new NotFoundError({ code: APIErrorCodes.UNKNOWN_USER });
     }
 
+    const storageKeys = this.collectChannelAttachmentKeys([channelId]);
     this.db.writeTransaction(() => {
       this.db.sqlite
         .query('DELETE FROM dm_recipients WHERE channel_id = ? AND user_id = ?')
@@ -4032,6 +4266,7 @@ export class GuildService {
       this.emitChannelEvent('CHANNEL_UPDATE', this.serializeChannel(stillExists));
     } else {
       this.bus?.emit('CHANNEL_DELETE', { id: channelId, type: ChannelTypes.GROUP_DM, guild_id: null });
+      if (storageKeys.length > 0) void this.attachmentService?.deleteAttachmentFiles(storageKeys).catch(() => undefined);
     }
   }
 }
