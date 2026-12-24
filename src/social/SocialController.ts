@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { Hono } from 'hono';
 import { z } from 'zod';
 import { type AppEnv, requireAuth } from '../auth/AuthMiddleware';
 import type { AuthService } from '../auth/AuthService';
+import { enforceSudo, SudoProofSchema } from '../auth/MfaController';
+import type { MfaService } from '../auth/MfaService';
 import type { AppConfig } from '../config/Config';
 import { APIErrorCodes } from '../core/Constants';
 import { BadRequestError, NotFoundError, UnauthorizedError, ValidationError } from '../core/Errors';
@@ -76,15 +78,29 @@ async function parseJson<T extends z.ZodTypeAny>(
   return parsed.data;
 }
 
+const PageQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(100).optional(),
+  before: z.string().regex(/^\d+$/, 'Invalid snowflake ID').optional(),
+});
+
+function parsePageQuery(query: Record<string, string>): z.infer<typeof PageQuerySchema> {
+  const parsed = PageQuerySchema.safeParse(query);
+  if (!parsed.success) throw ValidationError.fromZodError(parsed.error);
+  return parsed.data;
+}
+
 export interface SocialControllerDeps {
   socialService: SocialService;
   authService: AuthService;
+  mfaService: MfaService;
   config: AppConfig;
 }
 
 /** Registers relationships, pinned DMs, saved messages, mentions, and account-management routes. */
 export function SocialController(app: Hono<AppEnv>, deps: SocialControllerDeps): void {
-  const { socialService, authService, config } = deps;
+  const { socialService, authService, mfaService, config } = deps;
+  // Never fall back to a value readable in the source: anyone could forge download links with it.
+  const signingSecret = config.media.signingSecret.trim() || randomBytes(32).toString('hex');
 
   // Relationships
   app.post('/users/@me/relationships/bulk-ignore', requireAuth, async (ctx) => {
@@ -172,13 +188,15 @@ export function SocialController(app: Hono<AppEnv>, deps: SocialControllerDeps):
   // Saved Messages
   app.get('/users/@me/saved-messages', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
-    return ctx.json(socialService.listSavedMessages(user.id));
+    const { limit, before } = parsePageQuery(ctx.req.query());
+    return ctx.json(socialService.listSavedMessages(user.id, { limit, before }));
   });
 
   app.post('/users/@me/saved-messages', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const body = await parseJson(ctx.req.text(), SaveMessageSchema);
-    return ctx.json(socialService.saveMessage(user.id, body.channel_id, body.message_id));
+    socialService.saveMessage(user.id, body.channel_id, body.message_id);
+    return ctx.body(null, 204);
   });
 
   app.delete('/users/@me/saved-messages/:message_id', requireAuth, (ctx) => {
@@ -190,8 +208,16 @@ export function SocialController(app: Hono<AppEnv>, deps: SocialControllerDeps):
   // Mentions & Preload
   app.get('/users/@me/mentions', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
-    const limit = Number(ctx.req.query('limit') ?? '25');
-    return ctx.json(socialService.listMentions(user.id, Number.isFinite(limit) ? limit : 25));
+    const { limit, before } = parsePageQuery(ctx.req.query());
+    return ctx.json(
+      socialService.listMentions(user.id, {
+        limit,
+        before,
+        guildId: ctx.req.query('guild_id'),
+        everyone: ctx.req.query('everyone') !== 'false',
+        roles: ctx.req.query('roles') !== 'false',
+      }),
+    );
   });
 
   app.delete('/users/@me/mentions/:message_id', requireAuth, (_ctx) => {
@@ -247,18 +273,20 @@ export function SocialController(app: Hono<AppEnv>, deps: SocialControllerDeps):
     const updated = await authService.updateCurrentUser(user.id, {
       password: body.password,
       new_password: body.new_password,
-    });
+    }, ctx.get('authSession')?.id);
     return ctx.json(updated);
   });
 
-  app.post('/users/@me/disable', requireAuth, (ctx) => {
+  app.post('/users/@me/disable', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
+    await enforceSudo(ctx, mfaService, await parseJson(ctx.req.text(), SudoProofSchema, true));
     socialService.disableOrDeleteAccount(user.id, 'disable');
     return ctx.body(null, 204);
   });
 
-  app.post('/users/@me/delete', requireAuth, (ctx) => {
+  app.post('/users/@me/delete', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
+    await enforceSudo(ctx, mfaService, await parseJson(ctx.req.text(), SudoProofSchema, true));
     socialService.disableOrDeleteAccount(user.id, 'delete');
     return ctx.body(null, 204);
   });
@@ -268,8 +296,7 @@ export function SocialController(app: Hono<AppEnv>, deps: SocialControllerDeps):
   app.put('/users/@me/date-of-birth', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const body = await parseJson(ctx.req.text(), DateOfBirthSchema);
-    const updated = authService.getUserById(user.id)!;
-    return ctx.json(authService.toPrivateUser({ ...updated, date_of_birth: body.date_of_birth }));
+    return ctx.json({ user: authService.setDateOfBirth(user.id, body.date_of_birth) });
   });
 
   app.post('/users/@me/age-range', requireAuth, (ctx) => ctx.json({ ok: true }));
@@ -288,7 +315,7 @@ export function SocialController(app: Hono<AppEnv>, deps: SocialControllerDeps):
 
   const issueAttachmentToken = (userId: string) => {
     const exp = Math.floor(Date.now() / 1000) + 3600;
-    const sig = createHmac('sha256', config.media.signingSecret || 'nanofluxer-attachment-secret')
+    const sig = createHmac('sha256', signingSecret)
       .update(`${userId}:${exp}`)
       .digest('hex');
     return { token: `${userId}.${exp}.${sig}`, expires_at: new Date(exp * 1000).toISOString() };
@@ -321,9 +348,10 @@ export function SocialController(app: Hono<AppEnv>, deps: SocialControllerDeps):
   app.get('/users/@me/themes', requireAuth, (ctx) => ctx.json([]));
   app.post('/users/@me/themes', requireAuth, async (ctx) => ctx.json({ ok: true }));
 
-  app.post('/users/@me/messages/delete', requireAuth, (ctx) => {
+  app.post('/users/@me/messages/delete', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
-    socialService.bulkDeleteMyMessages(user.id, {});
+    await enforceSudo(ctx, mfaService, await parseJson(ctx.req.text(), SudoProofSchema, true));
+    await socialService.bulkDeleteMyMessages(user.id, {});
     return ctx.body(null, 204);
   });
 
@@ -331,25 +359,25 @@ export function SocialController(app: Hono<AppEnv>, deps: SocialControllerDeps):
     return _ctx.json({ success: true });
   });
 
-  app.post('/users/@me/messages/bulk-delete-mine', requireAuth, (ctx) => {
+  app.post('/users/@me/messages/bulk-delete-mine', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
-    return ctx.json(socialService.bulkDeleteMyMessages(user.id, {}));
+    await enforceSudo(ctx, mfaService, await parseJson(ctx.req.text(), SudoProofSchema, true));
+    return ctx.json(await socialService.bulkDeleteMyMessages(user.id, {}));
   });
 
-  app.post('/users/@me/guilds/:guild_id/messages/bulk-delete-mine', requireAuth, (ctx) => {
+  app.post('/users/@me/guilds/:guild_id/messages/bulk-delete-mine', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
-    return ctx.json(socialService.bulkDeleteMyMessages(user.id, { guildId: ctx.req.param('guild_id') }));
+    await enforceSudo(ctx, mfaService, await parseJson(ctx.req.text(), SudoProofSchema, true));
+    return ctx.json(await socialService.bulkDeleteMyMessages(user.id, { guildId: ctx.req.param('guild_id') }));
   });
 
-  app.post('/channels/:channel_id/messages/bulk-delete-mine', requireAuth, (ctx) => {
+  app.post('/channels/:channel_id/messages/bulk-delete-mine', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
-    return ctx.json(socialService.bulkDeleteMyMessages(user.id, { channelId: ctx.req.param('channel_id') }));
+    return ctx.json(await socialService.bulkDeleteMyMessages(user.id, { channelId: ctx.req.param('channel_id') }));
   });
-
-  const harvestSigningSecret = config.media.signingSecret || 'nanofluxer-harvest-secret';
 
   const signHarvestDownloadToken = (userId: string, harvestId: string, expSeconds: number): string => {
-    const sig = createHmac('sha256', harvestSigningSecret)
+    const sig = createHmac('sha256', signingSecret)
       .update(`${userId}:${harvestId}:${expSeconds}`)
       .digest('hex');
     return `${userId}.${harvestId}.${expSeconds}.${sig}`;
@@ -365,7 +393,7 @@ export function SocialController(app: Hono<AppEnv>, deps: SocialControllerDeps):
     if (!userId || !harvestId || !Number.isFinite(expSeconds) || expSeconds < Math.floor(Date.now() / 1000)) {
       throw new UnauthorizedError({ message: 'Expired or invalid download token' });
     }
-    const expected = createHmac('sha256', harvestSigningSecret)
+    const expected = createHmac('sha256', signingSecret)
       .update(`${userId}:${harvestId}:${expSeconds}`)
       .digest('hex');
     const sigBuf = Buffer.from(sig);

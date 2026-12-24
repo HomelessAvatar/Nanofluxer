@@ -68,6 +68,7 @@ const StreamPatchSchema = z.object({
 
 const STREAM_PREVIEW_MAX_BYTES = 512 * 1024;
 const STREAM_PREVIEW_MAX_ENTRIES = 200;
+const STREAM_PREVIEW_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
 export interface VoiceControllerDeps {
   liveKitService: LiveKitService;
@@ -109,7 +110,14 @@ export function VoiceController(app: Hono<AppEnv>, deps: VoiceControllerDeps): v
   const { liveKitService } = deps;
   const streamPreviews = new Map<string, { data: Uint8Array; contentType: string; updatedAt: number }>();
 
-  const storePreview = (streamKey: string, data: Uint8Array, contentType: string) => {
+  const storePreview = (streamKey: string, data: Uint8Array, rawContentType: string) => {
+    const contentType = rawContentType.split(';')[0]!.trim().toLowerCase();
+    if (!STREAM_PREVIEW_TYPES.has(contentType)) {
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_FORM_BODY,
+        message: 'Stream preview must be a JPEG, PNG or WebP image',
+      });
+    }
     if (data.byteLength > STREAM_PREVIEW_MAX_BYTES) {
       throw new BadRequestError({
         code: APIErrorCodes.INVALID_FORM_BODY,
@@ -175,6 +183,7 @@ export function VoiceController(app: Hono<AppEnv>, deps: VoiceControllerDeps): v
 
   app.get('/streams/:stream_key/preview', requireAuth, (ctx) => {
     const streamKey = ctx.req.param('stream_key');
+    liveKitService.assertStreamAccess(ctx.get('user')!.id, streamKey, 'read');
     const entry = streamPreviews.get(streamKey);
     if (!entry) {
       return ctx.body(null, 404);
@@ -183,6 +192,7 @@ export function VoiceController(app: Hono<AppEnv>, deps: VoiceControllerDeps): v
       status: 200,
       headers: {
         'Content-Type': entry.contentType,
+        'X-Content-Type-Options': 'nosniff',
         'Cache-Control': 'no-store, private',
         Pragma: 'no-cache',
       },
@@ -192,6 +202,7 @@ export function VoiceController(app: Hono<AppEnv>, deps: VoiceControllerDeps): v
   app.post('/streams/:stream_key/preview/upload-url', requireAuth, async (ctx) => {
     const streamKey = ctx.req.param('stream_key');
     const body = await parseOptionalJsonBody(ctx, StreamPreviewUploadUrlBodySchema);
+    liveKitService.assertStreamAccess(ctx.get('user')!.id, streamKey, 'write', body.channel_id);
     const contentType = body.content_type ?? 'image/jpeg';
     const proto = ctx.req.header('x-forwarded-proto')?.split(',')[0]?.trim() || new URL(ctx.req.url).protocol.replace(':', '');
     const host = ctx.req.header('x-forwarded-host')?.split(',')[0]?.trim() || ctx.req.header('host') || new URL(ctx.req.url).host;
@@ -210,6 +221,7 @@ export function VoiceController(app: Hono<AppEnv>, deps: VoiceControllerDeps): v
 
   app.put('/streams/:stream_key/preview/upload', requireAuth, async (ctx) => {
     const streamKey = ctx.req.param('stream_key');
+    liveKitService.assertStreamAccess(ctx.get('user')!.id, streamKey, 'write');
     const contentType = ctx.req.header('content-type') || 'image/jpeg';
     const buf = new Uint8Array(await ctx.req.arrayBuffer());
     storePreview(streamKey, buf, contentType);
@@ -219,6 +231,7 @@ export function VoiceController(app: Hono<AppEnv>, deps: VoiceControllerDeps): v
   app.post('/streams/:stream_key/preview', requireAuth, async (ctx) => {
     const streamKey = ctx.req.param('stream_key');
     const body = await parseOptionalJsonBody(ctx, StreamPreviewUploadBodySchema);
+    liveKitService.assertStreamAccess(ctx.get('user')!.id, streamKey, 'write', body.channel_id);
     const rawBase64 = body.thumbnail.replace(/^data:[^;]+;base64,/, '');
     const buf = new Uint8Array(Buffer.from(rawBase64, 'base64'));
     storePreview(streamKey, buf, body.content_type ?? 'image/jpeg');
@@ -227,11 +240,13 @@ export function VoiceController(app: Hono<AppEnv>, deps: VoiceControllerDeps): v
 
   app.delete('/streams/:stream_key/preview', requireAuth, (ctx) => {
     const streamKey = ctx.req.param('stream_key');
+    liveKitService.assertStreamAccess(ctx.get('user')!.id, streamKey, 'write');
     streamPreviews.delete(streamKey);
     return ctx.body(null, 204);
   });
 
   app.patch('/streams/:stream_key/stream', requireAuth, async (ctx) => {
+    liveKitService.assertStreamAccess(ctx.get('user')!.id, ctx.req.param('stream_key'), 'write');
     await parseOptionalJsonBody(ctx, StreamPatchSchema);
     return ctx.body(null, 204);
   });
@@ -275,7 +290,7 @@ export function VoiceController(app: Hono<AppEnv>, deps: VoiceControllerDeps): v
     const user = ctx.get('user')!;
     const guildId = ctx.req.param('guild_id');
     const body = await parseOptionalJsonBody(ctx, GuildVoiceStatePatchSchema);
-    liveKitService.updateGuildVoiceState(user.id, guildId, '@me', body);
+    await liveKitService.updateGuildVoiceState(user.id, guildId, '@me', body);
     return ctx.body(null, 204);
   });
 
@@ -303,7 +318,7 @@ export function VoiceController(app: Hono<AppEnv>, deps: VoiceControllerDeps): v
       throw ValidationError.fromZodError(paramsParsed.error);
     }
     const body = await parseOptionalJsonBody(ctx, GuildVoiceStatePatchSchema);
-    liveKitService.updateGuildVoiceState(user.id, paramsParsed.data.guild_id, paramsParsed.data.user_id, body);
+    await liveKitService.updateGuildVoiceState(user.id, paramsParsed.data.guild_id, paramsParsed.data.user_id, body);
     return ctx.body(null, 204);
   });
 }

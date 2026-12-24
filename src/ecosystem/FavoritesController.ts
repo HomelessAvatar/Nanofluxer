@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { randomBytes } from 'node:crypto';
 import type { Hono } from 'hono';
 import { z } from 'zod';
 import { type AppEnv, requireAuth } from '../auth/AuthMiddleware';
@@ -7,12 +8,16 @@ import { APIErrorCodes } from '../core/Constants';
 import { BadRequestError, NotFoundError, ValidationError } from '../core/Errors';
 import type { SnowflakeGenerator } from '../core/Snowflake';
 import type { AppDatabase } from '../db/Database';
+import type { AttachmentService } from '../media/AttachmentService';
+import { canReadChannelHistory } from '../message/MessageService';
 import type { StorageDriver } from '../storage/StorageDriver';
 
 export interface FavoritesControllerDeps {
   db: AppDatabase;
   snowflakes: SnowflakeGenerator;
   storageDriver: StorageDriver;
+  attachmentService: AttachmentService;
+  publicUrl: string;
 }
 
 interface FavoriteRow {
@@ -221,7 +226,8 @@ const MAX_FAVORITE_FILE_BYTES = 25 * 1024 * 1024;
 
 /** Registers unified favorites CRUD, search, state, and binary file upload/restore routes. */
 export function FavoritesController(app: Hono<AppEnv>, deps: FavoritesControllerDeps): void {
-  const { db, snowflakes, storageDriver } = deps;
+  const { db, snowflakes, storageDriver, attachmentService } = deps;
+  const mediaBase = `${deps.publicUrl.replace(/\/+$/, '')}/media/favorites`;
 
   const listPaginated = (userId: string, opts: { cursor?: string; limit: number; kind?: string }) => {
     const conditions = ['user_id = ?'];
@@ -253,6 +259,29 @@ export function FavoritesController(app: Hono<AppEnv>, deps: FavoritesController
       next_cursor: hasMore && last ? `${last.favorited_at}|${last.id}` : null,
     };
   };
+
+  app.get('/media/favorites/:item_id/:key', async (ctx) => {
+    const row = db.sqlite
+      .query('SELECT url, content_type, storage_key FROM user_favorites WHERE id = ? AND stored = 1')
+      .get(ctx.req.param('item_id')) as Pick<FavoriteRow, 'url' | 'content_type' | 'storage_key'> | null;
+    const suffix = `/media/favorites/${ctx.req.param('item_id')}/${ctx.req.param('key')}`;
+    if (!row?.storage_key || !row.url?.endsWith(suffix)) {
+      throw new NotFoundError({ message: 'Favorite file not found' });
+    }
+    const file = await storageDriver.openReadStream(row.storage_key);
+    const mime = (row.content_type ?? '').split(';')[0]!.trim().toLowerCase();
+    const inline = /^(image|video|audio)\/[a-z0-9.+-]+$/.test(mime) && !mime.includes('svg');
+    return new Response(file.stream, {
+      headers: {
+        'Content-Type': inline ? mime : 'application/octet-stream',
+        'Content-Length': String(file.size),
+        'Content-Disposition': inline ? 'inline' : 'attachment',
+        'Cache-Control': 'private, max-age=86400',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; sandbox",
+      },
+    });
+  });
 
   app.get('/users/@me/favorites', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
@@ -365,7 +394,8 @@ export function FavoritesController(app: Hono<AppEnv>, deps: FavoritesController
     let contentHash: string | null = null;
     let storageKey: string | null = null;
     let stored = 0;
-    let url = `/v1/users/@me/favorites/${id}`;
+    // The random part makes the link unguessable, since images load without an Authorization header.
+    let url = `${mediaBase}/${id}/${randomBytes(24).toString('hex')}`;
 
     if (contentTypeHeader.includes('multipart/form-data')) {
       const formData = await ctx.req.formData();
@@ -480,7 +510,9 @@ export function FavoritesController(app: Hono<AppEnv>, deps: FavoritesController
 
     if (body.source?.type === 'attachment' && body.source.attachment_id) {
       const att = db.sqlite
-        .query('SELECT id, channel_id, filename, content_type, sha256, size, width, height FROM attachments WHERE id = ?')
+        .query(
+          "SELECT id, channel_id, filename, content_type, sha256, size, width, height FROM attachments WHERE id = ? AND status = 'attached'",
+        )
         .get(body.source.attachment_id) as {
         id: string;
         channel_id: string;
@@ -491,14 +523,16 @@ export function FavoritesController(app: Hono<AppEnv>, deps: FavoritesController
         width: number | null;
         height: number | null;
       } | null;
-      if (att) {
+      if (!att || !canReadChannelHistory(db, att.channel_id, user.id)) {
+        throw new NotFoundError({ message: 'Attachment not found' });
+      } else {
         name = name ?? att.filename;
         contentType = contentType ?? att.content_type;
         contentHash = att.sha256;
         size = att.size;
         width = width ?? att.width;
         height = height ?? att.height;
-        url = url ?? `/media/files/${att.channel_id}/${att.id}/${encodeURIComponent(att.filename)}`;
+        url = attachmentService.formatAttachmentUrl(att).url;
       }
     }
 

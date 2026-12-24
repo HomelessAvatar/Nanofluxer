@@ -6,6 +6,13 @@ import { APIErrorCodes } from '../core/Constants';
 import { BadRequestError, ForbiddenError, NotFoundError } from '../core/Errors';
 import type { SnowflakeGenerator } from '../core/Snowflake';
 import type { AppDatabase } from '../db/Database';
+import {
+  canReadChannelHistory,
+  type MessageRow,
+  type MessageService,
+  resolveChannelAccess,
+  type SerializedMessage,
+} from '../message/MessageService';
 import type { EventBus } from '../runtime/EventBus';
 
 export const RelationshipTypes = {
@@ -26,10 +33,19 @@ export interface RelationshipResponse {
 }
 
 export interface SavedMessageResponse {
+  id: string;
   channel_id: string;
   message_id: string;
-  saved_at: string;
-  message?: Record<string, unknown>;
+  status: 'available' | 'missing_permissions';
+  message: SerializedMessage | null;
+}
+
+export interface ListMentionsOptions {
+  limit?: number;
+  before?: string;
+  guildId?: string;
+  everyone?: boolean;
+  roles?: boolean;
 }
 
 export interface SocialServiceDeps {
@@ -38,6 +54,7 @@ export interface SocialServiceDeps {
   authService: AuthService;
   snowflakes: SnowflakeGenerator;
   bus?: EventBus;
+  messageService: MessageService;
 }
 
 /** Manages friends/blocking relationships, pinned DMs, saved messages, mentions, and account helpers. */
@@ -46,6 +63,7 @@ export class SocialService {
   private readonly authService: AuthService;
   private readonly snowflakes: SnowflakeGenerator;
   private readonly bus?: EventBus;
+  private readonly messageService: MessageService;
   private readonly harvests = new Map<string, { id: string; user_id: string; status: string; created_at: string }>();
   private readonly latestHarvestByUser = new Map<string, string>();
 
@@ -54,6 +72,7 @@ export class SocialService {
     this.authService = deps.authService;
     this.snowflakes = deps.snowflakes;
     this.bus = deps.bus;
+    this.messageService = deps.messageService;
   }
 
   private getPartialUser(userId: string): UserPartialResponse | null {
@@ -467,6 +486,7 @@ export class SocialService {
     if (!ch) {
       throw new NotFoundError({ message: 'DM channel not found' });
     }
+    resolveChannelAccess(this.db, channelId, userId);
     this.db.sqlite
       .query(
         `INSERT INTO pinned_dms (user_id, channel_id, pinned_at)
@@ -490,60 +510,70 @@ export class SocialService {
     });
   }
 
-  listSavedMessages(userId: string): SavedMessageResponse[] {
+  listSavedMessages(userId: string, options: { limit?: number; before?: string } = {}): SavedMessageResponse[] {
+    const conditions = ['sm.user_id = ?'];
+    const params: Array<string | number> = [userId];
+    if (options.before) {
+      conditions.push('(LENGTH(sm.message_id) < LENGTH(?) OR (LENGTH(sm.message_id) = LENGTH(?) AND sm.message_id < ?))');
+      params.push(options.before, options.before, options.before);
+    }
+    params.push(Math.min(Math.max(1, options.limit ?? 100), 100));
     const rows = this.db.sqlite
       .query(
-        `SELECT sm.channel_id, sm.message_id, sm.saved_at, m.content, m.author_id, m.created_at
-         FROM saved_messages sm
-         LEFT JOIN messages m ON m.id = sm.message_id
-         WHERE sm.user_id = ?
-         ORDER BY sm.saved_at DESC`,
+        `SELECT m.* FROM saved_messages sm
+         JOIN messages m ON m.id = sm.message_id
+         WHERE ${conditions.join(' AND ')}
+         ORDER BY LENGTH(m.id) DESC, m.id DESC
+         LIMIT ?`,
       )
-      .all(userId) as Array<{
-      channel_id: string;
-      message_id: string;
-      saved_at: string;
-      content: string | null;
-      author_id: string | null;
-      created_at: string | null;
-    }>;
-
-    return rows.map((row) => ({
-      channel_id: row.channel_id,
-      message_id: row.message_id,
-      saved_at: row.saved_at,
-      ...(row.content !== null
-        ? {
-            message: {
-              id: row.message_id,
-              channel_id: row.channel_id,
-              content: row.content,
-              author: row.author_id ? this.getPartialUser(row.author_id) : null,
-              timestamp: row.created_at,
-            },
-          }
-        : {}),
-    }));
+      .all(...params) as MessageRow[];
+    const canRead = this.channelReader(userId);
+    const readable = rows.filter((row) => canRead(row.channel_id));
+    const messages = new Map(this.messageService.serializeRows(readable, userId).map((msg) => [msg.id, msg]));
+    return rows.map((row) => {
+      const message = messages.get(row.id) ?? null;
+      return {
+        id: row.id,
+        channel_id: row.channel_id,
+        message_id: row.id,
+        status: message ? 'available' : 'missing_permissions',
+        message,
+      };
+    });
   }
 
-  saveMessage(userId: string, channelId: string, messageId: string): SavedMessageResponse {
+  /** Returns a history access check that remembers its answer per channel. */
+  private channelReader(userId: string): (channelId: string) => boolean {
+    const cache = new Map<string, boolean>();
+    return (channelId) => {
+      let allowed = cache.get(channelId);
+      if (allowed === undefined) {
+        allowed = canReadChannelHistory(this.db, channelId, userId);
+        cache.set(channelId, allowed);
+      }
+      return allowed;
+    };
+  }
+
+  saveMessage(userId: string, channelId: string, messageId: string): void {
     const msg = this.db.sqlite
-      .query('SELECT id, channel_id FROM messages WHERE id = ? AND channel_id = ?')
-      .get(messageId, channelId) as { id: string; channel_id: string } | null;
-    if (!msg) {
+      .query('SELECT id FROM messages WHERE id = ? AND channel_id = ?')
+      .get(messageId, channelId) as { id: string } | null;
+    if (!msg || !canReadChannelHistory(this.db, channelId, userId)) {
       throw new NotFoundError({ message: 'Message not found' });
     }
-    const nowIso = new Date().toISOString();
-    this.db.sqlite
-      .query(
-        `INSERT INTO saved_messages (user_id, message_id, channel_id, saved_at)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT(user_id, message_id) DO NOTHING`,
-      )
-      .run(userId, messageId, channelId, nowIso);
-    const saved = { channel_id: channelId, message_id: messageId, saved_at: nowIso };
-    this.bus?.emit('SAVED_MESSAGE_CREATE', { user_id: userId, ...saved });
-    return saved;
+    const savedAt = new Date().toISOString();
+    const inserted = this.db.sqlite
+      .query('INSERT OR IGNORE INTO saved_messages (user_id, message_id, channel_id, saved_at) VALUES (?, ?, ?, ?)')
+      .run(userId, messageId, channelId, savedAt);
+    if (inserted.changes > 0) {
+      this.bus?.emit('SAVED_MESSAGE_CREATE', {
+        user_id: userId,
+        channel_id: channelId,
+        message_id: messageId,
+        saved_at: savedAt,
+      });
+    }
   }
 
   unsaveMessage(userId: string, messageId: string): void {
@@ -553,31 +583,47 @@ export class SocialService {
     this.bus?.emit('SAVED_MESSAGE_DELETE', { user_id: userId, message_id: messageId });
   }
 
-  listMentions(userId: string, limit = 25): Array<Record<string, unknown>> {
-    const safeLimit = Math.min(Math.max(1, limit), 100);
+  listMentions(userId: string, options: ListMentionsOptions = {}): SerializedMessage[] {
+    const limit = Math.min(Math.max(1, options.limit ?? 25), 100);
+    const matches = ['EXISTS (SELECT 1 FROM json_each(m.mentions_json) WHERE value = ?)'];
+    const params: string[] = [userId];
+    if (options.everyone !== false) {
+      matches.push('m.mention_everyone = 1');
+    }
+    if (options.roles !== false) {
+      matches.push(
+        `EXISTS (SELECT 1 FROM json_each(m.mention_roles_json) je
+                 JOIN member_roles mr ON mr.role_id = je.value AND mr.user_id = ?)`,
+      );
+      params.push(userId);
+    }
+    const conditions = [`(${matches.join(' OR ')})`, 'm.author_id IS NOT ?'];
+    params.push(userId);
+    if (options.guildId) {
+      conditions.push('m.guild_id = ?');
+      params.push(options.guildId);
+    }
+    if (options.before) {
+      conditions.push('(LENGTH(m.id) < LENGTH(?) OR (LENGTH(m.id) = LENGTH(?) AND m.id < ?))');
+      params.push(options.before, options.before, options.before);
+    }
     const rows = this.db.sqlite
       .query(
-        `SELECT m.id, m.channel_id, m.author_id, m.content, m.created_at
-         FROM messages m
-         WHERE m.content LIKE ?
-         ORDER BY m.id DESC
-         LIMIT ?`,
+        `SELECT m.* FROM messages m
+         WHERE (m.guild_id IN (SELECT guild_id FROM guild_members WHERE user_id = ?)
+                OR m.channel_id IN (SELECT channel_id FROM dm_recipients WHERE user_id = ?))
+           AND ${conditions.join(' AND ')}
+         ORDER BY LENGTH(m.id) DESC, m.id DESC
+         LIMIT 1000`,
       )
-      .all(`%<@${userId}>%`, safeLimit) as Array<{
-      id: string;
-      channel_id: string;
-      author_id: string;
-      content: string;
-      created_at: string;
-    }>;
-
-    return rows.map((row) => ({
-      id: row.id,
-      channel_id: row.channel_id,
-      content: row.content,
-      timestamp: row.created_at,
-      author: this.getPartialUser(row.author_id),
-    }));
+      .all(userId, userId, ...params) as MessageRow[];
+    const canRead = this.channelReader(userId);
+    const visible: MessageRow[] = [];
+    for (const row of rows) {
+      if (canRead(row.channel_id)) visible.push(row);
+      if (visible.length === limit) break;
+    }
+    return this.messageService.serializeRows(visible, userId);
   }
 
   checkUsernameAvailability(username: string): boolean {
@@ -608,32 +654,11 @@ export class SocialService {
     return suggestions;
   }
 
-  bulkDeleteMyMessages(
+  async bulkDeleteMyMessages(
     userId: string,
     scope: { channelId?: string; guildId?: string },
-  ): { deleted_count: number } {
-    return this.db.writeTransaction(() => {
-      if (scope.channelId) {
-        const res = this.db.sqlite
-          .query('DELETE FROM messages WHERE author_id = ? AND channel_id = ?')
-          .run(userId, scope.channelId);
-        return { deleted_count: res.changes };
-      }
-      if (scope.guildId) {
-        const res = this.db.sqlite
-          .query(
-            `DELETE FROM messages
-             WHERE author_id = ?
-               AND channel_id IN (SELECT id FROM channels WHERE guild_id = ?)`,
-          )
-          .run(userId, scope.guildId);
-        return { deleted_count: res.changes };
-      }
-      const res = this.db.sqlite
-        .query('DELETE FROM messages WHERE author_id = ?')
-        .run(userId);
-      return { deleted_count: res.changes };
-    });
+  ): Promise<{ deleted_count: number }> {
+    return { deleted_count: await this.messageService.deleteOwnMessages(userId, scope) };
   }
 
   disableOrDeleteAccount(userId: string, action: 'disable' | 'delete'): void {
@@ -645,7 +670,7 @@ export class SocialService {
 
       if (action === 'disable') {
         this.db.sqlite
-          .query('UPDATE users SET disabled = 1, updated_at = ? WHERE id = ?')
+          .query('UPDATE users SET disabled = 1, self_disabled = 1, updated_at = ? WHERE id = ?')
           .run(nowIso, userId);
       } else {
         this.db.sqlite

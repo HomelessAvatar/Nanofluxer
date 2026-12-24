@@ -121,7 +121,7 @@ describe('Social, Guild Extensions & Ecosystem Modules', () => {
         headers: { Authorization: alice.token, 'Content-Type': 'application/json' },
         body: JSON.stringify({ channel_id: dm.id, message_id: msg.id }),
       });
-      expect(saveRes.status).toBe(200);
+      expect(saveRes.status).toBe(204);
 
       const savedList = await app.request('/v1/users/@me/saved-messages', {
         headers: { Authorization: alice.token },
@@ -239,7 +239,7 @@ describe('Social, Guild Extensions & Ecosystem Modules', () => {
       });
       expect(appRes.status).toBe(201);
       const oauthApp = (await appRes.json()) as { id: string };
-      expect((await app.request(`/v1/oauth2/applications/${oauthApp.id}/bot/reset-token`, { method: 'POST', headers: { Authorization: owner.token } })).status).toBe(200);
+      expect((await app.request(`/v1/oauth2/applications/${oauthApp.id}/bot/reset-token`, { method: 'POST', headers: { Authorization: owner.token } })).status).toBe(400);
 
       // Memes & Entrance Sounds & GIFs & Unfurl
       const memeRes = await app.request('/v1/users/@me/memes', {

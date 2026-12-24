@@ -1270,6 +1270,77 @@ export class GuildService {
     return this.listRoles(userId, guildId);
   }
 
+  /** Returns how many members hold each role, excluding `@everyone`; roles without members map to 0. */
+  getRoleMemberCounts(userId: string, guildId: string): Record<string, number> {
+    this.assertGuildMember(guildId, userId);
+    assertPermission(this.db, guildId, null, userId, PermissionBits.MANAGE_ROLES);
+    const rows = this.db.sqlite
+      .query(
+        `SELECT r.id, COUNT(gm.user_id) AS member_count
+         FROM roles r
+         LEFT JOIN member_roles mr ON mr.role_id = r.id AND mr.guild_id = r.guild_id
+         LEFT JOIN guild_members gm ON gm.guild_id = mr.guild_id AND gm.user_id = mr.user_id
+         WHERE r.guild_id = ? AND r.id != ?
+         GROUP BY r.id`,
+      )
+      .all(guildId, guildId) as Array<{ id: string; member_count: number }>;
+    return Object.fromEntries(rows.map((row) => [row.id, row.member_count]));
+  }
+
+  /** Sets the member-list display order of hoisted roles without touching the permission hierarchy. */
+  updateRoleHoistPositions(
+    userId: string,
+    guildId: string,
+    positions: Array<{ id: string; hoist_position: number }>,
+  ): void {
+    const guild = this.assertGuildMember(guildId, userId);
+    assertPermission(this.db, guildId, null, userId, PermissionBits.MANAGE_ROLES);
+    const isOwner = guild.owner_id === userId;
+    const actorTop = isOwner ? Number.MAX_SAFE_INTEGER : this.getHighestRolePosition(guildId, userId);
+
+    const changedIds = this.db.writeTransaction(() => {
+      const changed: string[] = [];
+      for (const item of positions) {
+        const role = this.db.sqlite
+          .query('SELECT * FROM roles WHERE id = ? AND guild_id = ?')
+          .get(item.id, guildId) as RoleRow | null;
+        if (!role || role.id === guildId) {
+          throw new NotFoundError({ code: APIErrorCodes.UNKNOWN_ROLE, message: 'Unknown role' });
+        }
+        if (role.hoist_position === item.hoist_position) continue;
+        if (!isOwner && role.position >= actorTop) {
+          throw new MissingPermissionsError('Cannot reorder roles at or above your highest role');
+        }
+        this.db.sqlite.query('UPDATE roles SET hoist_position = ? WHERE id = ?').run(item.hoist_position, role.id);
+        changed.push(role.id);
+      }
+      return changed;
+    });
+    this.emitRolesUpdated(guildId, changedIds);
+  }
+
+  /** Clears every custom hoist position so hoisted roles fall back to hierarchy order. */
+  resetRoleHoistPositions(userId: string, guildId: string): void {
+    this.assertGuildMember(guildId, userId);
+    assertPermission(this.db, guildId, null, userId, PermissionBits.MANAGE_ROLES);
+    const changed = this.db.sqlite
+      .query('SELECT id FROM roles WHERE guild_id = ? AND hoist_position IS NOT NULL')
+      .all(guildId) as Array<{ id: string }>;
+    this.db.sqlite.query('UPDATE roles SET hoist_position = NULL WHERE guild_id = ?').run(guildId);
+    this.emitRolesUpdated(guildId, changed.map((role) => role.id));
+  }
+
+  private emitRolesUpdated(guildId: string, roleIds: string[]): void {
+    if (roleIds.length === 0) return;
+    const roles = roleIds.map((id) =>
+      this.serializeRole(this.db.sqlite.query('SELECT * FROM roles WHERE id = ?').get(id) as RoleRow),
+    );
+    for (const role of roles) {
+      this.bus?.emit('GUILD_ROLE_UPDATE', { guild_id: guildId, role });
+    }
+    this.bus?.emit('GUILD_ROLE_UPDATE_BULK', { guild_id: guildId, roles });
+  }
+
   deleteRole(userId: string, guildId: string, roleId: string, auditLogReason?: string | null): void {
     const guild = this.assertGuildMember(guildId, userId);
     assertPermission(this.db, guildId, null, userId, PermissionBits.MANAGE_ROLES);
@@ -1719,6 +1790,144 @@ export class GuildService {
     }
     const invite = this.getValidInviteOrThrow(code);
     return this.serializeInvite(invite, false);
+  }
+
+  /** Records that a non-member opened a guild from discovery or an invite. */
+  startGuildVisit(userId: string, guildId: string, source: 'discovery' | 'invite'): Record<string, unknown> {
+    if (this.db.sqlite.query('SELECT 1 FROM guild_members WHERE guild_id = ? AND user_id = ?').get(guildId, userId)) {
+      return { guild_id: guildId, member: true, visit: null };
+    }
+    if (this.db.sqlite.query('SELECT 1 FROM guild_bans WHERE guild_id = ? AND user_id = ?').get(guildId, userId)) {
+      throw new ForbiddenError({
+        code: APIErrorCodes.USER_BANNED_FROM_GUILD,
+        message: 'You are banned from this guild',
+      });
+    }
+    const nowIso = new Date().toISOString();
+    this.db.sqlite
+      .query(
+        `INSERT INTO user_guild_visits (user_id, guild_id, source_json, started_at, opened_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(user_id, guild_id) DO UPDATE SET
+           source_json = excluded.source_json, opened_at = excluded.opened_at`,
+      )
+      .run(userId, guildId, JSON.stringify(source), nowIso, nowIso);
+    const visit = this.db.sqlite
+      .query('SELECT started_at, opened_at FROM user_guild_visits WHERE user_id = ? AND guild_id = ?')
+      .get(userId, guildId) as { started_at: string; opened_at: string };
+    return { guild_id: guildId, member: false, visit: { guild_id: guildId, source, ...visit } };
+  }
+
+  visitInvite(userId: string, code: string): Record<string, unknown> {
+    const hasInviteRow = Boolean(this.db.sqlite.query('SELECT 1 FROM invites WHERE code = ?').get(code));
+    const vanity = hasInviteRow ? null : this.resolveVanityInvite(code);
+    const guildId = vanity ? vanity.guild.id : this.getValidInviteOrThrow(code).guild_id;
+    if (!guildId) {
+      throw new BadRequestError({ code: APIErrorCodes.INVALID_REQUEST, message: 'Unsupported invite type' });
+    }
+    return this.startGuildVisit(userId, guildId, 'invite');
+  }
+
+  /** Hands the guild to another human member. */
+  transferOwnership(userId: string, guildId: string, newOwnerId: string): Record<string, unknown> {
+    const guild = this.assertGuildMember(guildId, userId);
+    if (guild.owner_id !== userId) {
+      throw new ForbiddenError({ message: 'Only the guild owner can transfer ownership' });
+    }
+    const target = this.db.sqlite
+      .query(
+        `SELECT u.is_bot, u.disabled FROM guild_members gm JOIN users u ON u.id = gm.user_id
+         WHERE gm.guild_id = ? AND gm.user_id = ?`,
+      )
+      .get(guildId, newOwnerId) as { is_bot: number; disabled: number } | null;
+    if (!target) throw new NotFoundError({ code: APIErrorCodes.UNKNOWN_MEMBER, message: 'Unknown member' });
+    if (target.is_bot || target.disabled || newOwnerId === userId) {
+      throw new BadRequestError({ code: APIErrorCodes.BAD_REQUEST, message: 'This member cannot own the guild' });
+    }
+    this.db.sqlite.query('UPDATE guilds SET owner_id = ? WHERE id = ?').run(newOwnerId, guildId);
+    return this.emitGuildUpdate(guildId, userId);
+  }
+
+  /** Broadcasts the current public guild state and returns it for `viewerUserId`. */
+  emitGuildUpdate(guildId: string, viewerUserId: string): Record<string, unknown> {
+    const payload = this.serializeGuild(this.getGuildOrThrow(guildId), viewerUserId, { includeDetails: true });
+    this.bus?.emit('GUILD_UPDATE', { id: guildId, ...payload });
+    return payload;
+  }
+
+  /** Lists threads of a channel that `userId` may view, filtered by name and archive state. */
+  searchThreads(
+    userId: string,
+    channelId: string,
+    options: { name?: string; archived?: boolean; limit: number; offset: number; ascending?: boolean },
+  ): Record<string, unknown> {
+    const parent = this.getChannelOrThrow(channelId);
+    if (!parent.guild_id || !THREAD_PARENT_CHANNEL_TYPES.has(parent.type)) {
+      throw new BadRequestError({ code: APIErrorCodes.INVALID_CHANNEL_TYPE });
+    }
+    this.assertGuildMember(parent.guild_id, userId);
+    assertPermission(this.db, parent.guild_id, parent.id, userId, PermissionBits.VIEW_CHANNEL);
+    const direction = options.ascending ? 'ASC' : 'DESC';
+    const needle = options.name?.trim().toLocaleLowerCase() ?? '';
+    const matching = (
+      this.db.sqlite
+        .query(`SELECT * FROM channels WHERE parent_id = ? ORDER BY LENGTH(id) ${direction}, id ${direction}`)
+        .all(channelId) as ChannelRow[]
+    ).filter(
+      (row) =>
+        THREAD_CHANNEL_TYPES.has(row.type) &&
+        (row.name ?? '').toLocaleLowerCase().includes(needle) &&
+        (options.archived === undefined || this.serializeThreadMetadata(row).archived === options.archived) &&
+        canViewThread(this.buildThreadActorContext(row, userId)) === null,
+    );
+    const page = matching.slice(options.offset, options.offset + options.limit);
+    const members = page
+      .map(
+        (row) =>
+          this.db.sqlite
+            .query('SELECT * FROM thread_members WHERE thread_id = ? AND user_id = ?')
+            .get(row.id, userId) as ThreadMemberRow | null,
+      )
+      .filter((row): row is ThreadMemberRow => row !== null)
+      .map((row) => this.serializeThreadMember(row));
+    return {
+      threads: page.map((row) => this.serializeChannel(row, userId)),
+      members,
+      has_more: options.offset + page.length < matching.length,
+      total_results: matching.length,
+    };
+  }
+
+  /** Adds the user to a guild listed in discovery and returns whether they were already a member. */
+  joinDiscoverableGuild(userId: string, guildId: string): { alreadyMember: boolean } {
+    const user = this.getUserOrThrow(userId);
+    const joined = this.db.writeTransaction(() => {
+      const listed = this.db.sqlite
+        .query('SELECT 1 FROM guild_discovery WHERE guild_id = ? AND listed = 1')
+        .get(guildId);
+      if (!listed) throw new NotFoundError({ message: 'Discoverable guild not found' });
+      if (this.db.sqlite.query('SELECT 1 FROM guild_bans WHERE guild_id = ? AND user_id = ?').get(guildId, userId)) {
+        throw new ForbiddenError({
+          code: APIErrorCodes.USER_BANNED_FROM_GUILD,
+          message: 'You are banned from this guild',
+        });
+      }
+      const inserted = this.db.sqlite
+        .query('INSERT OR IGNORE INTO guild_members (guild_id, user_id, joined_at) VALUES (?, ?, ?)')
+        .run(guildId, userId, new Date().toISOString());
+      this.db.sqlite.query('DELETE FROM user_guild_visits WHERE user_id = ? AND guild_id = ?').run(userId, guildId);
+      if (inserted.changes === 0) return null;
+      return this.db.sqlite
+        .query('SELECT * FROM guild_members WHERE guild_id = ? AND user_id = ?')
+        .get(guildId, userId) as GuildMemberRow;
+    });
+    if (joined) {
+      this.bus?.emit('GUILD_MEMBER_ADD', {
+        guild_id: guildId,
+        ...this.serializeMember(guildId, joined, user),
+      } as { guild_id: string; user: Record<string, unknown>; [key: string]: unknown });
+    }
+    return { alreadyMember: joined === null };
   }
 
   acceptInvite(userId: string, code: string): Record<string, unknown> {
@@ -3411,8 +3620,30 @@ export class GuildService {
       required_role_ids?: string[];
     }>,
   ): Array<Record<string, unknown>> {
-    this.assertGuildMember(guildId, userId);
+    const ownerId = this.assertGuildMember(guildId, userId).owner_id;
     assertPermission(this.db, guildId, null, userId, PermissionBits.MANAGE_ROLES);
+
+    // Listing a role lets every member claim it, so the actor must be able to assign it directly.
+    const alreadyListed = new Set(
+      this.getSelfAssignableRoleSections(guildId).flatMap((sec) =>
+        Array.isArray(sec.roles) ? (sec.roles as Array<{ role_id?: string }>).map((r) => r.role_id) : [],
+      ),
+    );
+    const actorTop = ownerId === userId ? Number.MAX_SAFE_INTEGER : this.getHighestRolePosition(guildId, userId);
+    const roleById = new Map(
+      (this.db.sqlite.query('SELECT * FROM roles WHERE guild_id = ?').all(guildId) as RoleRow[]).map((r) => [r.id, r]),
+    );
+    for (const sec of sections) {
+      for (const { role_id: roleId } of sec.roles) {
+        const role = roleById.get(roleId);
+        if (!role || role.id === guildId) {
+          throw new NotFoundError({ code: APIErrorCodes.UNKNOWN_ROLE, message: 'Unknown role' });
+        }
+        if (role.position >= actorTop && !alreadyListed.has(roleId)) {
+          throw new MissingPermissionsError('Cannot offer a role equal to or higher than your highest role');
+        }
+      }
+    }
 
     const normalized = sections.map((sec) => ({
       id: sec.id?.trim() || this.snowflakes.generateString(),
@@ -3449,7 +3680,10 @@ export class GuildService {
     const matchingSection = sections.find((sec) =>
       Array.isArray(sec.roles) && sec.roles.some((r) => r.role_id === roleId),
     );
-    if (!matchingSection) {
+    const roleExists =
+      roleId !== guildId &&
+      this.db.sqlite.query('SELECT 1 FROM roles WHERE id = ? AND guild_id = ?').get(roleId, guildId) !== null;
+    if (!matchingSection || !roleExists) {
       throw new ForbiddenError({
         code: APIErrorCodes.MISSING_PERMISSIONS,
         message: 'Role is not self-assignable in this guild',

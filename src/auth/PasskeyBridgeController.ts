@@ -5,15 +5,14 @@ import type { Hono } from 'hono';
 import { z } from 'zod';
 import { type AppEnv, requireAuth } from './AuthMiddleware';
 import type { AuthService } from './AuthService';
+import { getSignInUser, WebAuthnAssertionResponseSchema } from './MfaController';
 import type { MfaService } from './MfaService';
 import type { AppConfig } from '../config/Config';
 import { APIErrorCodes } from '../core/Constants';
 import { BadRequestError, ForbiddenError, NotFoundError, ValidationError } from '../core/Errors';
-import type { AppDatabase } from '../db/Database';
 import type { EphemeralStore } from '../runtime/EphemeralStore';
 
 export interface PasskeyBridgeControllerDeps {
-  db: AppDatabase;
   store: EphemeralStore;
   mfaService: MfaService;
   authService: AuthService;
@@ -29,8 +28,7 @@ interface PasskeyBridgeState {
   userId: string | null;
   resolvedUserId: string | null;
   nonceHash: string;
-  challenge: string;
-  optionsIssued: boolean;
+  challenge: string | null;
   status: 'pending' | 'completed' | 'cancelled';
   completionCode: string | null;
 }
@@ -48,7 +46,7 @@ const StartSudoBridgeSchema = z.object({
 });
 
 const CompleteBridgeSchema = z.object({
-  response: z.record(z.unknown()),
+  response: WebAuthnAssertionResponseSchema,
 });
 
 const RedeemBridgeSchema = z.object({
@@ -97,10 +95,11 @@ const BRIDGE_TTL_MS = 5 * 60 * 1000;
 
 /** Registers passkey-bridge cross-device/desktop WebAuthn ceremony endpoints. */
 export function PasskeyBridgeController(app: Hono<AppEnv>, deps: PasskeyBridgeControllerDeps): void {
-  const { db, store, mfaService, authService, config } = deps;
+  const { store, mfaService, authService, config } = deps;
   const publicBase = config.server.publicUrl.replace(/\/+$/, '');
 
   app.post('/auth/passkey-bridge', async (ctx) => {
+    authService.assertLocalSignInAllowed();
     const body = await parseJson(ctx.req.text(), StartLoginBridgeSchema);
     let ticketUserId: string | null = null;
     if (body.ticket) {
@@ -118,8 +117,7 @@ export function PasskeyBridgeController(app: Hono<AppEnv>, deps: PasskeyBridgeCo
       userId: ticketUserId,
       resolvedUserId: null,
       nonceHash: body.nonce_hash,
-      challenge: randomBytes(32).toString('base64url'),
-      optionsIssued: false,
+      challenge: null,
       status: 'pending',
       completionCode: null,
     };
@@ -144,8 +142,7 @@ export function PasskeyBridgeController(app: Hono<AppEnv>, deps: PasskeyBridgeCo
       userId: user.id,
       resolvedUserId: null,
       nonceHash: body.nonce_hash,
-      challenge: randomBytes(32).toString('base64url'),
-      optionsIssued: false,
+      challenge: null,
       status: 'pending',
       completionCode: null,
     };
@@ -160,13 +157,11 @@ export function PasskeyBridgeController(app: Hono<AppEnv>, deps: PasskeyBridgeCo
   app.post('/auth/passkey-bridge/:ceremony_id/options', (ctx) => {
     const ceremonyId = ctx.req.param('ceremony_id');
     const state = store.getFlowState<PasskeyBridgeState>(`passkey_bridge:${ceremonyId}`);
-    if (!state || state.status === 'cancelled') {
+    if (!state || state.status !== 'pending') {
       throw new NotFoundError({ message: 'Passkey bridge ceremony not found' });
     }
-    const rpId = ctx.req.query('rp_id') || undefined;
     const options = mfaService.getWebAuthnAuthenticationOptions({
       userId: state.userId ?? undefined,
-      rpId,
       ticket: state.ticket ?? undefined,
     });
     store.putFlowState(
@@ -174,7 +169,6 @@ export function PasskeyBridgeController(app: Hono<AppEnv>, deps: PasskeyBridgeCo
       {
         ...state,
         challenge: options.challenge,
-        optionsIssued: true,
       },
       BRIDGE_TTL_MS,
     );
@@ -195,45 +189,20 @@ export function PasskeyBridgeController(app: Hono<AppEnv>, deps: PasskeyBridgeCo
     }
 
     const body = await parseJson(ctx.req.text(), CompleteBridgeSchema);
-    const credentialId =
-      typeof body.response.id === 'string'
-        ? body.response.id
-        : typeof body.response.rawId === 'string'
-          ? body.response.rawId
-          : '';
-    if (!credentialId) {
-      throw ValidationError.fromPath('response', APIErrorCodes.INVALID_FORM_BODY, 'WebAuthn credential ID is required');
-    }
-
-    let resolvedUserId: string;
-    if (state.optionsIssued) {
-      const verified = mfaService.verifyWebAuthnAuthentication({
-        challenge: state.challenge,
-        credentialId,
-        expectedUserId: state.userId ?? undefined,
-        expectedTicket: state.ticket ?? undefined,
+    if (!state.challenge) {
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_REQUEST,
+        message: 'Request authentication options before completing the ceremony',
       });
-      resolvedUserId = verified.userId;
-    } else {
-      const row = db.sqlite
-        .query('SELECT user_id FROM user_webauthn_credentials WHERE credential_id = ? OR id = ? LIMIT 1')
-        .get(credentialId, credentialId) as { user_id: string } | null;
-      if (!row) {
-        throw new BadRequestError({
-          code: APIErrorCodes.INVALID_FORM_BODY,
-          message: 'Unknown WebAuthn credential',
-        });
-      }
-      if (state.userId && row.user_id !== state.userId) {
-        throw new BadRequestError({
-          code: APIErrorCodes.INVALID_FORM_BODY,
-          message: 'Credential does not belong to this account',
-        });
-      }
-      resolvedUserId = row.user_id;
     }
+    const { userId: resolvedUserId } = mfaService.verifyWebAuthnAuthentication({
+      challenge: state.challenge,
+      response: body.response,
+      expectedUserId: state.userId ?? undefined,
+      expectedTicket: state.ticket ?? undefined,
+    });
 
-    const completionCode = randomBytes(24).toString('hex');
+    const completionCode = randomBytes(32).toString('base64url');
     store.putFlowState(
       `passkey_bridge:${ceremonyId}`,
       {
@@ -262,7 +231,7 @@ export function PasskeyBridgeController(app: Hono<AppEnv>, deps: PasskeyBridgeCo
       { ...state, status: 'cancelled' },
       BRIDGE_TTL_MS,
     );
-    return ctx.body(null, 204);
+    return ctx.json({ return_url: null, completion_code: null });
   });
 
   app.post('/auth/passkey-bridge/:ceremony_id/redeem', async (ctx) => {
@@ -299,11 +268,7 @@ export function PasskeyBridgeController(app: Hono<AppEnv>, deps: PasskeyBridgeCo
       }
     }
 
-    const user = authService.getUserById(state.resolvedUserId);
-    if (!user) {
-      throw new NotFoundError({ message: 'User not found' });
-    }
-
+    const user = getSignInUser(authService, state.resolvedUserId);
     const sessionRes = authService.createSessionForUser(user, {
       userAgent: ctx.req.header('user-agent')?.trim() || null,
     });
@@ -347,11 +312,9 @@ export function PasskeyBridgeController(app: Hono<AppEnv>, deps: PasskeyBridgeCo
     }
 
     store.deleteFlowState(`passkey_bridge:${ceremonyId}`);
-    const sudoToken = `nfsudo_${randomBytes(24).toString('hex')}`;
-    store.putFlowState(`sudo_token:${sudoToken}`, { userId: user.id }, BRIDGE_TTL_MS);
     return ctx.json({
       status: 'completed',
-      sudo_token: sudoToken,
+      sudo_token: mfaService.issueSudoToken(user.id),
     });
   });
 }

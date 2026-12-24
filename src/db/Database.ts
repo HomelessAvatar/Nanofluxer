@@ -9,6 +9,7 @@ import userSettingsSql from './migrations/0003_user_settings.sql' with { type: '
 import userGuildSettingsAndNotesSql from './migrations/0004_user_guild_settings_and_notes.sql' with { type: 'text' };
 import socialAndExtensionsSql from './migrations/0005_social_and_extensions.sql' with { type: 'text' };
 import upstreamParitySql from './migrations/0006_upstream_parity.sql' with { type: 'text' };
+import accountAndWebhookStateSql from './migrations/0007_account_and_webhook_state.sql' with { type: 'text' };
 
 export interface MigrationDefinition {
   version: string;
@@ -69,6 +70,11 @@ const DEFAULT_MIGRATIONS: ReadonlyArray<MigrationDefinition> = [
     version: '0006',
     name: '0006_upstream_parity.sql',
     sql: upstreamParitySql,
+  },
+  {
+    version: '0007',
+    name: '0007_account_and_webhook_state.sql',
+    sql: accountAndWebhookStateSql,
   },
 ];
 

@@ -3,12 +3,18 @@
 import { createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import type { AppConfig } from '../config/Config';
 import { APIErrorCodes } from '../core/Constants';
-import { BadRequestError, NotFoundError } from '../core/Errors';
+import { BadRequestError, ForbiddenError, NotFoundError, RateLimitError, ValidationError } from '../core/Errors';
 import type { SnowflakeGenerator } from '../core/Snowflake';
 import type { AppDatabase } from '../db/Database';
 import type { EmailDriver } from '../email/EmailDriver';
 import type { EphemeralStore } from '../runtime/EphemeralStore';
 import type { UserRecord } from './AuthService';
+import {
+  verifyWebAuthnAssertion,
+  verifyWebAuthnRegistration,
+  WebAuthnVerificationError,
+  type WebAuthnRelyingParty,
+} from './WebAuthnVerifier';
 
 const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 const TOTP_STEP_SECONDS = 30;
@@ -16,6 +22,32 @@ const TOTP_DIGITS = 6;
 const TOTP_WINDOW = 1;
 const BACKUP_CODE_COUNT = 8;
 const SUDO_CODE_TTL_MS = 5 * 60 * 1000;
+const WEBAUTHN_CHALLENGE_TTL_MS = 5 * 60 * 1000;
+const MAX_WEBAUTHN_CREDENTIALS = 10;
+const MFA_ATTEMPT_LIMIT = 10;
+const MFA_ATTEMPT_WINDOW_MS = 10 * 60 * 1000;
+
+/** Browser `PublicKeyCredential` JSON for `navigator.credentials.get()`. */
+export interface WebAuthnAssertionInput {
+  id: string;
+  response: { clientDataJSON: string; authenticatorData: string; signature: string };
+}
+
+/** Browser `PublicKeyCredential` JSON for `navigator.credentials.create()`. */
+export interface WebAuthnAttestationInput {
+  id: string;
+  response: { clientDataJSON: string; attestationObject: string };
+}
+
+/** Proof fields accepted by endpoints that need a fresh identity check. */
+export interface SudoProof {
+  password?: string;
+  mfa_method?: 'totp' | 'webauthn' | 'email_code';
+  mfa_code?: string;
+  email_code?: string;
+  webauthn_response?: WebAuthnAssertionInput;
+  webauthn_challenge?: string;
+}
 
 export interface BackupCodeEntry {
   code: string;
@@ -26,6 +58,7 @@ export interface UserMfaRow {
   user_id: string;
   totp_secret: string | null;
   totp_enabled: number;
+  webauthn_enabled: number;
   backup_codes_json: string;
   updated_at: string;
 }
@@ -44,6 +77,8 @@ export interface PublicWebAuthnCredential {
   name: string;
   credential_id: string;
   created_at: string;
+  last_used_at: string | null;
+  rp_id: string;
 }
 
 export interface AuthorizedIpEntry {
@@ -202,11 +237,32 @@ export class MfaService {
       CREATE INDEX IF NOT EXISTS idx_user_webauthn_credentials_user_id
         ON user_webauthn_credentials(user_id);
     `);
+    this.ensureColumn('user_mfa', 'webauthn_enabled', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('user_webauthn_credentials', 'sign_count', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('user_webauthn_credentials', 'last_used_at', 'TEXT');
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const columns = this.db.sqlite.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!columns.some((c) => c.name === column)) {
+      this.db.sqlite.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
+  }
+
+  /** Counts a guess at a short code or password; throws once the per-account budget is spent. */
+  private consumeAttempt(userId: string): void {
+    const bucket = this.store.consumeRateLimit(`mfa_attempt:${userId}`, MFA_ATTEMPT_LIMIT, MFA_ATTEMPT_WINDOW_MS);
+    if (!bucket.allowed) {
+      throw new RateLimitError({
+        retryAfterSeconds: bucket.retryAfterSeconds,
+        message: 'Too many verification attempts',
+      });
+    }
   }
 
   private getMfaRow(userId: string): UserMfaRow | null {
     return this.db.sqlite
-      .query('SELECT user_id, totp_secret, totp_enabled, backup_codes_json, updated_at FROM user_mfa WHERE user_id = ?')
+      .query('SELECT user_id, totp_secret, totp_enabled, webauthn_enabled, backup_codes_json, updated_at FROM user_mfa WHERE user_id = ?')
       .get(userId) as UserMfaRow | null;
   }
 
@@ -248,6 +304,32 @@ export class MfaService {
     }
   }
 
+  private relyingParty(): WebAuthnRelyingParty {
+    const rpId = this.resolveRpId();
+    const configured = new Set(
+      [this.config?.server.publicUrl, ...(this.config?.server.corsOrigins ?? [])].flatMap((value) => {
+        try {
+          return value ? [new URL(value).origin] : [];
+        } catch {
+          return [];
+        }
+      }),
+    );
+    return {
+      rpId,
+      isAllowedOrigin: (origin) => {
+        if (configured.has(origin)) return true;
+        // Browsers only release credentials to the RP ID host or its subdomains.
+        try {
+          const url = new URL(origin);
+          return url.protocol === 'https:' && (url.hostname === rpId || url.hostname.endsWith(`.${rpId}`));
+        } catch {
+          return false;
+        }
+      },
+    };
+  }
+
   /** Initiates TOTP setup (returns secret + otpauth_uri) or verifies a code to enable TOTP and generate backup codes. */
   enableTotp(
     user: UserRecord,
@@ -255,6 +337,12 @@ export class MfaService {
   ): { secret: string; otpauth_uri: string } | { backup_codes: BackupCodeEntry[] } {
     const now = new Date().toISOString();
     const existing = this.getMfaRow(user.id);
+    if (existing?.totp_enabled) {
+      throw new BadRequestError({
+        code: APIErrorCodes.BAD_REQUEST,
+        message: 'TOTP is already enabled; disable it before enrolling a new authenticator',
+      });
+    }
 
     if (!input.code) {
       const secret = input.secret ? input.secret.trim().toUpperCase() : base32Encode(randomBytes(20));
@@ -327,6 +415,7 @@ export class MfaService {
       });
     }
 
+    this.consumeAttempt(userId);
     const normalized = code.trim();
     const totpValid = verifyTotpCode(existing.totp_secret, normalized);
     let updatedBackupCodesJson = existing.backup_codes_json;
@@ -409,6 +498,7 @@ export class MfaService {
 
   /** Verifies and consumes a single backup code. */
   verifyBackupCode(userId: string, code: string): { verified: true } {
+    this.consumeAttempt(userId);
     const existing = this.getMfaRow(userId);
     const codes = this.parseBackupCodes(existing?.backup_codes_json);
     const normalized = code.trim().toUpperCase();
@@ -436,16 +526,20 @@ export class MfaService {
   listWebAuthnCredentials(userId: string): PublicWebAuthnCredential[] {
     return this.db.sqlite
       .query(
-        'SELECT id, name, credential_id, created_at FROM user_webauthn_credentials WHERE user_id = ? ORDER BY created_at ASC',
+        `SELECT id, name, credential_id, created_at, last_used_at, ? AS rp_id
+         FROM user_webauthn_credentials WHERE user_id = ? ORDER BY created_at ASC`,
       )
-      .all(userId) as PublicWebAuthnCredential[];
+      .all(this.resolveRpId(), userId) as PublicWebAuthnCredential[];
   }
 
   /** Builds WebAuthn registration options for adding a new security key or passkey. */
   getWebAuthnRegistrationOptions(user: UserRecord) {
     const existing = this.listWebAuthnCredentials(user.id);
+    this.assertCredentialCapacity(existing.length);
+    const challenge = randomBytes(32).toString('base64url');
+    this.store.putFlowState(`webauthn_register:${challenge}`, { userId: user.id }, WEBAUTHN_CHALLENGE_TTL_MS);
     return {
-      challenge: randomBytes(32).toString('base64url'),
+      challenge,
       rp: {
         name: 'Fluxer',
         id: this.resolveRpId(),
@@ -456,11 +550,17 @@ export class MfaService {
         displayName: user.global_name ?? user.username,
       },
       pubKeyCredParams: [
+        { type: 'public-key', alg: -8 },
         { type: 'public-key', alg: -7 },
         { type: 'public-key', alg: -257 },
       ],
       timeout: 60000,
       attestation: 'none',
+      authenticatorSelection: {
+        residentKey: 'preferred',
+        requireResidentKey: false,
+        userVerification: 'preferred',
+      },
       excludeCredentials: existing.map((cred) => ({
         id: cred.credential_id,
         type: 'public-key',
@@ -468,58 +568,99 @@ export class MfaService {
     };
   }
 
-  /** Registers a new WebAuthn credential for the user. */
+  private assertCredentialCapacity(count: number): void {
+    if (count >= MAX_WEBAUTHN_CREDENTIALS) {
+      throw new BadRequestError({
+        code: 'WEBAUTHN_CREDENTIAL_LIMIT_REACHED',
+        message: `Accounts are limited to ${MAX_WEBAUTHN_CREDENTIALS} passkeys`,
+      });
+    }
+  }
+
+  /** Verifies a registration ceremony and stores the resulting credential. */
   createWebAuthnCredential(
     userId: string,
-    input: { name: string; credential_id: string; public_key: string },
-  ): PublicWebAuthnCredential {
-    const id = this.snowflakes.generateString();
-    const createdAt = new Date().toISOString();
+    input: { name: string; challenge: string; response: WebAuthnAttestationInput },
+  ): void {
+    const challengeKey = `webauthn_register:${input.challenge}`;
+    const state = this.store.getFlowState<{ userId: string }>(challengeKey);
+    this.store.deleteFlowState(challengeKey);
+    if (!state || state.userId !== userId) {
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_TOKEN,
+        message: 'Invalid or expired WebAuthn challenge',
+      });
+    }
+    this.assertCredentialCapacity(this.listWebAuthnCredentials(userId).length);
+
+    const verified = this.runWebAuthn(() =>
+      verifyWebAuthnRegistration({
+        relyingParty: this.relyingParty(),
+        challenge: input.challenge,
+        credentialId: input.response.id,
+        clientDataJSON: input.response.response.clientDataJSON,
+        attestationObject: input.response.response.attestationObject,
+      }),
+    );
 
     this.db.writeTransaction(() => {
+      const taken = this.db.sqlite
+        .query('SELECT 1 FROM user_webauthn_credentials WHERE credential_id = ?')
+        .get(verified.credentialId);
+      if (taken) {
+        throw new BadRequestError({
+          code: 'INVALID_WEBAUTHN_CREDENTIAL',
+          message: 'WebAuthn credential is already registered',
+        });
+      }
       this.db.sqlite
         .query(
-          `INSERT INTO user_webauthn_credentials (id, user_id, name, credential_id, public_key, created_at)
-           VALUES (?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO user_webauthn_credentials (id, user_id, name, credential_id, public_key, sign_count, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run(id, userId, input.name.trim(), input.credential_id, input.public_key, createdAt);
+        .run(
+          this.snowflakes.generateString(),
+          userId,
+          input.name.trim(),
+          verified.credentialId,
+          verified.publicKey,
+          verified.signCount,
+          new Date().toISOString(),
+        );
     });
+  }
 
-    return {
-      id,
-      name: input.name.trim(),
-      credential_id: input.credential_id,
-      created_at: createdAt,
-    };
+  private runWebAuthn<T>(action: () => T): T {
+    try {
+      return action();
+    } catch (error) {
+      if (error instanceof WebAuthnVerificationError) {
+        throw new BadRequestError({ code: 'INVALID_WEBAUTHN_CREDENTIAL', message: error.message });
+      }
+      throw error;
+    }
   }
 
   /** Renames a WebAuthn credential owned by the user. */
-  updateWebAuthnCredential(userId: string, id: string, name: string): PublicWebAuthnCredential {
-    const trimmed = name.trim();
-    const updated = this.db.writeTransaction(() => {
-      const result = this.db.sqlite
-        .query('UPDATE user_webauthn_credentials SET name = ? WHERE id = ? AND user_id = ?')
-        .run(trimmed, id, userId);
-      if (result.changes === 0) {
-        return null;
-      }
-      return this.db.sqlite
-        .query('SELECT id, name, credential_id, created_at FROM user_webauthn_credentials WHERE id = ? AND user_id = ?')
-        .get(id, userId) as PublicWebAuthnCredential | null;
-    });
-
-    if (!updated) {
+  updateWebAuthnCredential(userId: string, id: string, name: string): void {
+    const result = this.db.sqlite
+      .query('UPDATE user_webauthn_credentials SET name = ? WHERE user_id = ? AND (id = ? OR credential_id = ?)')
+      .run(name.trim(), userId, id, id);
+    if (result.changes === 0) {
       throw new NotFoundError({ message: 'WebAuthn credential not found' });
     }
-    return updated;
   }
 
   /** Deletes a WebAuthn credential owned by the user. */
   deleteWebAuthnCredential(userId: string, id: string): void {
     const changes = this.db.writeTransaction(() => {
-      return this.db.sqlite
-        .query('DELETE FROM user_webauthn_credentials WHERE id = ? AND user_id = ?')
-        .run(id, userId).changes;
+      const deleted = this.db.sqlite
+        .query('DELETE FROM user_webauthn_credentials WHERE user_id = ? AND (id = ? OR credential_id = ?)')
+        .run(userId, id, id).changes;
+      if (this.listWebAuthnCredentials(userId).length === 0) {
+        this.setWebAuthnEnabledFlag(userId, false);
+      }
+      return deleted;
     });
 
     if (changes === 0) {
@@ -527,40 +668,96 @@ export class MfaService {
     }
   }
 
-  /** Issues WebAuthn two-factor assertion options or verifies a submitted credential ID. */
-  handleWebAuthnTwoFactor(
-    userId: string,
-    input: { credential_id?: string; id?: string },
-  ): { verified: true; credential_id: string } | { challenge: string; rpId: string; allowCredentials: Array<{ id: string; type: 'public-key' }> } {
-    if (input.credential_id || input.id) {
-      const row = (input.id
-        ? this.db.sqlite
-            .query('SELECT credential_id FROM user_webauthn_credentials WHERE id = ? AND user_id = ?')
-            .get(input.id, userId)
-        : this.db.sqlite
-            .query('SELECT credential_id FROM user_webauthn_credentials WHERE credential_id = ? AND user_id = ?')
-            .get(input.credential_id!, userId)) as { credential_id: string } | null;
+  /** Without any remaining second factor the backup codes are dropped as well. */
+  private setWebAuthnEnabledFlag(userId: string, enabled: boolean): void {
+    this.db.sqlite
+      .query(
+        `UPDATE user_mfa
+         SET webauthn_enabled = ?,
+             backup_codes_json = CASE WHEN ? = 0 AND totp_enabled = 0 THEN '[]' ELSE backup_codes_json END,
+             updated_at = ?
+         WHERE user_id = ?`,
+      )
+      .run(enabled ? 1 : 0, enabled ? 1 : 0, new Date().toISOString(), userId);
+  }
 
-      if (!row) {
-        throw new NotFoundError({ message: 'WebAuthn credential not found' });
-      }
-      return { verified: true, credential_id: row.credential_id };
+  /** Turns passkeys on or off as a second factor at password login; returns fresh backup codes when it creates them. */
+  setWebAuthnTwoFactor(userId: string, enabled: boolean): BackupCodeEntry[] | null {
+    if (!enabled) {
+      this.setWebAuthnEnabledFlag(userId, false);
+      return null;
+    }
+    if (this.listWebAuthnCredentials(userId).length === 0) {
+      throw new BadRequestError({ code: 'NO_PASSKEYS_REGISTERED', message: 'No passkeys are registered' });
+    }
+    const hasCodes = this.getBackupCodes(userId).backup_codes.some((entry) => !entry.consumed);
+    const created = hasCodes ? null : this.regenerateBackupCodes(userId).backup_codes;
+    this.setWebAuthnEnabledFlag(userId, true);
+    return created;
+  }
+
+  /**
+   * Requires a fresh identity proof (password, TOTP/backup code, passkey, or emailed code).
+   * Returns a reusable sudo token for proofs other than a password.
+   */
+  async requireSudo(user: UserRecord, proof: SudoProof, sudoToken?: string | null): Promise<string | null> {
+    if (sudoToken && this.store.getFlowState<{ userId: string }>(`sudo_token:${sudoToken}`)?.userId === user.id) {
+      return sudoToken;
+    }
+    const methods = this.getSudoMfaMethods(user);
+    if (!methods.password && !methods.has_mfa && !methods.email_code) {
+      return null;
     }
 
-    const credentials = this.listWebAuthnCredentials(userId);
-    return {
-      challenge: randomBytes(32).toString('base64url'),
-      rpId: this.resolveRpId(),
-      allowCredentials: credentials.map((c) => ({ id: c.credential_id, type: 'public-key' as const })),
-    };
+    if (proof.mfa_method === 'webauthn' && proof.webauthn_response && proof.webauthn_challenge) {
+      this.verifyWebAuthnAuthentication({
+        challenge: proof.webauthn_challenge,
+        response: proof.webauthn_response,
+        expectedUserId: user.id,
+      });
+      return this.issueSudoToken(user.id);
+    }
+    if (proof.mfa_method === 'totp' && proof.mfa_code) {
+      this.verifyTotpOrBackupForUser(user.id, proof.mfa_code);
+      return this.issueSudoToken(user.id);
+    }
+    const emailCode = proof.mfa_method === 'email_code' ? (proof.email_code ?? proof.mfa_code) : undefined;
+    if (emailCode) {
+      await this.handleSudoEmailCode(user, emailCode);
+      return this.issueSudoToken(user.id);
+    }
+    if (proof.password && user.password_hash) {
+      this.consumeAttempt(user.id);
+      if (!(await Bun.password.verify(proof.password, user.password_hash))) {
+        throw ValidationError.fromPath('password', APIErrorCodes.INVALID_FORM_BODY, 'Current password is incorrect');
+      }
+      return null;
+    }
+
+    const { has_mfa: hasMfa, ...available } = methods;
+    throw new ForbiddenError({
+      code: 'SUDO_MODE_REQUIRED',
+      message: 'This action needs a fresh identity check',
+      data: { has_mfa: hasMfa, methods: { ...available, sso_reauth: false } },
+    });
+  }
+
+  issueSudoToken(userId: string): string {
+    const token = `nfsudo_${randomBytes(24).toString('hex')}`;
+    this.store.putFlowState(`sudo_token:${token}`, { userId }, SUDO_CODE_TTL_MS);
+    return token;
   }
 
   /** Issues a short-lived sudo email verification code or verifies a submitted code in EphemeralStore. */
   async handleSudoEmailCode(
     user: UserRecord,
     code?: string,
-  ): Promise<{ verified: true } | { sent: true; expires_in: number }> {
+  ): Promise<
+    | { verified: true }
+    | { sent: true; expires_in: number; ticket: string; code_expires_at: string; resend_available_at: string }
+  > {
     if (code !== undefined) {
+      this.consumeAttempt(user.id);
       const valid = this.store.verifySudoCode(user.id, code.trim());
       if (!valid) {
         throw new BadRequestError({
@@ -582,7 +779,14 @@ export class MfaService {
       });
     }
 
-    return { sent: true, expires_in: Math.floor(SUDO_CODE_TTL_MS / 1000) };
+    const now = Date.now();
+    return {
+      sent: true,
+      expires_in: Math.floor(SUDO_CODE_TTL_MS / 1000),
+      ticket: randomBytes(16).toString('base64url'),
+      code_expires_at: new Date(now + SUDO_CODE_TTL_MS).toISOString(),
+      resend_available_at: new Date(now + 30_000).toISOString(),
+    };
   }
 
   /** Returns distinct recent non-revoked session IP addresses for the user. */
@@ -603,14 +807,15 @@ export class MfaService {
   /** Verifies a TOTP code or unconsumed backup code for an active user (e.g. during MFA login). */
   verifyTotpOrBackupForUser(userId: string, code: string): void {
     const row = this.getMfaRow(userId);
-    if (!row || !row.totp_enabled || !row.totp_secret) {
+    if (!row || (!row.totp_enabled && !row.webauthn_enabled)) {
       throw new BadRequestError({
         code: APIErrorCodes.BAD_REQUEST,
-        message: 'TOTP is not enabled for this account',
+        message: 'Two-factor authentication is not enabled for this account',
       });
     }
+    this.consumeAttempt(userId);
     const normalized = code.trim();
-    if (verifyTotpCode(row.totp_secret, normalized)) {
+    if (row.totp_enabled && row.totp_secret && verifyTotpCode(row.totp_secret, normalized)) {
       return;
     }
     const codes = this.parseBackupCodes(row.backup_codes_json);
@@ -651,7 +856,7 @@ export class MfaService {
   }
 
   /** Generates WebAuthn authentication options for passwordless, MFA, or sudo flows. */
-  getWebAuthnAuthenticationOptions(options: { userId?: string; rpId?: string; ticket?: string } = {}) {
+  getWebAuthnAuthenticationOptions(options: { userId?: string; ticket?: string } = {}) {
     const challenge = randomBytes(32).toString('base64url');
     const allowCredentials = options.userId
       ? this.listWebAuthnCredentials(options.userId).map((c) => ({ id: c.credential_id, type: 'public-key' as const }))
@@ -660,59 +865,79 @@ export class MfaService {
     this.store.putFlowState(
       `webauthn_auth:${challenge}`,
       { userId: options.userId ?? null, ticket: options.ticket ?? null },
-      5 * 60 * 1000,
+      WEBAUTHN_CHALLENGE_TTL_MS,
     );
 
     return {
       challenge,
       timeout: 60000,
-      rpId: options.rpId?.trim() || this.resolveRpId(),
+      rpId: this.resolveRpId(),
       allowCredentials,
       userVerification: 'preferred' as const,
     };
   }
 
-  /** Verifies a WebAuthn assertion response + challenge and returns the owning user_id. */
+  /** Verifies a signed WebAuthn assertion for a one-use challenge and returns the owning user_id. */
   verifyWebAuthnAuthentication(args: {
     challenge: string;
-    credentialId: string;
+    response: WebAuthnAssertionInput;
     expectedUserId?: string;
     expectedTicket?: string;
   }): { userId: string; credentialId: string } {
-    const state = this.store.getFlowState<{ userId: string | null; ticket: string | null }>(
-      `webauthn_auth:${args.challenge}`,
-    );
+    const challengeKey = `webauthn_auth:${args.challenge}`;
+    const state = this.store.getFlowState<{ userId: string | null; ticket: string | null }>(challengeKey);
+    this.store.deleteFlowState(challengeKey);
     if (!state) {
       throw new BadRequestError({
         code: APIErrorCodes.INVALID_TOKEN,
         message: 'Invalid or expired WebAuthn challenge',
       });
     }
-    if (args.expectedTicket && state.ticket && state.ticket !== args.expectedTicket) {
+    if (state.ticket !== (args.expectedTicket ?? null)) {
       throw new BadRequestError({
         code: APIErrorCodes.INVALID_TOKEN,
         message: 'WebAuthn challenge does not match MFA ticket',
       });
     }
 
-    const row = (this.db.sqlite
-      .query('SELECT user_id, credential_id FROM user_webauthn_credentials WHERE credential_id = ? OR id = ? LIMIT 1')
-      .get(args.credentialId, args.credentialId) ?? null) as { user_id: string; credential_id: string } | null;
-
+    const row = this.db.sqlite
+      .query(
+        'SELECT user_id, credential_id, public_key, sign_count FROM user_webauthn_credentials WHERE credential_id = ?',
+      )
+      .get(args.response.id.replace(/=+$/, '')) as {
+      user_id: string;
+      credential_id: string;
+      public_key: string;
+      sign_count: number;
+    } | null;
     if (!row) {
       throw new BadRequestError({
         code: APIErrorCodes.INVALID_FORM_BODY,
         message: 'Unknown WebAuthn credential',
       });
     }
-    if (args.expectedUserId && row.user_id !== args.expectedUserId) {
+    const requiredUserId = args.expectedUserId ?? state.userId;
+    if (requiredUserId && row.user_id !== requiredUserId) {
       throw new BadRequestError({
         code: APIErrorCodes.INVALID_FORM_BODY,
         message: 'Credential does not belong to this account',
       });
     }
 
-    this.store.deleteFlowState(`webauthn_auth:${args.challenge}`);
+    const { signCount } = this.runWebAuthn(() =>
+      verifyWebAuthnAssertion({
+        relyingParty: this.relyingParty(),
+        challenge: args.challenge,
+        publicKey: row.public_key,
+        storedSignCount: row.sign_count,
+        clientDataJSON: args.response.response.clientDataJSON,
+        authenticatorData: args.response.response.authenticatorData,
+        signature: args.response.response.signature,
+      }),
+    );
+    this.db.sqlite
+      .query('UPDATE user_webauthn_credentials SET sign_count = ?, last_used_at = ? WHERE credential_id = ?')
+      .run(signCount, new Date().toISOString(), row.credential_id);
     return { userId: row.user_id, credentialId: row.credential_id };
   }
 

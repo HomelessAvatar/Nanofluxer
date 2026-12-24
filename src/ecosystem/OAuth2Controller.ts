@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { Context, Hono } from 'hono';
 import { z } from 'zod';
 import { type AppEnv, requireAuth } from '../auth/AuthMiddleware';
@@ -36,14 +36,76 @@ interface StoredOAuth2Code {
   code: string;
   clientId: string;
   userId: string;
-  redirectUri: string | null;
+  redirectUri: string;
+  redirectUriRequested: boolean;
   scopes: string[];
   codeChallenge: string | null;
-  codeChallengeMethod: string | null;
 }
 
-function sha256Hex(value: string): string {
+export function sha256Hex(value: string): string {
   return createHash('sha256').update(value).digest('hex');
+}
+
+/** Reads the registered redirect URIs of an application row. */
+export function parseRedirectUris(json: string | null | undefined): string[] {
+  try {
+    const parsed = JSON.parse(json || '[]') as unknown;
+    return Array.isArray(parsed) ? parsed.filter((uri): uri is string => typeof uri === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Accepts absolute http(s) redirect targets without a fragment or embedded credentials. */
+export function isValidRedirectUri(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return (
+      (url.protocol === 'https:' || url.protocol === 'http:') && !value.includes('#') && !url.username && !url.password
+    );
+  } catch {
+    return false;
+  }
+}
+
+function safeEqual(a: string, b: string): boolean {
+  const left = Buffer.from(a);
+  const right = Buffer.from(b);
+  return left.length === right.length && timingSafeEqual(left, right);
+}
+
+function isClientSecretValid(app: BotAppRow, secret: string | undefined): boolean {
+  return Boolean(app.client_secret_hash && secret && safeEqual(sha256Hex(secret), app.client_secret_hash));
+}
+
+/** Returns client credentials from the form body or the HTTP Basic header. */
+function readClientCredentials(ctx: Context<AppEnv>, params: Record<string, string>) {
+  let clientId: string | undefined = params.client_id;
+  let clientSecret: string | undefined = params.client_secret;
+  const authHeader = ctx.req.header('authorization');
+  if (authHeader?.startsWith('Basic ')) {
+    const decoded = Buffer.from(authHeader.slice(6), 'base64').toString('utf8');
+    const idx = decoded.indexOf(':');
+    if (idx >= 0) {
+      clientId = clientId || decoded.slice(0, idx);
+      clientSecret = clientSecret || decoded.slice(idx + 1);
+    }
+  }
+  return { clientId, clientSecret };
+}
+
+/** Picks the redirect target, which must match a registered URI exactly. */
+function resolveRedirectUri(app: BotAppRow, requested: string | undefined): string {
+  const registered = parseRedirectUris(app.redirect_uris_json);
+  if (requested !== undefined) {
+    if (registered.includes(requested)) return requested;
+  } else if (registered.length === 1) {
+    return registered[0]!;
+  }
+  throw new BadRequestError({
+    code: APIErrorCodes.INVALID_FORM_BODY,
+    message: 'redirect_uri is not registered for this application',
+  });
 }
 
 function parseScopes(raw?: string): string[] {
@@ -87,12 +149,7 @@ function extractBearerToken(authHeader?: string | null): string | null {
 }
 
 function serializeAppSummary(row: BotAppRow, authService: AuthService) {
-  let redirectUris: string[] = [];
-  try {
-    redirectUris = JSON.parse(row.redirect_uris_json || '[]') as string[];
-  } catch {
-    redirectUris = [];
-  }
+  const redirectUris = parseRedirectUris(row.redirect_uris_json);
   const ownerRow = authService.getUserById(row.owner_id);
   const botRow = row.bot_user_id ? authService.getUserById(row.bot_user_id) : null;
   return {
@@ -118,8 +175,8 @@ const ConsentBodySchema = z.object({
   guild_id: z.string().optional(),
   channel_id: z.string().optional(),
   permissions: z.union([z.string(), z.number()]).optional(),
-  code_challenge: z.string().optional(),
-  code_challenge_method: z.enum(['S256', 'plain']).optional(),
+  code_challenge: z.string().min(43).max(128).optional(),
+  code_challenge_method: z.literal('S256').optional(),
 });
 
 /** Registers OAuth2 provider consent, token exchange, introspection, userinfo, and authorization revocation endpoints. */
@@ -139,10 +196,12 @@ export function OAuth2Controller(app: Hono<AppEnv>, deps: OAuth2ControllerDeps):
     const clientId = ctx.req.query('client_id') ?? '';
     const appRow = db.sqlite.query('SELECT * FROM bot_applications WHERE id = ?').get(clientId) as BotAppRow | null;
     if (!appRow) throw new NotFoundError({ message: 'OAuth2 application not found' });
+    const requestedRedirect = ctx.req.query('redirect_uri');
+    if (requestedRedirect !== undefined) resolveRedirectUri(appRow, requestedRedirect);
     return ctx.json({
       application: serializeAppSummary(appRow, authService),
       scopes: parseScopes(ctx.req.query('scope')),
-      redirect_uri: ctx.req.query('redirect_uri') ?? null,
+      redirect_uri: requestedRedirect ?? null,
     });
   });
 
@@ -161,6 +220,7 @@ export function OAuth2Controller(app: Hono<AppEnv>, deps: OAuth2ControllerDeps):
     const appRow = db.sqlite.query('SELECT * FROM bot_applications WHERE id = ?').get(body.client_id) as BotAppRow | null;
     if (!appRow) throw new NotFoundError({ message: 'OAuth2 application not found' });
 
+    const redirectUri = resolveRedirectUri(appRow, body.redirect_uri);
     const scopes = parseScopes(body.scope);
     const existingAuth = db.sqlite
       .query('SELECT id FROM oauth2_authorizations WHERE user_id = ? AND application_id = ?')
@@ -181,23 +241,14 @@ export function OAuth2Controller(app: Hono<AppEnv>, deps: OAuth2ControllerDeps):
       code,
       clientId: body.client_id,
       userId: user.id,
-      redirectUri: body.redirect_uri ?? null,
+      redirectUri,
+      redirectUriRequested: body.redirect_uri !== undefined,
       scopes,
       codeChallenge: body.code_challenge ?? null,
-      codeChallengeMethod: body.code_challenge_method ?? null,
     };
     store.putFlowState(`oauth2_code:${code}`, storedCode, 5 * 60_000);
 
-    let redirectBase = body.redirect_uri;
-    if (!redirectBase) {
-      try {
-        const list = JSON.parse(appRow.redirect_uris_json || '[]') as string[];
-        redirectBase = list[0] ?? 'https://localhost/oauth2/callback';
-      } catch {
-        redirectBase = 'https://localhost/oauth2/callback';
-      }
-    }
-    const target = new URL(redirectBase);
+    const target = new URL(redirectUri);
     target.searchParams.set('code', code);
     if (body.state) target.searchParams.set('state', body.state);
 
@@ -207,22 +258,11 @@ export function OAuth2Controller(app: Hono<AppEnv>, deps: OAuth2ControllerDeps):
   app.post('/oauth2/token', async (ctx) => {
     const params = await parseFormOrJson(ctx);
     const grantType = params.grant_type;
-    let clientId = params.client_id;
-    let clientSecret = params.client_secret;
-
-    const authHeader = ctx.req.header('authorization');
-    if (authHeader && authHeader.startsWith('Basic ')) {
-      try {
-        const decoded = Buffer.from(authHeader.slice(6), 'base64').toString('utf8');
-        const idx = decoded.indexOf(':');
-        if (idx >= 0) {
-          clientId = clientId || decoded.slice(0, idx);
-          clientSecret = clientSecret || decoded.slice(idx + 1);
-        }
-      } catch {
-        // Ignore malformed basic auth header.
-      }
-    }
+    const { clientId, clientSecret } = readClientCredentials(ctx, params);
+    const invalidClient = () =>
+      new UnauthorizedError({ code: APIErrorCodes.UNAUTHORIZED, message: 'Invalid client credentials' });
+    const loadApp = (id: string) =>
+      db.sqlite.query('SELECT * FROM bot_applications WHERE id = ?').get(id) as BotAppRow | null;
 
     const issueTokens = (appId: string, userId: string | null, scopes: string[]) => {
       const accessToken = `nf_oat_${randomBytes(24).toString('hex')}`;
@@ -269,19 +309,25 @@ export function OAuth2Controller(app: Hono<AppEnv>, deps: OAuth2ControllerDeps):
       if (clientId && clientId !== stored.clientId) {
         throw new BadRequestError({ code: APIErrorCodes.INVALID_FORM_BODY, message: 'Client ID mismatch' });
       }
-      if (stored.redirectUri && params.redirect_uri && params.redirect_uri !== stored.redirectUri) {
+      if (
+        (stored.redirectUriRequested || params.redirect_uri !== undefined) &&
+        params.redirect_uri !== stored.redirectUri
+      ) {
         throw new BadRequestError({ code: APIErrorCodes.INVALID_FORM_BODY, message: 'Redirect URI mismatch' });
+      }
+      const appRow = loadApp(stored.clientId);
+      if (!appRow) throw invalidClient();
+      // A public client may omit the secret, but only when PKCE binds the code to it.
+      if (clientSecret ? !isClientSecretValid(appRow, clientSecret) : !stored.codeChallenge) {
+        throw invalidClient();
       }
       if (stored.codeChallenge) {
         const verifier = params.code_verifier;
         if (!verifier) {
           throw new BadRequestError({ code: APIErrorCodes.INVALID_FORM_BODY, message: 'PKCE code_verifier required' });
         }
-        const expected =
-          stored.codeChallengeMethod === 'plain'
-            ? verifier
-            : createHash('sha256').update(verifier).digest('base64url');
-        if (expected !== stored.codeChallenge) {
+        const expected = createHash('sha256').update(verifier).digest('base64url');
+        if (!safeEqual(expected, stored.codeChallenge)) {
           throw new BadRequestError({ code: APIErrorCodes.INVALID_FORM_BODY, message: 'Invalid PKCE code_verifier' });
         }
       }
@@ -312,6 +358,14 @@ export function OAuth2Controller(app: Hono<AppEnv>, deps: OAuth2ControllerDeps):
       if (!row || row.revoked_at !== null || Date.parse(row.expires_at) <= Date.now()) {
         throw new BadRequestError({ code: APIErrorCodes.INVALID_TOKEN, message: 'Invalid or expired refresh token' });
       }
+      const appRow = loadApp(row.application_id);
+      if (
+        !appRow ||
+        clientId !== row.application_id ||
+        (clientSecret !== undefined && !isClientSecretValid(appRow, clientSecret))
+      ) {
+        throw invalidClient();
+      }
       db.sqlite.query("UPDATE oauth2_tokens SET revoked_at = datetime('now') WHERE token_hash = ?").run(hash);
       const scopes = JSON.parse(row.scopes_json || '["identify"]') as string[];
       return ctx.json(issueTokens(row.application_id, row.user_id, scopes));
@@ -321,13 +375,8 @@ export function OAuth2Controller(app: Hono<AppEnv>, deps: OAuth2ControllerDeps):
       if (!clientId) {
         throw new BadRequestError({ code: APIErrorCodes.INVALID_FORM_BODY, message: 'client_id is required' });
       }
-      const appRow = db.sqlite.query('SELECT * FROM bot_applications WHERE id = ?').get(clientId) as BotAppRow | null;
-      if (!appRow) {
-        throw new NotFoundError({ message: 'Application not found' });
-      }
-      if (appRow.client_secret_hash && (!clientSecret || sha256Hex(clientSecret) !== appRow.client_secret_hash)) {
-        throw new UnauthorizedError({ code: APIErrorCodes.UNAUTHORIZED, message: 'Invalid client credentials' });
-      }
+      const appRow = loadApp(clientId);
+      if (!appRow || !isClientSecretValid(appRow, clientSecret)) throw invalidClient();
       return ctx.json(issueTokens(appRow.id, appRow.bot_user_id ?? appRow.owner_id, parseScopes(params.scope)));
     }
 
@@ -337,14 +386,28 @@ export function OAuth2Controller(app: Hono<AppEnv>, deps: OAuth2ControllerDeps):
     });
   });
 
+  /** Credentials are optional here, but wrong ones are rejected and valid ones limit the call to that application. */
+  const verifyOptionalClient = (ctx: Context<AppEnv>, params: Record<string, string>): string | null => {
+    const { clientId, clientSecret } = readClientCredentials(ctx, params);
+    if (!clientId) return null;
+    const appRow = db.sqlite.query('SELECT * FROM bot_applications WHERE id = ?').get(clientId) as BotAppRow | null;
+    if (!appRow || (clientSecret !== undefined && !isClientSecretValid(appRow, clientSecret))) {
+      throw new UnauthorizedError({ code: APIErrorCodes.UNAUTHORIZED, message: 'Invalid client credentials' });
+    }
+    return appRow.id;
+  };
+
   app.post('/oauth2/token/revoke', async (ctx) => {
     const params = await parseFormOrJson(ctx);
     if (!params.token) {
       throw new BadRequestError({ code: APIErrorCodes.INVALID_FORM_BODY, message: 'Token is required' });
     }
+    const allowedAppId = verifyOptionalClient(ctx, params);
     db.sqlite
-      .query("UPDATE oauth2_tokens SET revoked_at = datetime('now') WHERE token_hash = ?")
-      .run(sha256Hex(params.token));
+      .query(
+        "UPDATE oauth2_tokens SET revoked_at = datetime('now') WHERE token_hash = ? AND application_id = COALESCE(?, application_id)",
+      )
+      .run(sha256Hex(params.token), allowedAppId);
     return ctx.json({ revoked: true });
   });
 
@@ -366,7 +429,13 @@ export function OAuth2Controller(app: Hono<AppEnv>, deps: OAuth2ControllerDeps):
       created_at: string;
     } | null;
 
-    if (!row || row.revoked_at !== null || Date.parse(row.expires_at) <= Date.now()) {
+    const allowedAppId = verifyOptionalClient(ctx, params);
+    if (
+      !row ||
+      row.revoked_at !== null ||
+      Date.parse(row.expires_at) <= Date.now() ||
+      (allowedAppId !== null && allowedAppId !== row.application_id)
+    ) {
       return ctx.json({ active: false });
     }
     const scopes = JSON.parse(row.scopes_json || '[]') as string[];

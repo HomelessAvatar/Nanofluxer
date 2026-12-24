@@ -14,7 +14,7 @@ import { AttachmentService } from '../media/AttachmentService';
 import { EphemeralStore } from '../runtime/EphemeralStore';
 import { LocalStorageDriver } from '../storage/LocalStorageDriver';
 
-export const NANOFLUXER_VERSION = '0.4.1';
+export const NANOFLUXER_VERSION = '0.4.2';
 
 export interface CliIo {
   cwd?: string;
@@ -390,7 +390,7 @@ async function handleCtl(args: string[], flags: Map<string, string | boolean>, i
         } else {
           const val = action === 'disable' ? 1 : 0;
           db.writeTransaction(() => {
-            db.sqlite.query("UPDATE users SET disabled = ?, updated_at = datetime('now') WHERE id = ?").run(val, user.id);
+            db.sqlite.query("UPDATE users SET disabled = ?, self_disabled = 0, updated_at = datetime('now') WHERE id = ?").run(val, user.id);
             if (val === 1) {
               db.sqlite
                 .query("UPDATE sessions SET revoked_at = datetime('now') WHERE user_id = ? AND revoked_at IS NULL")

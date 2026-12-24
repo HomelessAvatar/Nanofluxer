@@ -1141,7 +1141,14 @@ describe('Local Auth & /users/@me', () => {
       body: JSON.stringify({ ticket: emailTicket, code: newCode }),
     });
     expect(verifyNew.status).toBe(200);
-    expect(((await verifyNew.json()) as { email: string }).email).toBe('flow_new@example.com');
+    const { email_token } = (await verifyNew.json()) as { email_token: string };
+    const applyNew = await app.request('/v1/users/@me/email-change/apply', {
+      method: 'POST',
+      headers: { Authorization: token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email_token }),
+    });
+    expect(applyNew.status).toBe(200);
+    expect(((await applyNew.json()) as { email: string }).email).toBe('flow_new@example.com');
 
     // 2. Bounced email change flow: bounced/request-new -> bounced/resend-new -> bounced/verify-new
     const bouncedReq = await app.request('/v1/users/@me/email-change/bounced/request-new', {
@@ -1197,7 +1204,8 @@ describe('Local Auth & /users/@me', () => {
       headers: { Authorization: token, 'Content-Type': 'application/json' },
       body: JSON.stringify({ ticket: pwTicket, new_password: 'updated-password-456' }),
     });
-    expect(completePw.status).toBe(204);
+    expect(completePw.status).toBe(200);
+    expect(((await completePw.json()) as { token: string }).token).toBe(token);
 
     // Verify login works with new password and fails with old password
     const loginNew = await app.request('/v1/auth/login', {

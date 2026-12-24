@@ -1,24 +1,37 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { randomBytes } from 'node:crypto';
-import type { Hono } from 'hono';
+import { resolveTxt } from 'node:dns/promises';
+import type { Context, Hono } from 'hono';
 import { z } from 'zod';
 import { type AppEnv, requireAuth } from '../auth/AuthMiddleware';
-import { APIErrorCodes } from '../core/Constants';
+import { enforceSudo, SudoProofSchema } from '../auth/MfaController';
+import type { MfaService } from '../auth/MfaService';
+import { APIErrorCodes, PermissionBits } from '../core/Constants';
 import { BadRequestError, ForbiddenError, NotFoundError, ValidationError } from '../core/Errors';
 import type { SnowflakeGenerator } from '../core/Snowflake';
 import type { AppDatabase } from '../db/Database';
 import type { GuildRow, GuildService } from '../guild/GuildService';
+import type { AttachmentService } from '../media/AttachmentService';
+import { resolveChannelAccess } from '../message/MessageService';
+import { hasPermission } from '../permissions/Permissions';
 import type { EphemeralStore } from '../runtime/EphemeralStore';
 import type { EventBus } from '../runtime/EventBus';
+import { isValidRedirectUri, parseRedirectUris, sha256Hex } from './OAuth2Controller';
 
 export interface EcosystemControllerDeps {
   db: AppDatabase;
   snowflakes: SnowflakeGenerator;
   bus?: EventBus;
   store?: EphemeralStore;
-  guildService?: GuildService;
+  guildService: GuildService;
+  attachmentService: AttachmentService;
+  mfaService: MfaService;
+  /** DNS TXT lookup, replaceable in tests. */
+  resolveTxt?: (hostname: string) => Promise<string[][]>;
 }
+
+const DOMAIN_RE = /^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
 
 const DISCOVERY_CATEGORIES = [
   { id: 1, name: 'Gaming', is_primary: true },
@@ -63,7 +76,8 @@ async function parseJson<T extends z.ZodTypeAny>(
 
 /** Registers instance badges, guild discovery, GIFs, unfurl, OAuth2 apps, memes, connections, and entrance sounds. */
 export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemControllerDeps): void {
-  const { db, snowflakes, bus, guildService } = deps;
+  const { db, snowflakes, bus, store, guildService, attachmentService, mfaService } = deps;
+  const lookupTxt = deps.resolveTxt ?? resolveTxt;
   const pendingConnections = new Map<
     string,
     {
@@ -132,34 +146,18 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
   app.post('/discovery/guilds/:guild_id/join', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
     const guildId = ctx.req.param('guild_id');
-    const row = db.sqlite
-      .query('SELECT guild_id FROM guild_discovery WHERE guild_id = ? AND listed = 1')
-      .get(guildId) as { guild_id: string } | null;
-    if (!row) throw new NotFoundError({ message: 'Discoverable guild not found' });
-    db.sqlite
-      .query(
-        `INSERT INTO guild_members (guild_id, user_id)
-         VALUES (?, ?)
-         ON CONFLICT(guild_id, user_id) DO NOTHING`,
-      )
-      .run(guildId, user.id);
-    return ctx.json(db.sqlite.query('SELECT * FROM guilds WHERE id = ?').get(guildId));
+    guildService.joinDiscoverableGuild(user.id, guildId);
+    return ctx.body(null, 204);
   });
 
   app.post('/discovery/guilds/:guild_id/visit', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
     const guildId = ctx.req.param('guild_id');
-    const guild = db.sqlite.query('SELECT id FROM guilds WHERE id = ?').get(guildId) as { id: string } | null;
-    if (!guild) throw new NotFoundError({ message: 'Guild not found' });
-    const nowIso = new Date().toISOString();
-    db.sqlite
-      .query(
-        `INSERT INTO user_guild_visits (user_id, guild_id, started_at, opened_at)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT(user_id, guild_id) DO UPDATE SET opened_at = excluded.opened_at`,
-      )
-      .run(user.id, guildId, nowIso, nowIso);
-    return ctx.json({ guild_id: guildId, visited: true });
+    const guild = db.sqlite
+      .query('SELECT 1 FROM guild_discovery WHERE guild_id = ? AND listed = 1')
+      .get(guildId);
+    if (!guild) throw new NotFoundError({ message: 'Discoverable guild not found' });
+    return ctx.json(guildService.startGuildVisit(user.id, guildId, 'discovery'));
   });
 
   app.get('/users/@me/guild-visits', requireAuth, (ctx) => {
@@ -178,9 +176,7 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
         guild_id: row.guild_id,
         started_at: row.started_at,
         opened_at: row.opened_at,
-        guild: guildService
-          ? guildService.serializeGuild(row, user.id, { includeDetails: false })
-          : { id: row.id, name: row.name, icon: row.icon_hash, owner_id: row.owner_id },
+        guild: guildService.serializeGuild(row, user.id, { includeDetails: false }),
       })),
     );
   });
@@ -195,35 +191,9 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
   app.post('/users/@me/guild-visits/:guild_id/join', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
     const guildId = ctx.req.param('guild_id');
-    const guild = db.sqlite.query('SELECT * FROM guilds WHERE id = ?').get(guildId) as GuildRow | null;
-    if (!guild) throw new NotFoundError({ message: 'Guild not found' });
-
-    const discoverable = db.sqlite
-      .query('SELECT 1 FROM guild_discovery WHERE guild_id = ? AND listed = 1')
-      .get(guildId);
-    const visited = db.sqlite
-      .query('SELECT 1 FROM user_guild_visits WHERE user_id = ? AND guild_id = ?')
-      .get(user.id, guildId);
-    if (!discoverable && !visited) {
-      throw new ForbiddenError({ message: 'Guild is not open for visiting join' });
-    }
-
-    db.sqlite
-      .query(
-        `INSERT INTO guild_members (guild_id, user_id)
-         VALUES (?, ?)
-         ON CONFLICT(guild_id, user_id) DO NOTHING`,
-      )
-      .run(guildId, user.id);
-    db.sqlite.query('DELETE FROM user_guild_visits WHERE user_id = ? AND guild_id = ?').run(user.id, guildId);
-
-    if (guildService) {
-      return ctx.json({
-        ...guildService.serializeGuild(guild, user.id, { includeDetails: true }),
-        visiting: false,
-      });
-    }
-    return ctx.json(guild);
+    guildService.joinDiscoverableGuild(user.id, guildId);
+    const guild = db.sqlite.query('SELECT * FROM guilds WHERE id = ?').get(guildId) as GuildRow;
+    return ctx.json({ ...guildService.serializeGuild(guild, user.id, { includeDetails: true }), visiting: false });
   });
 
   app.get('/discovery/guilds/:guild_id/channels/:channel_id', (ctx) => {
@@ -486,10 +456,36 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
   });
 
   // --- OAuth2 Applications & Authorizations ---
+  const APPLICATION_COLUMNS =
+    'id, owner_id, bot_user_id, name, description, icon_hash AS icon, public_key, flags, intents, created_at, redirect_uris_json';
+  const serializeApplication = (row: Record<string, unknown>) => {
+    const { redirect_uris_json: redirectUris, ...rest } = row;
+    return {
+      ...rest,
+      redirect_uris: parseRedirectUris(redirectUris as string | null),
+      bot_public: true,
+      bot_require_code_grant: false,
+    };
+  };
+  const getOwnedApplication = (appId: string, userId: string) => {
+    const row = db.sqlite
+      .query(`SELECT ${APPLICATION_COLUMNS} FROM bot_applications WHERE id = ? AND owner_id = ?`)
+      .get(appId, userId) as Record<string, unknown> | null;
+    if (!row) throw new NotFoundError({ message: 'Application not found' });
+    return row;
+  };
+  const generateClientSecret = () => `sec_${randomBytes(32).toString('hex')}`;
+  const redirectUrisSchema = z
+    .array(z.string().max(2048).refine(isValidRedirectUri, 'Redirect URIs must be absolute http(s) URLs without a fragment'))
+    .max(10)
+    .nullable()
+    .optional();
   const listMyApplications = (userId: string) =>
-    db.sqlite
-      .query('SELECT id, owner_id, bot_user_id, name, description, icon_hash AS icon, public_key, flags, intents, created_at FROM bot_applications WHERE owner_id = ?')
-      .all(userId);
+    (
+      db.sqlite
+        .query(`SELECT ${APPLICATION_COLUMNS} FROM bot_applications WHERE owner_id = ?`)
+        .all(userId) as Array<Record<string, unknown>>
+    ).map(serializeApplication);
 
   app.get('/oauth2/applications', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
@@ -616,76 +612,95 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
 
   app.post('/oauth2/applications', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
-    const body = await parseBodySchema(ctx.req.text(), z.object({ name: z.string().trim().min(1).max(80), description: z.string().max(400).optional() }));
-    const id = snowflakes.generateString();
-    const publicKey = randomBytes(32).toString('hex');
-    db.sqlite
-      .query('INSERT INTO bot_applications (id, owner_id, name, description, public_key) VALUES (?, ?, ?, ?, ?)')
-      .run(id, user.id, body.name, body.description ?? null, publicKey);
-    return ctx.json(
-      { id, owner_id: user.id, bot_user_id: null, name: body.name, description: body.description ?? null, icon: null, public_key: publicKey, flags: 0, intents: 0 },
-      201,
+    const body = await parseBodySchema(
+      ctx.req.text(),
+      z.object({
+        name: z.string().trim().min(1).max(80),
+        description: z.string().max(400).nullable().optional(),
+        redirect_uris: redirectUrisSchema,
+      }),
     );
+    const id = snowflakes.generateString();
+    const clientSecret = generateClientSecret();
+    db.sqlite
+      .query(
+        `INSERT INTO bot_applications (id, owner_id, name, description, public_key, client_secret_hash, redirect_uris_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        user.id,
+        body.name,
+        body.description ?? null,
+        randomBytes(32).toString('hex'),
+        sha256Hex(clientSecret),
+        JSON.stringify(body.redirect_uris ?? []),
+      );
+    return ctx.json({ ...serializeApplication(getOwnedApplication(id, user.id)), client_secret: clientSecret }, 201);
   });
 
   app.get('/oauth2/applications/:application_id', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
-    const row = db.sqlite
-      .query('SELECT id, owner_id, bot_user_id, name, description, icon_hash AS icon, public_key, flags, intents FROM bot_applications WHERE id = ? AND owner_id = ?')
-      .get(ctx.req.param('application_id'), user.id);
-    if (!row) throw new NotFoundError({ message: 'Application not found' });
-    return ctx.json(row);
+    return ctx.json(serializeApplication(getOwnedApplication(ctx.req.param('application_id'), user.id)));
   });
 
   app.patch('/oauth2/applications/:application_id', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const appId = ctx.req.param('application_id');
-    const row = db.sqlite
-      .query('SELECT id, name, description FROM bot_applications WHERE id = ? AND owner_id = ?')
-      .get(appId, user.id) as { id: string; name: string; description: string | null } | null;
-    if (!row) throw new NotFoundError({ message: 'Application not found' });
+    const row = getOwnedApplication(appId, user.id);
     const body = await parseBodySchema(
       ctx.req.text(),
-      z.object({ name: z.string().trim().min(1).max(80).optional(), description: z.string().max(400).nullable().optional() }),
+      z.object({
+        name: z.string().trim().min(1).max(80).optional(),
+        description: z.string().max(400).nullable().optional(),
+        redirect_uris: redirectUrisSchema,
+      }),
       true,
     );
-    const nextName = body.name ?? row.name;
-    const nextDesc = body.description !== undefined ? body.description : row.description;
-    db.sqlite.query('UPDATE bot_applications SET name = ?, description = ? WHERE id = ?').run(nextName, nextDesc, appId);
-    return ctx.json(
-      db.sqlite
-        .query('SELECT id, owner_id, bot_user_id, name, description, icon_hash AS icon, public_key, flags, intents FROM bot_applications WHERE id = ?')
-        .get(appId),
-    );
+    db.sqlite
+      .query('UPDATE bot_applications SET name = ?, description = ?, redirect_uris_json = ? WHERE id = ?')
+      .run(
+        body.name ?? (row.name as string),
+        body.description !== undefined ? body.description : (row.description as string | null),
+        body.redirect_uris !== undefined ? JSON.stringify(body.redirect_uris ?? []) : (row.redirect_uris_json as string),
+        appId,
+      );
+    return ctx.json(serializeApplication(getOwnedApplication(appId, user.id)));
   });
 
-  app.delete('/oauth2/applications/:application_id', requireAuth, (ctx) => {
+  app.delete('/oauth2/applications/:application_id', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
-    const res = db.sqlite
-      .query('DELETE FROM bot_applications WHERE id = ? AND owner_id = ?')
-      .run(ctx.req.param('application_id'), user.id);
-    if (res.changes === 0) throw new NotFoundError({ message: 'Application not found' });
+    const appId = ctx.req.param('application_id');
+    getOwnedApplication(appId, user.id);
+    await enforceSudo(ctx, mfaService, await parseJson(ctx.req.text(), SudoProofSchema, true));
+    db.writeTransaction(() => {
+      db.sqlite.query('DELETE FROM oauth2_tokens WHERE application_id = ?').run(appId);
+      db.sqlite.query('DELETE FROM oauth2_authorizations WHERE application_id = ?').run(appId);
+      db.sqlite.query('DELETE FROM bot_applications WHERE id = ?').run(appId);
+    });
     return ctx.body(null, 204);
   });
 
-  app.post('/oauth2/applications/:application_id/bot/reset-token', requireAuth, (ctx) => {
+  const botAccountsUnsupported = (ctx: Context<AppEnv>): never => {
+    getOwnedApplication(ctx.req.param('application_id')!, ctx.get('user')!.id);
+    throw new BadRequestError({
+      code: APIErrorCodes.NOT_IMPLEMENTED,
+      message: 'Bot accounts are not supported on this server',
+    });
+  };
+  app.post('/oauth2/applications/:application_id/bot/reset-token', requireAuth, botAccountsUnsupported);
+  app.patch('/oauth2/applications/:application_id/bot', requireAuth, botAccountsUnsupported);
+
+  app.post('/oauth2/applications/:application_id/client-secret/reset', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const appId = ctx.req.param('application_id');
-    const row = db.sqlite.query('SELECT id FROM bot_applications WHERE id = ? AND owner_id = ?').get(appId, user.id);
-    if (!row) throw new NotFoundError({ message: 'Application not found' });
-    return ctx.json({ token: `bot_${randomBytes(32).toString('hex')}` });
-  });
-
-  app.post('/oauth2/applications/:application_id/client-secret/reset', requireAuth, (ctx) => {
-    const user = ctx.get('user')!;
-    const appId = ctx.req.param('application_id');
-    const row = db.sqlite.query('SELECT id FROM bot_applications WHERE id = ? AND owner_id = ?').get(appId, user.id);
-    if (!row) throw new NotFoundError({ message: 'Application not found' });
-    return ctx.json({ client_secret: `sec_${randomBytes(32).toString('hex')}` });
-  });
-
-  app.patch('/oauth2/applications/:application_id/bot', requireAuth, (ctx) => {
-    return ctx.json({ ok: true });
+    const row = getOwnedApplication(appId, user.id);
+    await enforceSudo(ctx, mfaService, await parseJson(ctx.req.text(), SudoProofSchema, true));
+    const clientSecret = generateClientSecret();
+    db.sqlite
+      .query('UPDATE bot_applications SET client_secret_hash = ? WHERE id = ?')
+      .run(sha256Hex(clientSecret), appId);
+    return ctx.json({ ...serializeApplication(row), client_secret: clientSecret });
   });
 
   app.get('/oauth2/applications/:application_id/public', (ctx) => {
@@ -699,15 +714,48 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
   app.get('/oauth2/@me/authorizations', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
     const rows = db.sqlite
-      .query('SELECT id, application_id, scopes_json, created_at FROM oauth2_authorizations WHERE user_id = ?')
-      .all(user.id) as Array<{ id: string; application_id: string; scopes_json: string; created_at: string }>;
-    return ctx.json(rows.map((r) => ({ id: r.id, application_id: r.application_id, scopes: JSON.parse(r.scopes_json || '[]'), created_at: r.created_at })));
+      .query(
+        `SELECT a.scopes_json, a.created_at, b.id, b.name, b.icon_hash AS icon, b.description
+         FROM oauth2_authorizations a
+         JOIN bot_applications b ON b.id = a.application_id
+         WHERE a.user_id = ?
+         ORDER BY a.created_at DESC`,
+      )
+      .all(user.id) as Array<{
+      scopes_json: string;
+      created_at: string;
+      id: string;
+      name: string;
+      icon: string | null;
+      description: string | null;
+    }>;
+    return ctx.json(
+      rows.map(({ scopes_json: scopes, created_at: createdAt, ...application }) => ({
+        application: { ...application, bot_public: true },
+        scopes: JSON.parse(scopes || '[]'),
+        authorized_at: new Date(`${createdAt.replace(' ', 'T').replace(/Z$/, '')}Z`).toISOString(),
+      })),
+    );
   });
 
   app.post('/oauth2/@me/authorizations/revoke', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
-    const body = await parseBodySchema(ctx.req.text(), z.object({ authorization_id: z.string().min(1) }));
-    db.sqlite.query('DELETE FROM oauth2_authorizations WHERE id = ? AND user_id = ?').run(body.authorization_id, user.id);
+    const body = await parseBodySchema(
+      ctx.req.text(),
+      z.object({ application_ids: z.array(z.coerce.string().min(1)).min(1).max(100) }),
+    );
+    db.writeTransaction(() => {
+      for (const appId of body.application_ids) {
+        db.sqlite
+          .query('DELETE FROM oauth2_authorizations WHERE application_id = ? AND user_id = ?')
+          .run(appId, user.id);
+        db.sqlite
+          .query(
+            "UPDATE oauth2_tokens SET revoked_at = datetime('now') WHERE application_id = ? AND user_id = ? AND revoked_at IS NULL",
+          )
+          .run(appId, user.id);
+      }
+    });
     return ctx.body(null, 204);
   });
 
@@ -743,16 +791,9 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
     } | null;
     if (!msg) throw new NotFoundError({ message: 'Message not found' });
 
-    if (msg.guild_id) {
-      const member = db.sqlite
-        .query('SELECT 1 FROM guild_members WHERE guild_id = ? AND user_id = ?')
-        .get(msg.guild_id, userId);
-      if (!member) throw new ForbiddenError({ message: 'Missing access to channel' });
-    } else {
-      const recipient = db.sqlite
-        .query('SELECT 1 FROM dm_recipients WHERE channel_id = ? AND user_id = ?')
-        .get(channelId, userId);
-      if (!recipient) throw new ForbiddenError({ message: 'Missing access to channel' });
+    const access = resolveChannelAccess(db, channelId, userId);
+    if (access.isGuild && !access.isOwner && !hasPermission(access.permissions, PermissionBits.READ_MESSAGE_HISTORY)) {
+      throw new ForbiddenError({ message: 'Missing access to channel' });
     }
 
     const body = await parseBodySchema(bodyText, saveMessageMemeSchema, true);
@@ -762,7 +803,7 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
 
     let resolvedUrl = body.url;
     if (!resolvedUrl && attachment) {
-      resolvedUrl = `/v1/media/attachments/${attachment.id}`;
+      resolvedUrl = attachmentService.formatAttachmentUrl({ ...attachment, channel_id: channelId }).url;
     }
     if (!resolvedUrl) {
       try {
@@ -968,11 +1009,21 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
       ctx.req.text(),
       z.object({
         type: z.string().trim().min(1).max(32),
-        identifier: z.string().trim().min(1).max(128).optional(),
+        identifier: z.string().trim().min(1).max(253).optional(),
         name: z.string().trim().min(1).max(128).optional(),
         visibility_flags: z.number().int().min(0).optional(),
       }),
     );
+    const now = Date.now();
+    for (const [key, entry] of pendingConnections) {
+      if (entry.expiresAt <= now) pendingConnections.delete(key);
+    }
+    if ([...pendingConnections.values()].filter((entry) => entry.userId === user.id).length >= 10) {
+      throw new BadRequestError({ code: APIErrorCodes.BAD_REQUEST, message: 'Too many pending connections' });
+    }
+    if (body.type === 'domain' && !DOMAIN_RE.test(body.identifier ?? body.name ?? '')) {
+      throw ValidationError.fromPath('identifier', 'invalid_domain', 'Enter a valid domain name');
+    }
     const id = snowflakes.generateString();
     const token = `nf_verify_${randomBytes(8).toString('hex')}`;
     const initiationToken = randomBytes(24).toString('hex');
@@ -996,7 +1047,10 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
         token,
         type: body.type,
         id,
-        instructions: `Add verification token ${token} to your ${body.type} profile.`,
+        instructions:
+          body.type === 'domain'
+            ? `Add a DNS TXT record at _fluxer.${name} with the value fluxer-verification=${token}`
+            : 'This server cannot verify this connection type. It will be shown as unverified.',
         initiation_token: initiationToken,
       },
       201,
@@ -1020,7 +1074,21 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
         message: 'Invalid or expired connection initiation token',
       });
     }
-    pendingConnections.delete(body.initiation_token);
+    let verified = false;
+    if (pending.type === 'domain') {
+      const records = await lookupTxt(`_fluxer.${pending.name}`).catch(() => [] as string[][]);
+      verified = records.some((chunks) => chunks.join('').trim() === `fluxer-verification=${pending.token}`);
+      if (!verified) {
+        throw new BadRequestError({
+          code: APIErrorCodes.BAD_REQUEST,
+          message: 'The verification DNS record was not found yet',
+        });
+      }
+    }
+    // The lookup is asynchronous, so a parallel request may already have used this token.
+    if (!pendingConnections.delete(body.initiation_token)) {
+      throw new BadRequestError({ code: APIErrorCodes.BAD_REQUEST, message: 'Connection was already verified' });
+    }
 
     const visibilityFlags = body.visibility_flags ?? pending.visibilityFlags;
     const maxSort = db.sqlite
@@ -1031,16 +1099,16 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
     db.sqlite
       .query(
         `INSERT INTO user_connections (id, user_id, type, name, verified, visibility, sort_order, provider_id, url)
-         VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(pending.id, user.id, pending.type, pending.name, visibilityFlags, sortOrder, pending.providerId, pending.url);
+      .run(pending.id, user.id, pending.type, pending.name, verified ? 1 : 0, visibilityFlags, sortOrder, pending.providerId, pending.url);
 
     return ctx.json(
       {
         id: pending.id,
         type: pending.type,
         name: pending.name,
-        verified: true,
+        verified,
         visibility_flags: visibilityFlags,
         sort_order: sortOrder,
         provider_id: pending.providerId,
@@ -1076,8 +1144,8 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
     const type = ctx.req.param('type');
     const connectionId = ctx.req.param('connection_id');
     const existing = db.sqlite
-      .query('SELECT id, visibility, name FROM user_connections WHERE id = ? AND type = ? AND user_id = ?')
-      .get(connectionId, type, user.id) as { id: string; visibility: number; name: string } | null;
+      .query('SELECT id, visibility, name, verified FROM user_connections WHERE id = ? AND type = ? AND user_id = ?')
+      .get(connectionId, type, user.id) as { id: string; visibility: number; name: string; verified: number } | null;
     if (!existing) throw new NotFoundError({ message: 'Connection not found' });
 
     const body = await parseBodySchema(
@@ -1090,7 +1158,8 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
       true,
     );
     const nextVis = body.visibility_flags ?? body.visibility ?? existing.visibility;
-    const nextName = body.name ?? existing.name;
+    // A verified name was proven by the owner, so it cannot be changed afterwards.
+    const nextName = existing.verified ? existing.name : (body.name ?? existing.name);
     db.sqlite
       .query('UPDATE user_connections SET visibility = ?, name = ? WHERE id = ? AND type = ? AND user_id = ?')
       .run(nextVis, nextName, connectionId, type, user.id);
@@ -1174,22 +1243,27 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
 
   app.put('/users/@me/entrance-sound-selections', requireAuth, (ctx) => ctx.json({ ok: true }));
   app.put('/voice/channels/:channel_id/entrance-sound', requireAuth, (ctx) => ctx.json({ ok: true }));
-  app.post('/voice/channels/:channel_id/entrance-sound', requireAuth, (ctx) => {
+  app.post('/voice/channels/:channel_id/entrance-sound', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const channelId = ctx.req.param('channel_id');
-    const ch = db.sqlite
-      .query('SELECT guild_id FROM channels WHERE id = ?')
-      .get(channelId) as { guild_id: string | null } | null;
-    if (ch?.guild_id) {
+    const body = await parseBodySchema(ctx.req.text(), z.object({ sound_id: z.coerce.string().optional() }), true);
+    const { channel } = resolveChannelAccess(db, channelId, user.id);
+    const inChannel = store?.getUserVoiceState(user.id)?.channelId === channelId;
+    if (channel.guild_id && inChannel) {
       const sound = db.sqlite
-        .query('SELECT id, name, emoji_name, emoji_id, volume, url FROM user_entrance_sounds WHERE user_id = ? ORDER BY created_at DESC LIMIT 1')
-        .get(user.id) as Record<string, unknown> | null;
-      bus?.emit('ENTRANCE_SOUND_PLAY', {
-        channel_id: channelId,
-        user_id: user.id,
-        guild_id: ch.guild_id,
-        sound: sound ?? {},
-      });
+        .query(
+          `SELECT id, name, emoji_name, emoji_id, volume, url FROM user_entrance_sounds
+           WHERE user_id = ? AND id = COALESCE(?, id) ORDER BY created_at DESC LIMIT 1`,
+        )
+        .get(user.id, body.sound_id ?? null) as Record<string, unknown> | null;
+      if (sound) {
+        bus?.emit('ENTRANCE_SOUND_PLAY', {
+          channel_id: channelId,
+          user_id: user.id,
+          guild_id: channel.guild_id,
+          sound,
+        });
+      }
     }
     return ctx.body(null, 204);
   });

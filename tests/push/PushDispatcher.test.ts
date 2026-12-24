@@ -453,4 +453,102 @@ describe('Push Notifications (Web Push, UnifiedPush/ntfy, Optional FCM/APNs)', (
     expect(pushDispatcher.listSubscriptions(bob.user.id)).toEqual([]);
     expect(bobWebSub.id).not.toBe(bobNtfySub.id);
   });
+
+  test('only notifies members who can read the channel and want the notification', async () => {
+    const hits: string[] = [];
+    const { app, authService, guildService, pushDispatcher, bus, db } = setupTestEnv(async (input) => {
+      hits.push(String(input).split('/').pop()!);
+      return new Response(null, { status: 201 });
+    });
+    const register = (name: string) =>
+      authService.register({ email: `${name}@example.com`, username: name, password: 'Password123!' });
+    const owner = await register('push_owner');
+    const member = await register('push_member');
+    const guild = guildService.createGuild(owner.user.id, { name: 'Push Guild' }) as { id: string };
+    db.sqlite.query('INSERT INTO guild_members (guild_id, user_id) VALUES (?, ?)').run(guild.id, member.user.id);
+    pushDispatcher.subscribe(member.user.id, { platform: 'unifiedpush', endpoint: 'https://ntfy.example.com/member' });
+
+    const createChannel = async (name: string, hidden: boolean) => {
+      const res = await app.request(`/v1/guilds/${guild.id}/channels`, {
+        method: 'POST',
+        headers: { Authorization: owner.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name,
+          type: 0,
+          permission_overwrites: hidden ? [{ id: guild.id, type: 0, allow: '0', deny: '1024' }] : [],
+        }),
+      });
+      return ((await res.json()) as { id: string }).id;
+    };
+    const open = await createChannel('open', false);
+    const hidden = await createChannel('hidden', true);
+    let nextId = 5000;
+    const notified = async (channelId: string, extra: Record<string, unknown> = {}) => {
+      hits.length = 0;
+      bus.emit('MESSAGE_CREATE', {
+        id: String(nextId++),
+        channel_id: channelId,
+        guild_id: guild.id,
+        content: 'secret',
+        author: { id: owner.user.id, username: 'push_owner' },
+        ...extra,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      return hits.includes('member');
+    };
+    const settings = (value: Record<string, unknown>) =>
+      db.sqlite
+        .query(
+          `INSERT INTO user_guild_settings (user_id, guild_id, settings_json) VALUES (?, ?, ?)
+           ON CONFLICT DO UPDATE SET settings_json = excluded.settings_json`,
+        )
+        .run(member.user.id, guild.id, JSON.stringify(value));
+    const mention = { mentions: [{ id: member.user.id }] };
+
+    expect(await notified(open)).toBe(true);
+    expect(await notified(hidden)).toBe(false);
+    expect(await notified(hidden, mention)).toBe(false);
+
+    settings({ message_notifications: 1 });
+    expect(await notified(open)).toBe(false);
+    expect(await notified(open, mention)).toBe(true);
+    expect(await notified(open, { mention_everyone: true })).toBe(true);
+    settings({ message_notifications: 1, suppress_everyone: true });
+    expect(await notified(open, { mention_everyone: true })).toBe(false);
+    settings({ message_notifications: 1, channel_overrides: { [open]: { message_notifications: 0 } } });
+    expect(await notified(open)).toBe(true);
+    settings({ muted: true });
+    expect(await notified(open)).toBe(false);
+    settings({ muted: true, mute_config: { end_time: '2020-01-01T00:00:00.000Z' } });
+    expect(await notified(open)).toBe(true);
+    settings({ message_notifications: 2 });
+    expect(await notified(open, mention)).toBe(false);
+
+    settings({});
+    db.sqlite.query('UPDATE users SET disabled = 1 WHERE id = ?').run(member.user.id);
+    expect(await notified(open)).toBe(false);
+  });
+
+  test('rejects endpoints on this machine and moves a device to the account that signed in last', async () => {
+    const { authService, pushDispatcher } = setupTestEnv();
+    const a = await authService.register({ email: 'a@example.com', username: 'push_a', password: 'Password123!' });
+    const b = await authService.register({ email: 'b@example.com', username: 'push_b', password: 'Password123!' });
+    for (const endpoint of [
+      'http://localhost:7880/x',
+      'http://127.0.0.1/x',
+      'http://2130706433/x',
+      'http://169.254.169.254/latest',
+      'http://[::1]/x',
+      'http://[::ffff:127.0.0.1]/x',
+      'http://[::ffff:169.254.169.254]/x',
+      'file:///etc/passwd',
+    ]) {
+      expect(() => pushDispatcher.subscribe(a.user.id, { platform: 'unifiedpush', endpoint })).toThrow();
+    }
+    const shared = { platform: 'unifiedpush' as const, endpoint: 'https://ntfy.example.com/shared' };
+    pushDispatcher.subscribe(a.user.id, shared);
+    pushDispatcher.subscribe(b.user.id, shared);
+    expect(pushDispatcher.listSubscriptions(a.user.id)).toEqual([]);
+    expect(pushDispatcher.listSubscriptions(b.user.id).length).toBe(1);
+  });
 });

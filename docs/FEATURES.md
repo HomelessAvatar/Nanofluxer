@@ -21,7 +21,7 @@ Summary of implemented capabilities in Nanofluxer and what is intentionally out 
 - Full bitfield permission engine (`@everyone`, role hierarchy, category/channel overwrites, thread inheritance).
 - Guild CRUD, ownership transfer, guild deletion, vanity URLs, discovery settings, guild visits (`/users/@me/guild-visits*`), and invites (`INVITE_CREATE`, `INVITE_DELETE`).
 - Text, voice, stage, category, announcement, forum, media, public/private thread, 1:1 DM, and Group DM channels (`CHANNEL_RECIPIENT_ADD`, `CHANNEL_RECIPIENT_REMOVE`, `CHANNEL_UPDATE_BULK`).
-- Channel reordering and moving across categories (`PATCH /guilds/:guild_id/channels`), role reordering (`PATCH /guilds/:guild_id/roles`), role hoist positions (`PATCH` / `DELETE /guilds/:guild_id/roles/hoist-positions`), and self-assignable role sections (`PUT /guilds/:guild_id/self-assignable-roles`, `PUT`/`DELETE /guilds/:guild_id/members/@me/roles/:role_id`).
+- Channel reordering and moving across categories (`PATCH /guilds/:guild_id/channels`), role reordering (`PATCH /guilds/:guild_id/roles`), role hoist positions (`PATCH` / `DELETE /guilds/:guild_id/roles/hoist-positions`), role member counts (`GET /guilds/:guild_id/roles/member-counts`), and self-assignable role sections (`PUT /guilds/:guild_id/self-assignable-roles`, `PUT`/`DELETE /guilds/:guild_id/members/@me/roles/:role_id`).
 - Forum tags, `GET`/`POST /channels/:channel_id/post-data`, `GET`/`PATCH /channels/:channel_id/slowmode`, and `POST /guilds/:guild_id/members-search` (Fluxer flat member schema with `role_ids`, Unix-second `joined_at`, `supplemental`, and `total_result_count`).
 
 ### Messaging, Polls, Search & Media
@@ -34,12 +34,12 @@ Summary of implemented capabilities in Nanofluxer and what is intentionally out 
 - LiveKit SFU integration with HS256 JWT minting, 4K 120fps screen share and camera grants, stream preview upload/get/delete, stage instances (`/stage-instances*`, `STAGE_INSTANCE_CREATE/UPDATE/DELETE`), DM calls (`CALL_RING`, `CALL_UPDATE`, `POST /channels/:channel_id/call/end`, `stop-ringing`), guild voice state queries/updates (`/guilds/:guild_id/voice-states/@me`, `/:user_id`), LiveKit webhook verification, and abrupt disconnect eviction.
 
 ### Push Notifications & Mobile Devices
-- Direct VAPID Web Push (RFC 8291 `aes128gcm`), 2713-byte payload limit enforcement, `410` auto-cleanup, `TTL: 0` for `CALL_RING`.
+- Direct VAPID Web Push (RFC 8291 `aes128gcm`), 2713-byte payload limit enforcement, `410` auto-cleanup, `TTL: 0` for `CALL_RING`. Recipients must be able to see the channel, and mute, mention-only, and suppress settings are honored.
 - UnifiedPush/ntfy support, optional direct FCM/APNs drivers, and persistent mobile device registration (`GET`/`POST /users/@me/mobile-devices`, `/unregister`, `DELETE /:device_id`).
 
 ### Social, Ecosystem & Moderation
 - Relationships (friends, requests, bulk-ignore, blocks), pinned DMs (`USER_PINNED_DMS_UPDATE`), saved messages, unified favorites (`/users/@me/favorites*` including search, boot, state, bulk-delete, file upload/restore), mentions, notes list/get, user settings, default guild settings, data harvest export + signed downloads (`/signed-downloads/:filename`).
-- Guild emojis & stickers (including bulk, clone, metadata, `GUILD_EMOJIS_UPDATE`, `GUILD_STICKERS_UPDATE`), webhooks (including token CRUD, webhook message GET/PATCH/DELETE, GitHub/Slack/Instatus/LibreDesk execution, `WEBHOOKS_UPDATE`), OAuth2 provider (`GET /applications/@me`, `/oauth2/authorize*`, `/oauth2/token*`, `/oauth2/introspect`, `/oauth2/userinfo`, `/oauth2/@me*`), connections CRUD/verify, favorite memes, Klipy/Tenor GIF compatibility stubs, entrance sounds (`ENTRANCE_SOUND_PLAY`), user reports (`POST /reports`), and multi-step report flows (`/reports/flows/:target_type`, `/submissions`).
+- Guild emojis & stickers (including bulk, clone, metadata, `GUILD_EMOJIS_UPDATE`, `GUILD_STICKERS_UPDATE`), webhooks (including token CRUD, webhook message GET/PATCH/DELETE, GitHub/Slack/Instatus/LibreDesk execution, `WEBHOOKS_UPDATE`), OAuth2 provider (`GET /applications/@me`, `/oauth2/authorize*`, `/oauth2/token*`, `/oauth2/introspect`, `/oauth2/userinfo`, `/oauth2/@me*`), connections CRUD (domain ownership verified through a DNS TXT record), favorite memes, Klipy/Tenor GIF compatibility stubs, entrance sounds (`ENTRANCE_SOUND_PLAY`), user reports (`POST /reports`), and multi-step report flows (`/reports/flows/:target_type`, `/submissions`).
 - Bans (with message purge), kicks, and filterable audit logs (`X-Audit-Log-Reason`).
 
 ### Admin Web Console & CLI
@@ -50,5 +50,6 @@ Summary of implemented capabilities in Nanofluxer and what is intentionally out 
 
 - Stripe billing, Operator Pass, donations, Premium subscriptions, and gift links.
 - SaaS email webhooks (Sweego, SendGrid), legacy hosted migration/recovery kits, and Play Integrity / App Attest / EU DSA compliance flows.
+- Bot accounts and announcement channel following (these routes answer `400 NOT_IMPLEMENTED`).
 - ActivityPub federation and external third-party social OAuth providers (Bluesky, Spotify, YouTube, etc.).
 - Internal RPC / multi-node voice cluster coordinator endpoints (`/internal/rpc/*`, `/voice/join*`, `/voice/node`).

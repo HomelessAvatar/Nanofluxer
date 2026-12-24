@@ -3,6 +3,8 @@
 import type { Context, Hono } from 'hono';
 import { z } from 'zod';
 import { type AppEnv, requireAuth } from '../auth/AuthMiddleware';
+import { enforceSudo, SudoProofSchema } from '../auth/MfaController';
+import type { MfaService } from '../auth/MfaService';
 import { APIErrorCodes } from '../core/Constants';
 import { BadRequestError, ValidationError } from '../core/Errors';
 import { parseAuditLogReasonHeader } from '../moderation/AuditLogService';
@@ -190,11 +192,12 @@ async function parseJson<T extends z.ZodTypeAny>(
 
 export interface GuildControllerDeps {
   guildService: GuildService;
+  mfaService: MfaService;
 }
 
 /** Registers guild, role, member, invite, channel, thread, forum, and DM/Group DM HTTP endpoints. */
 export function GuildController(app: Hono<AppEnv>, deps: GuildControllerDeps): void {
-  const { guildService } = deps;
+  const { guildService, mfaService } = deps;
 
   // ---- Guilds ----
   app.post('/guilds', requireAuth, async (ctx) => {
@@ -228,12 +231,14 @@ export function GuildController(app: Hono<AppEnv>, deps: GuildControllerDeps): v
 
   app.post('/guilds/:guild_id/delete', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
+    await enforceSudo(ctx, mfaService, await parseJson(ctx, SudoProofSchema, { allowEmpty: true }));
     await guildService.deleteGuild(user.id, ctx.req.param('guild_id'));
     return ctx.body(null, 204);
   });
 
   app.delete('/guilds/:guild_id', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
+    await enforceSudo(ctx, mfaService, await parseJson(ctx, SudoProofSchema, { allowEmpty: true }));
     await guildService.deleteGuild(user.id, ctx.req.param('guild_id'));
     return ctx.body(null, 204);
   });
@@ -278,20 +283,24 @@ export function GuildController(app: Hono<AppEnv>, deps: GuildControllerDeps): v
     return ctx.json(guildService.modifyGuildRolePositions(user.id, ctx.req.param('guild_id'), body, reason));
   });
 
+  app.get('/guilds/:guild_id/roles/member-counts', requireAuth, (ctx) => {
+    const user = ctx.get('user')!;
+    return ctx.json(guildService.getRoleMemberCounts(user.id, ctx.req.param('guild_id')));
+  });
+
   app.patch('/guilds/:guild_id/roles/hoist-positions', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
-    const reason = parseAuditLogReasonHeader(ctx.req.header('X-Audit-Log-Reason'));
     const body = await parseJson(
       ctx,
-      z.array(z.object({ id: z.string().min(1), position: z.number().int().optional() })),
+      z.array(z.object({ id: SnowflakeSchema, hoist_position: z.number().int().min(-2147483648).max(2147483647) })),
     );
-    return ctx.json(guildService.modifyGuildRolePositions(user.id, ctx.req.param('guild_id'), body, reason));
+    guildService.updateRoleHoistPositions(user.id, ctx.req.param('guild_id'), body);
+    return ctx.body(null, 204);
   });
 
   app.delete('/guilds/:guild_id/roles/hoist-positions', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
-    const guildId = ctx.req.param('guild_id');
-    guildService.modifyGuildRolePositions(user.id, guildId, []);
+    guildService.resetRoleHoistPositions(user.id, ctx.req.param('guild_id'));
     return ctx.body(null, 204);
   });
 

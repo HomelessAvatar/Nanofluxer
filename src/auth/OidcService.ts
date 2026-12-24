@@ -16,7 +16,7 @@ import type { AppDatabase } from '../db/Database';
 import { NoopEmailDriver } from '../email/EmailDriver';
 import type { SsoPublicStatus } from '../instance/InstanceController';
 import type { EphemeralStore } from '../runtime/EphemeralStore';
-import { AuthService, type AuthTokenResult, type SessionOrigin, type UserRecord } from './AuthService';
+import { AuthService, isLockedOut, type AuthTokenResult, type SessionOrigin, type UserRecord } from './AuthService';
 
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
@@ -897,7 +897,7 @@ export class OidcService {
 
       if (existingLink) {
         const linkedUser = this.authService.getUserById(existingLink.user_id);
-        if (!linkedUser || linkedUser.disabled || linkedUser.is_bot) {
+        if (!linkedUser || isLockedOut(linkedUser) || linkedUser.is_bot) {
           throw new ForbiddenError({
             code: APIErrorCodes.ACCESS_DENIED,
             message: 'Account is disabled or unavailable',
@@ -928,7 +928,7 @@ export class OidcService {
               message: 'Refusing to link OIDC identity to an unverified local account',
             });
           }
-          if (existingByEmail.disabled || existingByEmail.is_bot) {
+          if (isLockedOut(existingByEmail) || existingByEmail.is_bot) {
             throw new ForbiddenError({
               code: APIErrorCodes.ACCESS_DENIED,
               message: 'Account is disabled or unavailable',

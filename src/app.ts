@@ -7,7 +7,7 @@ import { AdminController } from './admin/AdminController';
 import { AuthController } from './auth/AuthController';
 import { type AppEnv, createAuthMiddleware, requireAuth } from './auth/AuthMiddleware';
 import { AuthService } from './auth/AuthService';
-import { MfaController } from './auth/MfaController';
+import { MfaController, SUDO_MODE_HEADER } from './auth/MfaController';
 import { MfaService } from './auth/MfaService';
 import { OidcService } from './auth/OidcService';
 import { PasskeyBridgeController } from './auth/PasskeyBridgeController';
@@ -70,6 +70,8 @@ export interface HttpAppDeps {
   oidcService?: OidcService;
   guildService?: GuildService;
   attachmentService?: AttachmentService;
+  /** DNS TXT lookup for domain connections, replaceable in tests. */
+  resolveTxt?: (hostname: string) => Promise<string[][]>;
   messageService?: MessageService;
   searchService?: SearchService;
   liveKitService?: LiveKitService;
@@ -211,7 +213,14 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
       '*',
       cors({
         origin: deps.config.server.corsOrigins,
-        allowHeaders: ['Content-Type', 'Authorization', 'X-Audit-Log-Reason', 'X-Requested-With'],
+        allowHeaders: [
+          'Content-Type',
+          'Authorization',
+          'X-Audit-Log-Reason',
+          'X-Requested-With',
+          SUDO_MODE_HEADER,
+        ],
+        exposeHeaders: [SUDO_MODE_HEADER, 'Retry-After'],
         allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
       }),
     );
@@ -226,7 +235,6 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
     pushConfigProvider: deps.pushConfigProvider ?? (() => pushDispatcher.getPushDiscoveryConfig()),
   });
   OpenApiController(routes, { config: deps.config });
-  AuthController(routes, { authService, oidcService, config: deps.config });
   const mfaService = new MfaService({
     db: deps.db,
     snowflakes: deps.snowflakes,
@@ -234,9 +242,9 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
     config: deps.config,
     email: emailDriver,
   });
+  AuthController(routes, { authService, oidcService, mfaService, config: deps.config });
   MfaController(routes, { mfaService, authService });
   PasskeyBridgeController(routes, {
-    db: deps.db,
     store: deps.store,
     mfaService,
     authService,
@@ -246,6 +254,8 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
     db: deps.db,
     snowflakes: deps.snowflakes,
     storageDriver,
+    attachmentService,
+    publicUrl: deps.config.server.publicUrl,
   });
   const socialService = new SocialService({
     db: deps.db,
@@ -253,11 +263,19 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
     authService,
     snowflakes: deps.snowflakes,
     bus: deps.bus,
+    messageService,
   });
-  SocialController(routes, { socialService, authService, config: deps.config });
+  SocialController(routes, { socialService, authService, mfaService, config: deps.config });
   GatewayController(routes, { config: deps.config, db: deps.db });
-  GuildController(routes, { guildService });
-  GuildExtensionsController(routes, { db: deps.db, snowflakes: deps.snowflakes, bus: deps.bus });
+  GuildController(routes, { guildService, mfaService });
+  GuildExtensionsController(routes, {
+    db: deps.db,
+    snowflakes: deps.snowflakes,
+    bus: deps.bus,
+    guildService,
+    messageService,
+    mfaService,
+  });
   OAuth2Controller(routes, {
     db: deps.db,
     snowflakes: deps.snowflakes,
@@ -270,6 +288,9 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
     bus: deps.bus,
     store: deps.store,
     guildService,
+    attachmentService,
+    resolveTxt: deps.resolveTxt,
+    mfaService,
   });
   ModerationController(routes, { moderationService, auditLogService });
   ReportFlowsController(routes, { db: deps.db, snowflakes: deps.snowflakes });

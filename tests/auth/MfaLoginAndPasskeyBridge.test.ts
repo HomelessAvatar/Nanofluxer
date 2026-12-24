@@ -9,6 +9,7 @@ import { SnowflakeGenerator } from '../../src/core/Snowflake';
 import { openDatabase, type AppDatabase } from '../../src/db/Database';
 import type { EmailDriver, EmailMessage } from '../../src/email/EmailDriver';
 import { EphemeralStore } from '../../src/runtime/EphemeralStore';
+import { FakeAuthenticator, registerPasskey } from '../helpers/webauthn';
 
 class MemoryEmailDriver implements EmailDriver {
   readonly kind = 'resend' as const;
@@ -97,7 +98,7 @@ describe('MFA Login, Sudo Methods, Backup Challenges, Notes & Passkey Bridge', (
     const confirmRes = await app.request('/v1/users/@me/mfa/totp/enable', {
       method: 'POST',
       headers: { Authorization: reg.token, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code }),
+      body: JSON.stringify({ code, password: 'StrongPassword123!' }),
     });
     expect(confirmRes.status).toBe(200);
     const enabledJson = (await confirmRes.json()) as { backup_codes: Array<{ code: string; consumed: boolean }> };
@@ -184,13 +185,9 @@ describe('MFA Login, Sudo Methods, Backup Challenges, Notes & Passkey Bridge', (
     const reg = await registerUser(app, 'passkey@example.com', 'passkeyuser');
 
     // Register WebAuthn credential
-    const credId = 'cred-abc-123';
-    const createCred = await app.request('/v1/users/@me/mfa/webauthn/credentials', {
-      method: 'POST',
-      headers: { Authorization: reg.token, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: 'Security Key', credential_id: credId, public_key: 'pk-data' }),
-    });
-    expect(createCred.status).toBe(201);
+    const passkey = new FakeAuthenticator();
+    const credId = passkey.credentialId;
+    expect((await registerPasskey(app, reg.token, passkey, 'Security Key', 'StrongPassword123!')).status).toBe(204);
 
     // Passwordless authentication options + authenticate
     const optRes = await app.request('/v1/auth/webauthn/authentication-options', { method: 'POST' });
@@ -202,7 +199,7 @@ describe('MFA Login, Sudo Methods, Backup Challenges, Notes & Passkey Bridge', (
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         challenge: optJson.challenge,
-        response: { id: credId },
+        response: passkey.assert(optJson.challenge),
       }),
     });
     expect(authRes.status).toBe(200);
@@ -219,7 +216,7 @@ describe('MFA Login, Sudo Methods, Backup Challenges, Notes & Passkey Bridge', (
     await app.request('/v1/users/@me/mfa/totp/enable', {
       method: 'POST',
       headers: { Authorization: reg.token, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code: computeTotpCode(secret) }),
+      body: JSON.stringify({ code: computeTotpCode(secret), password: 'StrongPassword123!' }),
     });
 
     const loginRes = await app.request('/v1/auth/login', {
@@ -244,7 +241,7 @@ describe('MFA Login, Sudo Methods, Backup Challenges, Notes & Passkey Bridge', (
       body: JSON.stringify({
         ticket,
         challenge: mfaOpt.challenge,
-        response: { id: credId },
+        response: passkey.assert(mfaOpt.challenge),
       }),
     });
     expect(mfaAuthRes.status).toBe(200);
@@ -260,16 +257,75 @@ describe('MFA Login, Sudo Methods, Backup Challenges, Notes & Passkey Bridge', (
     expect(sudoOpt.allowCredentials.some((c) => c.id === credId)).toBe(true);
   });
 
+  test('rejects passkey logins without a valid signature for this site', async () => {
+    const { app } = createHarness();
+    const reg = await registerUser(app, 'forge@example.com', 'forgeuser');
+    const passkey = new FakeAuthenticator();
+    expect((await registerPasskey(app, reg.token, passkey, 'Key', 'StrongPassword123!')).status).toBe(204);
+
+    const attempt = async (build: (challenge: string) => Record<string, unknown>) => {
+      const options = await app.request('/v1/auth/webauthn/authentication-options', { method: 'POST' });
+      const { challenge } = (await options.json()) as { challenge: string };
+      const res = await app.request('/v1/auth/webauthn/authenticate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ challenge, response: build(challenge) }),
+      });
+      return res.status;
+    };
+    const id = passkey.credentialId;
+
+    expect(await attempt(() => ({ id, rawId: id, type: 'public-key' }))).toBeGreaterThanOrEqual(400);
+    // Signed by someone else's key but claiming this credential.
+    expect(await attempt((c) => ({ ...new FakeAuthenticator().assert(c), id, rawId: id }))).toBeGreaterThanOrEqual(400);
+    // Genuine signature over a challenge the server did not issue for this attempt.
+    expect(await attempt(() => passkey.assert('b3RoZXItY2hhbGxlbmdl'))).toBeGreaterThanOrEqual(400);
+    // Genuine key used on a different site.
+    Object.assign(passkey, { origin: 'https://evil.example.net' });
+    expect(await attempt((c) => passkey.assert(c))).toBeGreaterThanOrEqual(400);
+    Object.assign(passkey, { origin: 'https://chat.example.com' });
+    expect(await attempt((c) => ({ ...passkey.assert(c) }))).toBe(200);
+  });
+
+  test('limits guesses at an MFA code and keeps MFA after a password reset', async () => {
+    const { app, email } = createHarness();
+    const reg = await registerUser(app, 'limit@example.com', 'limituser');
+    const post = (path: string, body: unknown, token?: string) =>
+      app.request(`/v1${path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: token } : {}) },
+        body: JSON.stringify(body),
+      });
+    const { secret } = (await (await post('/users/@me/mfa/totp/enable', {}, reg.token)).json()) as { secret: string };
+    const enabled = await post(
+      '/users/@me/mfa/totp/enable',
+      { code: computeTotpCode(secret), password: 'StrongPassword123!' },
+      reg.token,
+    );
+    expect(enabled.status).toBe(200);
+
+    await post('/auth/forgot', { email: 'limit@example.com' });
+    const resetToken = /reset-password\?token=(\w+)/.exec(JSON.stringify(email.sent))?.[1];
+    expect(resetToken).toBeDefined();
+    const reset = await post('/auth/reset', { token: resetToken, password: 'AnotherPassword123!' });
+    const { mfa, ticket, token } = (await reset.json()) as { mfa: boolean; ticket: string; token?: string };
+    expect(mfa).toBe(true);
+    expect(token).toBeUndefined();
+
+    let last = 0;
+    for (let i = 0; i < 12 && last !== 429; i++) {
+      last = (await post('/auth/login/mfa/totp', { ticket, code: 'abcdef' })).status;
+      expect(last).toBeGreaterThanOrEqual(400);
+    }
+    expect((await post('/auth/login/mfa/totp', { ticket, code: computeTotpCode(secret) })).status).toBeGreaterThanOrEqual(400);
+  });
+
   test('executes full Passkey Bridge ceremonies for login, sudo, and cancellation with SHA-256 nonce_hash', async () => {
     const { app } = createHarness();
     const reg = await registerUser(app, 'bridge@example.com', 'bridgeuser');
 
-    const credId = 'bridge-cred-1';
-    await app.request('/v1/users/@me/mfa/webauthn/credentials', {
-      method: 'POST',
-      headers: { Authorization: reg.token, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: 'Desktop Passkey', credential_id: credId, public_key: 'pk' }),
-    });
+    const passkey = new FakeAuthenticator('EdDSA');
+    expect((await registerPasskey(app, reg.token, passkey, 'Security Key', 'StrongPassword123!')).status).toBe(204);
 
     // 1. Login ceremony
     const loginNonce = 'secret-login-nonce-123';
@@ -292,10 +348,11 @@ describe('MFA Login, Sudo Methods, Backup Challenges, Notes & Passkey Bridge', (
     const completeRes = await app.request(`/v1/auth/passkey-bridge/${ceremony_id}/complete`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ response: { id: credId } }),
+      body: JSON.stringify({ response: passkey.assert(options.challenge) }),
     });
     expect(completeRes.status).toBe(200);
     const { completion_code } = (await completeRes.json()) as { completion_code: string };
+    expect(completion_code).toMatch(/^[A-Za-z0-9_-]{43}$/);
 
     // Wrong nonce fails
     const badRedeem = await app.request(`/v1/auth/passkey-bridge/${ceremony_id}/redeem`, {
@@ -329,10 +386,20 @@ describe('MFA Login, Sudo Methods, Backup Challenges, Notes & Passkey Bridge', (
     expect(sudoStart.status).toBe(200);
     const { ceremony_id: sudoCeremonyId } = (await sudoStart.json()) as { ceremony_id: string };
 
+    // Completing without issued options is rejected
+    const tooEarly = await app.request(`/v1/auth/passkey-bridge/${sudoCeremonyId}/complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ response: passkey.assert('unissued-challenge') }),
+    });
+    expect(tooEarly.status).toBe(400);
+
+    const sudoOptRes = await app.request(`/v1/auth/passkey-bridge/${sudoCeremonyId}/options`, { method: 'POST' });
+    const { options: sudoOptions } = (await sudoOptRes.json()) as { options: { challenge: string } };
     const sudoComplete = await app.request(`/v1/auth/passkey-bridge/${sudoCeremonyId}/complete`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ response: { id: credId } }),
+      body: JSON.stringify({ response: passkey.assert(sudoOptions.challenge) }),
     });
     expect(sudoComplete.status).toBe(200);
     const { completion_code: sudoCompletionCode } = (await sudoComplete.json()) as { completion_code: string };
@@ -356,7 +423,8 @@ describe('MFA Login, Sudo Methods, Backup Challenges, Notes & Passkey Bridge', (
     const { ceremony_id: cancelId } = (await cancelStart.json()) as { ceremony_id: string };
 
     const cancelRes = await app.request(`/v1/auth/passkey-bridge/${cancelId}/cancel`, { method: 'POST' });
-    expect(cancelRes.status).toBe(204);
+    expect(cancelRes.status).toBe(200);
+    expect(await cancelRes.json()).toEqual({ return_url: null, completion_code: null });
 
     const cancelRedeem = await app.request(`/v1/auth/passkey-bridge/${cancelId}/redeem`, {
       method: 'POST',
@@ -419,11 +487,25 @@ describe('MFA Login, Sudo Methods, Backup Challenges, Notes & Passkey Bridge', (
     });
     expect(reqNew.status).toBe(200);
 
-    const applyRes = await app.request('/v1/users/@me/email-change/apply', {
+    const apply = (emailToken: string) =>
+      app.request('/v1/users/@me/email-change/apply', {
+        method: 'POST',
+        headers: { Authorization: u1.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email_token: emailToken, password: 'StrongPassword123!' }),
+      });
+    // The new address stays unclaimed until its own code is confirmed
+    expect((await apply(ticket)).status).toBe(400);
+
+    const newCode = email.sent[email.sent.length - 1]!.text.match(/\b(\d{6})\b/)![1]!;
+    const verifyNew = await app.request('/v1/users/@me/email-change/verify-new', {
       method: 'POST',
       headers: { Authorization: u1.token, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email_token: ticket, password: 'StrongPassword123!' }),
+      body: JSON.stringify({ ticket, code: newCode }),
     });
+    expect(verifyNew.status).toBe(200);
+    const { email_token } = (await verifyNew.json()) as { email_token: string };
+
+    const applyRes = await apply(email_token);
     expect(applyRes.status).toBe(200);
     const updatedUser = (await applyRes.json()) as { email: string };
     expect(updatedUser.email).toBe('updated_notes1@example.com');

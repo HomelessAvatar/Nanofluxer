@@ -783,7 +783,8 @@ describe('Advanced Moderation & Audit Logs', () => {
 
     const delGuildRes = await app.request(`/v1/guilds/${guild.id}`, {
       method: 'DELETE',
-      headers: { Authorization: owner.token },
+      headers: { Authorization: owner.token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'Password123!' }),
     });
     expect(delGuildRes.status).toBe(204);
     expect(await storage.statObject(guildKey)).toBeNull();

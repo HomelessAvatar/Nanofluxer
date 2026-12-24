@@ -8,6 +8,8 @@ import { BadRequestError, ValidationError } from '../core/Errors';
 import { type AppEnv, requireAuth } from './AuthMiddleware';
 import type { AuthService, SessionOrigin } from './AuthService';
 import { DesktopHandoffService } from './DesktopHandoffService';
+import { enforceSudo, SudoProofSchema } from './MfaController';
+import type { MfaService } from './MfaService';
 import type { OidcService } from './OidcService';
 
 const USERNAME_REGEX = /^[a-zA-Z0-9_]+$/;
@@ -208,38 +210,41 @@ const FlowStartBodySchema = z.object({
 const FlowVerifyCodeBodySchema = z.object({
   ticket: z.string().trim().min(1).max(256),
   code: z.string().trim().min(1).max(32),
+  original_proof: z.string().trim().min(1).max(256).optional(),
 });
 
 const FlowTicketBodySchema = z.object({
   ticket: z.string().trim().min(1).max(256),
 });
 
-const EmailChangeRequestNewBodySchema = z.object({
-  ticket: z.string().trim().min(1).max(256),
-  email: z.string().trim().email().max(254),
-});
+const NewEmailSchema = z.string().trim().email().max(254);
 
-const EmailChangeBouncedRequestNewBodySchema = z.object({
-  email: z.string().trim().email().max(254),
-  password: z.string().min(1).max(256).optional(),
-  ticket: z.string().trim().min(1).max(256).optional(),
-});
-
-const EmailChangeApplyBodySchema = z.object({
-  email_token: z.string().trim().min(1).max(256),
-  password: z.string().min(1).max(256).optional(),
-});
-
-const PasswordChangeCompleteBodySchema = z
+const EmailChangeRequestNewBodySchema = z
   .object({
     ticket: z.string().trim().min(1).max(256),
-    new_password: z.string().min(8).max(256).optional(),
-    password: z.string().min(8).max(256).optional(),
+    new_email: NewEmailSchema.optional(),
+    email: NewEmailSchema.optional(),
+    original_proof: z.string().trim().min(1).max(256).optional(),
   })
-  .refine((v) => Boolean(v.new_password || v.password), {
-    message: 'New password is required',
-    path: ['new_password'],
-  });
+  .refine((v) => Boolean(v.new_email ?? v.email), { message: 'New email is required', path: ['new_email'] });
+
+const EmailChangeBouncedRequestNewBodySchema = z
+  .object({
+    new_email: NewEmailSchema.optional(),
+    email: NewEmailSchema.optional(),
+    password: z.string().min(1).max(256).optional(),
+  })
+  .refine((v) => Boolean(v.new_email ?? v.email), { message: 'New email is required', path: ['new_email'] });
+
+const EmailChangeApplyBodySchema = SudoProofSchema.extend({
+  email_token: z.string().trim().min(1).max(256),
+});
+
+const PasswordChangeCompleteBodySchema = SudoProofSchema.extend({
+  ticket: z.string().trim().min(1).max(256),
+  verification_proof: z.string().trim().min(1).max(256).optional(),
+  new_password: z.string().min(8).max(256),
+});
 
 async function parseJsonBody<T extends z.ZodTypeAny>(
   ctx: Context<AppEnv>,
@@ -289,12 +294,13 @@ function resolveOrigin(ctx: Context<AppEnv>, trustProxy: boolean): SessionOrigin
 export interface AuthControllerDeps {
   authService: AuthService;
   oidcService?: OidcService;
+  mfaService: MfaService;
   config: AppConfig;
 }
 
 /** Registers local authentication, OIDC/SSO, and current-user (`/users/@me`) endpoints on the Hono router. */
 export function AuthController(app: Hono<AppEnv>, deps: AuthControllerDeps): void {
-  const { authService, oidcService, config } = deps;
+  const { authService, oidcService, mfaService, config } = deps;
   const trustProxy = config.server.trustProxy;
   const handoffService = new DesktopHandoffService(authService);
 
@@ -480,7 +486,7 @@ export function AuthController(app: Hono<AppEnv>, deps: AuthControllerDeps): voi
   app.patch('/users/@me', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const body = await parseJsonBody(ctx, UpdateCurrentUserBodySchema);
-    const updated = await authService.updateCurrentUser(user.id, body);
+    const updated = await authService.updateCurrentUser(user.id, body, ctx.get('authSession')?.id);
     return ctx.json(updated);
   });
 
@@ -579,7 +585,7 @@ export function AuthController(app: Hono<AppEnv>, deps: AuthControllerDeps): voi
   app.post('/users/@me/email-change/request-new', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const body = await parseJsonBody(ctx, EmailChangeRequestNewBodySchema);
-    return ctx.json(await authService.requestNewEmailChange(user.id, body.ticket, body.email));
+    return ctx.json(await authService.requestNewEmailChange(user.id, body.ticket, (body.new_email ?? body.email)!, body.original_proof));
   });
 
   app.post('/users/@me/email-change/resend-new', requireAuth, async (ctx) => {
@@ -592,13 +598,13 @@ export function AuthController(app: Hono<AppEnv>, deps: AuthControllerDeps): voi
   app.post('/users/@me/email-change/verify-new', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const body = await parseJsonBody(ctx, FlowVerifyCodeBodySchema);
-    return ctx.json(authService.verifyNewEmailChange(user.id, body.ticket, body.code));
+    return ctx.json(authService.verifyNewEmailChange(user.id, body.ticket, body.code, body.original_proof));
   });
 
   app.post('/users/@me/email-change/bounced/request-new', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const body = await parseJsonBody(ctx, EmailChangeBouncedRequestNewBodySchema);
-    return ctx.json(await authService.requestBouncedNewEmailChange(user.id, body));
+    return ctx.json(await authService.requestBouncedNewEmailChange(user.id, { email: (body.new_email ?? body.email)!, password: body.password }));
   });
 
   app.post('/users/@me/email-change/bounced/resend-new', requireAuth, async (ctx) => {
@@ -611,13 +617,16 @@ export function AuthController(app: Hono<AppEnv>, deps: AuthControllerDeps): voi
   app.post('/users/@me/email-change/bounced/verify-new', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const body = await parseJsonBody(ctx, FlowVerifyCodeBodySchema);
-    return ctx.json(authService.verifyNewEmailChange(user.id, body.ticket, body.code));
+    return ctx.json(authService.verifyBouncedNewEmailChange(user.id, body.ticket, body.code));
   });
 
   app.post('/users/@me/email-change/apply', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const body = await parseJsonBody(ctx, EmailChangeApplyBodySchema);
-    return ctx.json(await authService.applyEmailChange(user.id, body));
+    if (!authService.isFlowPasswordVerified(user.id, 'email_change_token', body.email_token)) {
+      await enforceSudo(ctx, mfaService, body);
+    }
+    return ctx.json(authService.applyEmailChange(user.id, body.email_token));
   });
 
   app.post('/users/@me/password-change/start', requireAuth, async (ctx) => {
@@ -642,7 +651,19 @@ export function AuthController(app: Hono<AppEnv>, deps: AuthControllerDeps): voi
   app.post('/users/@me/password-change/complete', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const body = await parseJsonBody(ctx, PasswordChangeCompleteBodySchema);
-    await authService.completePasswordChange(user.id, body.ticket, (body.new_password ?? body.password)!);
-    return ctx.body(null, 204);
+    if (!authService.isFlowPasswordVerified(user.id, 'password_change', body.ticket)) {
+      await enforceSudo(ctx, mfaService, body);
+    }
+    const session = ctx.get('authSession')!;
+    await authService.completePasswordChange(user.id, {
+      ticket: body.ticket,
+      newPassword: body.new_password,
+      verificationProof: body.verification_proof,
+      currentSessionId: session.id,
+    });
+    return ctx.json({
+      token: ctx.get('authToken')!,
+      auth_session_id_hash: authService.getSessionIdHash(session.id),
+    });
   });
 }

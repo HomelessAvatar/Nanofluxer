@@ -995,11 +995,19 @@ describe('Voice, DM Calls & LiveKit Integration', () => {
       'screen_share_audio',
     ]);
 
-    const streamKey = `guild:1:${alice.userId}`;
+    const bob = await registerUser(harness.baseUrl, 'stream_viewer');
+    const { guildId, voiceChannelId } = await setupGuildWithVoice(harness.baseUrl, alice.token, bob.token);
+    const aliceConn = await connectAndIdentify(harness, alice.token);
+    aliceConn.client.send({
+      op: GatewayOpcodes.VOICE_STATE_UPDATE,
+      d: { guild_id: guildId, channel_id: voiceChannelId },
+    });
+    const server = await aliceConn.client.waitFor((f) => f.t === 'VOICE_SERVER_UPDATE');
+    const streamKey = `${guildId}:${voiceChannelId}:${server.d.connection_id}`;
     const urlRes = await fetch(`${harness.baseUrl}/v1/streams/${encodeURIComponent(streamKey)}/preview/upload-url`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: alice.token },
-      body: JSON.stringify({ channel_id: '123456', content_type: 'image/jpeg' }),
+      body: JSON.stringify({ channel_id: voiceChannelId, content_type: 'image/jpeg' }),
     });
     expect(urlRes.status).toBe(200);
     const urlBody = (await urlRes.json()) as { upload_url: string; method: string };
@@ -1012,6 +1020,14 @@ describe('Voice, DM Calls & LiveKit Integration', () => {
       body: jpegBytes,
     });
     expect(putRes.status).toBe(204);
+
+    // Viewers of the channel may watch, but only the streamer may replace the preview, and outsiders see nothing.
+    const outsider = await registerUser(harness.baseUrl, 'stream_outsider');
+    const previewUrl = `${harness.baseUrl}/v1/streams/${encodeURIComponent(streamKey)}/preview`;
+    expect((await fetch(previewUrl, { headers: { Authorization: bob.token } })).status).toBe(200);
+    expect((await fetch(previewUrl, { method: 'DELETE', headers: { Authorization: bob.token } })).status).toBe(403);
+    expect((await fetch(previewUrl, { headers: { Authorization: outsider.token } })).status).toBe(403);
+    expect((await fetch(`${harness.baseUrl}/v1/streams/bogus/preview`, { headers: { Authorization: bob.token } })).status).toBe(400);
 
     const getPreview = await fetch(`${harness.baseUrl}/v1/streams/${encodeURIComponent(streamKey)}/preview`, {
       headers: { Authorization: alice.token },
@@ -1103,6 +1119,11 @@ describe('Voice, DM Calls & LiveKit Integration', () => {
       (f) => f.t === 'VOICE_STATE_UPDATE' && f.d?.user_id === bob.userId && f.d?.channel_id === voice2.id,
     );
     expect(moveEvent.d.channel_id).toBe(voice2.id);
+    // The old token is bound to the old room, so a move must hand out a new one.
+    const moveServer = await bobConn.client.waitFor((f) => f.t === 'VOICE_SERVER_UPDATE');
+    expect(moveServer.d.channel_id).toBe(voice2.id);
+    const moveClaims = await jwtVerify(moveServer.d.token, new TextEncoder().encode(LIVEKIT_API_SECRET));
+    expect((moveClaims.payload.video as { room: string }).room).toBe(`guild_${guildId}_channel_${voice2.id}`);
     expect(harness.store.getUserVoiceState(bob.userId)?.channelId).toBe(voice2.id);
 
     // Bob can update @me suppress without mod perms -> 204 + VOICE_STATE_UPDATE
@@ -1117,5 +1138,82 @@ describe('Voice, DM Calls & LiveKit Integration', () => {
     );
     expect(suppressEvent.d.suppress).toBe(true);
     expect(harness.store.getUserVoiceState(bob.userId)?.suppress).toBe(true);
+  });
+
+  test('kicking, muting and stale rejoins reach the LiveKit room, not only the voice state', async () => {
+    const harness = createVoiceHarness();
+    const alice = await registerUser(harness.baseUrl, 'lk_alice');
+    const bob = await registerUser(harness.baseUrl, 'lk_bob');
+    const { guildId, voiceChannelId } = await setupGuildWithVoice(harness.baseUrl, alice.token, bob.token);
+    const bobConn = await connectAndIdentify(harness, bob.token);
+    bobConn.client.send({
+      op: GatewayOpcodes.VOICE_STATE_UPDATE,
+      d: { guild_id: guildId, channel_id: voiceChannelId },
+    });
+    const server = await bobConn.client.waitFor((f) => f.t === 'VOICE_SERVER_UPDATE');
+    const identity = `user_${bob.userId}_${server.d.connection_id}`;
+    const room = `guild_${guildId}_channel_${voiceChannelId}`;
+
+    const calls: Array<{ method: string; body: Record<string, any> }> = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      const marker = '/twirp/livekit.RoomService/';
+      if (!url.includes(marker)) return originalFetch(input, init);
+      calls.push({ method: url.split(marker)[1]!, body: JSON.parse(String(init?.body)) });
+      return new Response('{}');
+    }) as typeof fetch;
+    try {
+      const mute = await fetch(`${harness.baseUrl}/v1/guilds/${guildId}/voice-states/${bob.userId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+        body: JSON.stringify({ mute: true }),
+      });
+      expect(mute.status).toBe(204);
+      await harness.liveKitService.settleRoomOperations();
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.method).toBe('UpdateParticipant');
+      expect(calls[0]?.body).toMatchObject({ room, identity });
+      expect(calls[0]?.body.permission.can_publish_sources).not.toContain('MICROPHONE');
+
+      const kick = await fetch(`${harness.baseUrl}/v1/guilds/${guildId}/members/${bob.userId}`, {
+        method: 'DELETE',
+        headers: { Authorization: alice.token },
+      });
+      expect(kick.status).toBe(204);
+      await harness.liveKitService.settleRoomOperations();
+      expect(calls.slice(1)).toEqual([{ method: 'RemoveParticipant', body: { room, identity } }]);
+
+      // The kicked user still holds a valid token and comes back.
+      const body = JSON.stringify({
+        event: 'participant_joined',
+        room: { name: room },
+        participant: {
+          identity,
+          metadata: JSON.stringify({
+            user_id: bob.userId,
+            channel_id: voiceChannelId,
+            guild_id: guildId,
+            connection_id: server.d.connection_id,
+          }),
+        },
+      });
+      const webhookToken = await new SignJWT({ sha256: createHash('sha256').update(body).digest('base64') })
+        .setProtectedHeader({ alg: 'HS256' })
+        .setIssuer(LIVEKIT_API_KEY)
+        .setExpirationTime('1m')
+        .sign(new TextEncoder().encode(LIVEKIT_API_SECRET));
+      const webhook = await fetch(`${harness.baseUrl}/internal/livekit/webhook`, {
+        method: 'POST',
+        headers: { Authorization: webhookToken },
+        body,
+      });
+      expect(webhook.status).toBe(200);
+      await harness.liveKitService.settleRoomOperations();
+      expect(calls).toHaveLength(3);
+      expect(calls[2]?.body).toEqual({ room, identity });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

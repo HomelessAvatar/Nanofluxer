@@ -19,7 +19,7 @@ bun run dev
 # Typecheck
 bunx tsc --noEmit
 
-# Run full test suite (26 files, in-memory SQLite)
+# Run full test suite (27 files, in-memory SQLite)
 bun test
 
 # Run a single test file
@@ -53,8 +53,8 @@ When adding an endpoint or debugging a client error (Web, Desktop, or Android):
 
 ## Adding Database Migrations
 
-1. Add a new sequentially numbered SQL file under `src/db/migrations/` (next available: `0007_<name>.sql`).
-2. Never make breaking edits to already-released migration files (`0001`..`0006`).
+1. Add a new sequentially numbered SQL file under `src/db/migrations/` (next available: `0008_<name>.sql`).
+2. Never make breaking edits to already-released migration files (`0001`..`0007`).
 3. Verify that both fresh `:memory:` databases and upgrades from previous schemas pass `bun test tests/db/Database.test.ts`.
 
 ## Release Checklist

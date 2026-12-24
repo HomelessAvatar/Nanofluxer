@@ -645,7 +645,7 @@ export function AdminController(app: Hono<AppEnv>, deps: AdminControllerDeps): v
         db.sqlite
           .query(
             `UPDATE user_mfa
-             SET totp_enabled = 0, totp_secret = NULL, backup_codes_json = '[]', updated_at = ?
+             SET totp_enabled = 0, webauthn_enabled = 0, totp_secret = NULL, backup_codes_json = '[]', updated_at = ?
              WHERE user_id = ?`,
           )
           .run(new Date().toISOString(), userId);
@@ -727,6 +727,9 @@ export function AdminController(app: Hono<AppEnv>, deps: AdminControllerDeps): v
       body.password !== undefined ? await Bun.password.hash(body.password, { algorithm: 'argon2id' }) : null;
 
     db.writeTransaction(() => {
+      if (body.disabled !== undefined) {
+        db.sqlite.query('UPDATE users SET self_disabled = 0 WHERE id = ?').run(targetId);
+      }
       if (newPasswordHash !== null) {
         db.sqlite
           .query(
@@ -745,10 +748,12 @@ export function AdminController(app: Hono<AppEnv>, deps: AdminControllerDeps): v
           .run(nextAdmin, nextDisabled, nextEmailVerified, targetId);
       }
 
-      if (nextDisabled === 1) {
+      if (nextDisabled === 1 || newPasswordHash !== null) {
         db.sqlite
-          .query("UPDATE sessions SET revoked_at = datetime('now') WHERE user_id = ? AND revoked_at IS NULL")
-          .run(targetId);
+          .query(
+            "UPDATE sessions SET revoked_at = datetime('now') WHERE user_id = ? AND revoked_at IS NULL AND id IS NOT ?",
+          )
+          .run(targetId, targetId === actor.id ? (ctx.get('authSession')?.id ?? null) : null);
       }
     });
 
@@ -1093,7 +1098,8 @@ export function AdminController(app: Hono<AppEnv>, deps: AdminControllerDeps): v
         .run(body.owner_id, guildId);
     });
     const updated = db.sqlite.query('SELECT * FROM guilds WHERE id = ?').get(guildId) as Record<string, unknown>;
-    deps.bus?.emit('GUILD_UPDATE', { id: guildId, ...updated });
+    // Clients must get the public shape, not the raw database row.
+    if (deps.guildService) deps.guildService.emitGuildUpdate(guildId, body.owner_id);
     return ctx.json(updated);
   });
 

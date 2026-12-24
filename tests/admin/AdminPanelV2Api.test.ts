@@ -517,7 +517,22 @@ describe('Admin Panel v2 API — Part 1 (System, Backup, Users, Guilds, Invites)
       body: JSON.stringify({ login: 'bob@example.com', password: 'NewBobPassword456!' }),
     });
     expect(bobAuth.status).toBe(200);
-    const { token: bobToken } = (await bobAuth.json()) as { token: string };
+    const { token: staleToken } = (await bobAuth.json()) as { token: string };
+
+    // A password reset by an admin signs the account out everywhere
+    const resetRes = await app.request(`/admin/api/users/${createdUser.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admin.token}` },
+      body: JSON.stringify({ password: 'ThirdBobPassword789!' }),
+    });
+    expect(resetRes.status).toBe(200);
+    expect((await app.request('/v1/users/@me', { headers: { Authorization: staleToken } })).status).toBe(401);
+    const bobReauth = await app.request('/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ login: 'bob@example.com', password: 'ThirdBobPassword789!' }),
+    });
+    const { token: bobToken } = (await bobReauth.json()) as { token: string };
 
     const bobGuildRes = await app.request('/v1/guilds', {
       method: 'POST',

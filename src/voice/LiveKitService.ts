@@ -131,6 +131,10 @@ interface UserCallerRow {
 const DEFAULT_LIVEKIT_URL = 'ws://127.0.0.1:17880';
 const DEFAULT_TOKEN_TTL_SECONDS = 600;
 const WEBHOOK_CLOCK_TOLERANCE_SECONDS = 60;
+const ROOM_SERVICE_TIMEOUT_MS = 1000;
+/** How long a client that left by itself, or lost its Gateway socket, may stay in the media room. */
+const VOLUNTARY_LEAVE_GRACE_MS = 30_000;
+const MOVE_GRACE_MS = 5_000;
 const DEFAULT_RTC_REGIONS: ReadonlyArray<RtcRegionInfo> = [
   { id: 'default', name: 'Default', emoji: '🌐' },
 ];
@@ -312,6 +316,8 @@ export class LiveKitService {
   private readonly apiSecret: string;
   private readonly secretKeyBytes: Uint8Array;
   private readonly connectionIdsByUser = new Map<string, string>();
+  private readonly roomsByUser = new Map<string, string>();
+  private readonly pendingRoomOperations = new Set<Promise<void>>();
   private readonly activeCalls = new Map<string, ActiveDmCall>();
 
   constructor(deps: LiveKitServiceDeps) {
@@ -329,7 +335,7 @@ export class LiveKitService {
     if (this.bus) {
       this.bus.on('CHANNEL_DELETE', (payload) => {
         for (const state of this.store.getChannelVoiceStates(payload.id)) {
-          this.cleanupUserVoiceState(state.userId);
+          this.disconnectUser(state.userId);
         }
       });
       this.bus.on('GUILD_MEMBER_REMOVE', (payload) => {
@@ -337,12 +343,16 @@ export class LiveKitService {
         if (!removedUserId) return;
         const state = this.store.getUserVoiceState(removedUserId);
         if (state && state.guildId === payload.guild_id) {
-          this.cleanupUserVoiceState(removedUserId);
+          this.disconnectUser(removedUserId);
         }
+      });
+      // Other services, such as moderation, clear the voice state themselves and only announce it here.
+      this.bus.on('VOICE_STATE_UPDATE', (payload) => {
+        if (payload.channel_id === null) this.releaseParticipant(payload.user_id, 0);
       });
       this.bus.on('GUILD_DELETE', (payload) => {
         for (const state of this.store.getGuildVoiceStates(payload.id)) {
-          this.cleanupUserVoiceState(state.userId);
+          this.disconnectUser(state.userId);
         }
       });
     }
@@ -497,8 +507,139 @@ export class LiveKitService {
     this.cleanupUserVoiceState(ctx.userId, ctx.sessionId);
   }
 
+  /** Calls the LiveKit RoomService. Failures are ignored because the SFU may be offline or the user already gone. */
+  private callRoomService(method: string, room: string, body: Record<string, unknown>): void {
+    const internalUrl = this.config.voice.livekitInternalUrl.trim().replace(/\/+$/, '');
+    if (!this.config.voice.enabled || !internalUrl) return;
+    const run = async () => {
+      try {
+        const nowSec = Math.floor(Date.now() / 1000);
+        const token = await new SignJWT({ video: { roomAdmin: true, room } })
+          .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
+          .setIssuer(this.apiKey)
+          .setIssuedAt(nowSec)
+          .setNotBefore(nowSec)
+          .setExpirationTime(nowSec + 60)
+          .sign(this.secretKeyBytes);
+        await fetch(`${internalUrl}/twirp/livekit.RoomService/${method}`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ room, ...body }),
+          signal: AbortSignal.timeout(ROOM_SERVICE_TIMEOUT_MS),
+        });
+      } catch {
+        // Best effort.
+      }
+    };
+    const operation = run();
+    this.pendingRoomOperations.add(operation);
+    void operation.finally(() => this.pendingRoomOperations.delete(operation));
+  }
+
+  /** Waits for LiveKit calls that are already in flight. */
+  async settleRoomOperations(): Promise<void> {
+    await Promise.allSettled([...this.pendingRoomOperations]);
+  }
+
+  /** Forgets the tracked media connection of a user and removes it from the LiveKit room after `delayMs`. */
+  private releaseParticipant(userId: string, delayMs: number): void {
+    const room = this.roomsByUser.get(userId);
+    const identity = this.getParticipantIdentity(userId);
+    this.roomsByUser.delete(userId);
+    this.connectionIdsByUser.delete(userId);
+    if (!room || !identity) return;
+    const remove = () => {
+      const isActiveAgain = this.roomsByUser.get(userId) === room && this.getParticipantIdentity(userId) === identity;
+      if (!isActiveAgain) this.callRoomService('RemoveParticipant', room, { identity });
+    };
+    if (delayMs === 0) {
+      remove();
+    } else {
+      setTimeout(remove, delayMs).unref();
+    }
+  }
+
+  private trackParticipant(userId: string, guildId: string | null, channelId: string, connectionId: string): void {
+    const room = this.getRoomName(guildId, channelId);
+    const previousConnection = this.connectionIdsByUser.get(userId);
+    if (previousConnection && (previousConnection !== connectionId || this.roomsByUser.get(userId) !== room)) {
+      this.releaseParticipant(userId, MOVE_GRACE_MS);
+    }
+    this.connectionIdsByUser.set(userId, connectionId);
+    this.roomsByUser.set(userId, room);
+  }
+
+  /** Applies the current server mute, deafen and speak permission to a connected guild participant. */
+  syncParticipantPermissions(userId: string): void {
+    const state = this.store.getUserVoiceState(userId);
+    const room = this.roomsByUser.get(userId);
+    const identity = this.getParticipantIdentity(userId);
+    if (!state?.guildId || !room || !identity) return;
+    const perms = computeChannelPermissions(this.db, state.guildId, state.channelId, userId);
+    const canStream = hasPermission(perms, PermissionBits.STREAM);
+    const sources = computeLiveKitPublishSources({
+      canSpeak: hasPermission(perms, PermissionBits.SPEAK) && !state.mute && !state.suppress,
+      canStream,
+      canVideo: canStream,
+    });
+    this.callRoomService('UpdateParticipant', room, {
+      identity,
+      permission: {
+        can_subscribe: !state.deaf,
+        can_publish: !state.deaf && sources.length > 0,
+        can_publish_data: !state.deaf,
+        can_publish_sources: sources.map((source) => source.toUpperCase()),
+      },
+      attributes: { server_mute: state.mute ? 'true' : '' },
+    });
+  }
+
+  /** Ends a user's voice session on behalf of the server and removes them from the media room right away. */
+  disconnectUser(userId: string): VoiceStateEntry | null {
+    return this.cleanupUserVoiceState(userId, undefined, 0);
+  }
+
+  /** Checks access to a `<guild_id|dm>:<channel_id>:<connection_id>` stream; writing requires owning the stream. */
+  assertStreamAccess(userId: string, streamKey: string, mode: 'read' | 'write', bodyChannelId?: string): void {
+    const match = /^(dm|\d+):(\d+):([^:]+)$/.exec(streamKey);
+    if (!match) {
+      throw new BadRequestError({ code: APIErrorCodes.INVALID_REQUEST, message: 'Invalid stream key format' });
+    }
+    const [, scope, channelId, connectionId] = match as unknown as [string, string, string, string];
+    if (bodyChannelId !== undefined && bodyChannelId !== channelId) {
+      throw new BadRequestError({ code: APIErrorCodes.INVALID_REQUEST, message: 'Stream key does not match channel' });
+    }
+    const channel = this.db.sqlite.query('SELECT guild_id FROM channels WHERE id = ?').get(channelId) as {
+      guild_id: string | null;
+    } | null;
+    if (!channel || (channel.guild_id ?? 'dm') !== scope) {
+      throw new NotFoundError({ code: APIErrorCodes.UNKNOWN_CHANNEL, message: 'Unknown channel' });
+    }
+    if (channel.guild_id) {
+      const perms = computeChannelPermissions(this.db, channel.guild_id, channelId, userId);
+      const required = [PermissionBits.VIEW_CHANNEL, PermissionBits.CONNECT];
+      if (mode === 'write') required.push(PermissionBits.STREAM);
+      if (required.some((bit) => !hasPermission(perms, bit))) throw new MissingPermissionsError();
+    } else if (
+      !this.db.sqlite.query('SELECT 1 FROM dm_recipients WHERE channel_id = ? AND user_id = ?').get(channelId, userId)
+    ) {
+      throw new MissingAccessError();
+    }
+    if (
+      mode === 'write' &&
+      (this.store.getUserVoiceState(userId)?.channelId !== channelId ||
+        this.connectionIdsByUser.get(userId) !== connectionId)
+    ) {
+      throw new MissingAccessError();
+    }
+  }
+
   /** Clears a user's voice state in `EphemeralStore` (optionally scoped to `expectedSessionId`) and broadcasts leave. */
-  cleanupUserVoiceState(userId: string, expectedSessionId?: string): VoiceStateEntry | null {
+  cleanupUserVoiceState(
+    userId: string,
+    expectedSessionId?: string,
+    removalDelayMs = VOLUNTARY_LEAVE_GRACE_MS,
+  ): VoiceStateEntry | null {
     const existing = this.store.getUserVoiceState(userId);
     if (!existing) {
       return null;
@@ -508,7 +649,7 @@ export class LiveKitService {
     }
 
     this.store.clearUserVoiceState(userId);
-    this.connectionIdsByUser.delete(userId);
+    this.releaseParticipant(userId, removalDelayMs);
 
     this.bus?.emit('VOICE_STATE_UPDATE', {
       user_id: userId,
@@ -700,7 +841,7 @@ export class LiveKitService {
     this.db.sqlite.query('DELETE FROM stage_instances WHERE channel_id = ?').run(channelId);
     if (disconnectAll) {
       for (const state of this.store.getChannelVoiceStates(channelId)) {
-        this.cleanupUserVoiceState(state.userId);
+        this.disconnectUser(state.userId);
       }
     }
     this.bus?.emit('STAGE_INSTANCE_DELETE', {
@@ -711,7 +852,7 @@ export class LiveKitService {
   }
 
   /** Updates a guild member's voice state (server mute/deaf/move or self-suppress) and broadcasts VOICE_STATE_UPDATE. */
-  updateGuildVoiceState(
+  async updateGuildVoiceState(
     actorId: string,
     guildId: string,
     targetUserIdParam: string,
@@ -721,7 +862,7 @@ export class LiveKitService {
       deaf?: boolean;
       suppress?: boolean;
     },
-  ): void {
+  ): Promise<void> {
     const guild = this.db.sqlite.query('SELECT id FROM guilds WHERE id = ?').get(guildId);
     if (!guild) {
       throw new NotFoundError({ code: APIErrorCodes.UNKNOWN_GUILD, message: 'Unknown guild' });
@@ -761,14 +902,30 @@ export class LiveKitService {
             message: 'Channel is not a guild voice channel',
           });
         }
+        const destinationPerms = computeChannelPermissions(this.db, guildId, targetChannel.id, actorId);
+        if (
+          !hasPermission(destinationPerms, PermissionBits.VIEW_CHANNEL) ||
+          !hasPermission(destinationPerms, PermissionBits.CONNECT)
+        ) {
+          throw new MissingPermissionsError();
+        }
       }
+    }
+    // Members may silence themselves, but only someone allowed to speak can lift the suppression.
+    if (
+      input.suppress === false &&
+      targetUserId === actorId &&
+      !hasPermission(perms, PermissionBits.SPEAK) &&
+      !hasPermission(perms, PermissionBits.MUTE_MEMBERS)
+    ) {
+      throw new MissingPermissionsError();
     }
     if (input.suppress !== undefined && targetUserId !== actorId && !hasPermission(perms, PermissionBits.MUTE_MEMBERS)) {
       throw new MissingPermissionsError();
     }
 
     if (input.channel_id === null) {
-      this.cleanupUserVoiceState(targetUserId);
+      this.disconnectUser(targetUserId);
       return;
     }
 
@@ -797,6 +954,9 @@ export class LiveKitService {
       suppress: nextSuppress,
     })!;
 
+    const isMoving = nextChannelId !== existing.channelId;
+    // A LiveKit token is bound to one room, so a move needs a new media connection.
+    if (isMoving) this.trackParticipant(targetUserId, guildId, nextChannelId, randomUUID());
     const connectionId = this.connectionIdsByUser.get(targetUserId);
     const memberRow = this.getGuildMember(guildId, targetUserId);
     const memberPayload = memberRow ? this.serializeGuildMember(guildId, memberRow) : undefined;
@@ -809,6 +969,45 @@ export class LiveKitService {
         session_id: string;
       },
     );
+    if (!isMoving) {
+      this.syncParticipantPermissions(targetUserId);
+      return;
+    }
+    if (!memberRow || !connectionId) return;
+    const targetPerms = computeChannelPermissions(this.db, guildId, nextChannelId, targetUserId);
+    await this.sendGuildVoiceServer(memberRow, guildId, nextChannelId, connectionId, {
+      canSpeak: hasPermission(targetPerms, PermissionBits.SPEAK) && !nextSuppress,
+      canStream: hasPermission(targetPerms, PermissionBits.STREAM),
+      mute: nextMute,
+      deaf: nextDeaf,
+    });
+  }
+
+  /** Mints a room token for a guild member and sends it with `VOICE_SERVER_UPDATE`. */
+  private async sendGuildVoiceServer(
+    member: GuildMemberRow,
+    guildId: string,
+    channelId: string,
+    connectionId: string,
+    grants: { canSpeak: boolean; canStream: boolean; mute: boolean; deaf: boolean },
+  ): Promise<void> {
+    const minted = await this.mintParticipantToken({
+      userId: member.user_id,
+      guildId,
+      channelId,
+      connectionId,
+      ...grants,
+      canVideo: grants.canStream,
+      name: member.nick ?? member.global_name ?? member.username,
+    });
+    this.bus?.emit('VOICE_SERVER_UPDATE', {
+      token: minted.token,
+      guild_id: guildId,
+      channel_id: channelId,
+      connection_id: minted.connectionId,
+      endpoint: minted.endpoint,
+      user_id: member.user_id,
+    });
   }
 
   /** Checks whether `userId` can initiate/ring a call in DM or Group DM `channelId`. */
@@ -919,7 +1118,7 @@ export class LiveKitService {
   endCall(userId: string, channelId: string): void {
     this.requireCallChannel(userId, channelId);
     for (const state of this.store.getChannelVoiceStates(channelId)) {
-      this.cleanupUserVoiceState(state.userId);
+      this.disconnectUser(state.userId);
     }
     if (this.activeCalls.delete(channelId)) {
       this.bus?.emit('CALL_DELETE', { channel_id: channelId });
@@ -1023,6 +1222,20 @@ export class LiveKitService {
       return { handled: true, event: eventName };
     }
 
+    if (eventName === 'participant_joined') {
+      // A token stays valid for a few minutes, so someone just disconnected could otherwise come back with it.
+      const participant = payload.participant as { identity?: string; metadata?: string } | undefined;
+      const roomName = (payload.room as { name?: string } | undefined)?.name;
+      const meta = participant?.metadata ? parseParticipantMetadata(participant.metadata) : null;
+      if (meta && participant?.identity && roomName) {
+        const isExpected =
+          this.roomsByUser.get(meta.userId) === roomName &&
+          this.getParticipantIdentity(meta.userId) === participant.identity;
+        if (!isExpected) this.callRoomService('RemoveParticipant', roomName, { identity: participant.identity });
+      }
+      return { handled: true, event: eventName };
+    }
+
     if (eventName === 'room_finished') {
       const room = payload.room as { name?: string } | undefined;
       if (room?.name && room.name.startsWith('dm_channel_')) {
@@ -1112,7 +1325,7 @@ export class LiveKitService {
     const connectionId = isJoiningChannel
       ? (typeof ctx.data.connection_id === 'string' && ctx.data.connection_id ? ctx.data.connection_id : randomUUID())
       : (this.connectionIdsByUser.get(ctx.userId) ?? randomUUID());
-    this.connectionIdsByUser.set(ctx.userId, connectionId);
+    this.trackParticipant(ctx.userId, guildId, channel.id, connectionId);
 
     const entry = this.store.setVoiceState({
       userId: ctx.userId,
@@ -1137,27 +1350,7 @@ export class LiveKitService {
     });
 
     if (isJoiningChannel) {
-      const minted = await this.mintParticipantToken({
-        userId: ctx.userId,
-        guildId,
-        channelId: channel.id,
-        connectionId,
-        canSpeak,
-        canStream,
-        canVideo,
-        mute,
-        deaf,
-        name: memberRow.nick ?? memberRow.global_name ?? memberRow.username,
-      });
-
-      this.bus?.emit('VOICE_SERVER_UPDATE', {
-        token: minted.token,
-        guild_id: guildId,
-        channel_id: channel.id,
-        connection_id: minted.connectionId,
-        endpoint: minted.endpoint,
-        user_id: ctx.userId,
-      });
+      await this.sendGuildVoiceServer(memberRow, guildId, channel.id, connectionId, { canSpeak, canStream, mute, deaf });
     }
   }
 
@@ -1195,7 +1388,7 @@ export class LiveKitService {
     const connectionId = isJoiningChannel
       ? (typeof ctx.data.connection_id === 'string' && ctx.data.connection_id ? ctx.data.connection_id : randomUUID())
       : (this.connectionIdsByUser.get(ctx.userId) ?? randomUUID());
-    this.connectionIdsByUser.set(ctx.userId, connectionId);
+    this.trackParticipant(ctx.userId, null, channel.id, connectionId);
 
     const entry = this.store.setVoiceState({
       userId: ctx.userId,

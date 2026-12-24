@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type { Hono } from 'hono';
-import { SignJWT } from 'jose';
 import { z } from 'zod';
 import type { AppEnv } from '../auth/AuthMiddleware';
 import {
@@ -122,45 +121,6 @@ const REPORT_SELECT_FIELDS = `
   r.reason, r.status, r.resolved_by, ru.username AS resolved_by_username,
   r.resolution_note, r.created_at, r.resolved_at
 `;
-
-async function tryRemoveLiveKitParticipant(
-  deps: AdminControllerDeps,
-  room: string,
-  identity: string,
-): Promise<void> {
-  const { voice } = deps.config;
-  if (!voice.enabled || !voice.livekitInternalUrl || !voice.livekitApiKey || !voice.livekitApiSecret) {
-    return;
-  }
-  try {
-    const nowSec = Math.floor(Date.now() / 1000);
-    const token = await new SignJWT({
-      video: {
-        roomAdmin: true,
-        room,
-      },
-    })
-      .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
-      .setIssuer(voice.livekitApiKey)
-      .setIssuedAt(nowSec)
-      .setNotBefore(nowSec)
-      .setExpirationTime(nowSec + 60)
-      .sign(new TextEncoder().encode(voice.livekitApiSecret));
-
-    const baseUrl = voice.livekitInternalUrl.replace(/\/+$/, '');
-    await fetch(`${baseUrl}/twirp/livekit.RoomService/RemoveParticipant`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ room, identity }),
-      signal: AbortSignal.timeout(500),
-    });
-  } catch {
-    // Best-effort: LiveKit HTTP API may be offline in tests or local setups.
-  }
-}
 
 /** Registers Admin Panel v2 moderation, voice, message, ban, report, and system-DM routes. */
 export function registerAdminModerationRoutes(
@@ -308,14 +268,14 @@ export function registerAdminModerationRoutes(
       suppress: updated.suppress,
       ...(updated.guildId === null ? { _dmChannelId: updated.channelId } : {}),
     });
+    deps.liveKitService?.syncParticipantPermissions(userId);
     return ctx.json({ user_id: userId, mute: updated.mute, deaf: updated.deaf });
   });
 
   app.delete('/admin/api/voice/users/:user_id', async (ctx) => {
     const userId = ctx.req.param('user_id');
 
-    const participantIdentity = deps.liveKitService?.getParticipantIdentity(userId) ?? `user_${userId}`;
-    let removed = deps.liveKitService ? deps.liveKitService.cleanupUserVoiceState(userId) : null;
+    let removed = deps.liveKitService ? deps.liveKitService.disconnectUser(userId) : null;
     if (!deps.liveKitService && deps.store) {
       removed = deps.store.clearUserVoiceState(userId);
       if (removed) {
@@ -343,10 +303,7 @@ export function registerAdminModerationRoutes(
       });
     }
 
-    if (deps.liveKitService) {
-      const room = deps.liveKitService.getRoomName(removed.guildId, removed.channelId);
-      await tryRemoveLiveKitParticipant(deps, room, participantIdentity);
-    }
+    await deps.liveKitService?.settleRoomOperations();
 
     return ctx.body(null, HttpStatus.NO_CONTENT);
   });

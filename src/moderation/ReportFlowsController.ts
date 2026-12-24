@@ -4,9 +4,10 @@ import type { Hono } from 'hono';
 import { z } from 'zod';
 import { type AppEnv, requireAuth } from '../auth/AuthMiddleware';
 import { APIErrorCodes } from '../core/Constants';
-import { BadRequestError, ValidationError } from '../core/Errors';
+import { BadRequestError, NotFoundError, ValidationError } from '../core/Errors';
 import type { SnowflakeGenerator } from '../core/Snowflake';
 import type { AppDatabase } from '../db/Database';
+import { canReadChannelHistory } from '../message/MessageService';
 
 export interface ReportFlowsControllerDeps {
   db: AppDatabase;
@@ -179,14 +180,17 @@ export function ReportFlowsController(app: Hono<AppEnv>, deps: ReportFlowsContro
     const user = ctx.get('user')!;
     const body = await parseJson(ctx.req.text(), MessageSubmissionSchema);
     const ch = db.sqlite
-      .query('SELECT guild_id FROM channels WHERE id = ?')
-      .get(body.channel_id) as { guild_id: string | null } | null;
+      .query('SELECT guild_id FROM messages WHERE id = ? AND channel_id = ?')
+      .get(body.message_id, body.channel_id) as { guild_id: string | null } | null;
+    if (!ch || !canReadChannelHistory(db, body.channel_id, user.id)) {
+      throw new NotFoundError({ code: APIErrorCodes.UNKNOWN_MESSAGE, message: 'Unknown message' });
+    }
     return ctx.json(
       recordSubmission({
         reporterId: user.id,
         targetType: 'message',
         targetId: body.message_id,
-        guildId: ch?.guild_id ?? null,
+        guildId: ch.guild_id,
         channelId: body.channel_id,
         revisionHash: body.revision_hash,
         steps: body.steps,
@@ -197,6 +201,9 @@ export function ReportFlowsController(app: Hono<AppEnv>, deps: ReportFlowsContro
   app.post('/reports/flows/user/submissions', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const body = await parseJson(ctx.req.text(), UserSubmissionSchema);
+    if (!db.sqlite.query('SELECT 1 FROM users WHERE id = ?').get(body.user_id)) {
+      throw new NotFoundError({ code: APIErrorCodes.UNKNOWN_USER, message: 'Unknown user' });
+    }
     return ctx.json(
       recordSubmission({
         reporterId: user.id,
@@ -213,6 +220,9 @@ export function ReportFlowsController(app: Hono<AppEnv>, deps: ReportFlowsContro
   app.post('/reports/flows/guild/submissions', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const body = await parseJson(ctx.req.text(), GuildSubmissionSchema);
+    if (!db.sqlite.query('SELECT 1 FROM guilds WHERE id = ?').get(body.guild_id)) {
+      throw new NotFoundError({ code: APIErrorCodes.UNKNOWN_GUILD, message: 'Unknown guild' });
+    }
     return ctx.json(
       recordSubmission({
         reporterId: user.id,

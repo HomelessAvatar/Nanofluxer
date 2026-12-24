@@ -34,6 +34,8 @@ export interface UserRecord {
   is_bot: number;
   is_instance_admin: number;
   disabled: number;
+  /** Set when the owner disabled the account; the next successful sign-in lifts it. */
+  self_disabled: number;
   date_of_birth: string | null;
   created_at: string;
   updated_at: string;
@@ -77,7 +79,7 @@ export interface UserPrivateResponse extends UserPartialResponse {
   banner: string | null;
   banner_color: number | null;
   mfa_enabled: boolean;
-  authenticator_types: string[];
+  authenticator_types: number[];
   verified: boolean;
   premium_type: number;
   premium_since: string | null;
@@ -288,6 +290,7 @@ export interface AuthTokenResult {
 export interface MfaLoginTicketResult {
   mfa: true;
   ticket: string;
+  allowed_methods: string[];
   totp: boolean;
   webauthn: boolean;
   backup_codes: boolean;
@@ -315,6 +318,39 @@ export interface LoginInput {
 export interface SessionOrigin {
   ipAddress?: string | null;
   userAgent?: string | null;
+}
+
+/** Authenticator type IDs used by Fluxer clients. */
+const AUTHENTICATOR_TYPE_TOTP = 0;
+const AUTHENTICATOR_TYPE_WEBAUTHN = 2;
+
+const FLOW_CODE_ATTEMPT_LIMIT = 10;
+const FLOW_CODE_ATTEMPT_WINDOW_MS = 10 * 60 * 1000;
+const FLOW_TTL_MS = 15 * 60 * 1000;
+const FLOW_RESEND_DELAY_MS = 30 * 1000;
+
+interface EmailChangeFlow {
+  userId: string;
+  bounced: boolean;
+  passwordVerified: boolean;
+  originalProof: string | null;
+  originalCodeHash: string | null;
+  newEmail: string | null;
+  newCodeHash: string | null;
+}
+
+interface EmailChangeToken {
+  userId: string;
+  newEmail: string;
+  emailVerified: boolean;
+  passwordVerified: boolean;
+}
+
+interface PasswordChangeFlow {
+  userId: string;
+  passwordVerified: boolean;
+  proof: string | null;
+  codeHash: string | null;
 }
 
 export interface AuthServiceDeps {
@@ -384,7 +420,8 @@ function createDefaultUserSettings(): UserSettingsResponse {
 function createDefaultUserGuildSettings(guildId: string | null): UserGuildSettingsResponse {
   return {
     guild_id: guildId,
-    message_notifications: 0,
+    // 3 inherits the guild default.
+    message_notifications: 3,
     muted: false,
     mute_config: null,
     mobile_push: true,
@@ -472,6 +509,11 @@ function calculateAgeYears(dateOfBirth: string): number | null {
   return age;
 }
 
+/** Whether an administrator blocked the account, as opposed to its owner pausing it. */
+export function isLockedOut(user: Pick<UserRecord, 'disabled' | 'self_disabled'>): boolean {
+  return Boolean(user.disabled) && !user.self_disabled;
+}
+
 /** Handles local argon2id authentication, sessions, registration modes, and verification/reset email tokens. */
 export class AuthService {
   private readonly db: AppDatabase;
@@ -521,6 +563,7 @@ export class AuthService {
     if (this.db.sqlite.query('SELECT 1 FROM user_webauthn_credentials WHERE user_id = ? LIMIT 1').get(user.id)) {
       traits.push('passkey');
     }
+    const authenticatorTypes = this.getSecondFactors(user.id).types;
 
     return {
       ...this.toPartialUser(user),
@@ -535,8 +578,8 @@ export class AuthService {
       accent_color: user.accent_color,
       banner: user.banner_hash,
       banner_color: null,
-      mfa_enabled: false,
-      authenticator_types: [],
+      mfa_enabled: authenticatorTypes.length > 0,
+      authenticator_types: authenticatorTypes,
       verified: Boolean(user.email_verified),
       premium_type: 0,
       premium_since: null,
@@ -762,12 +805,7 @@ export class AuthService {
   }
 
   async login(input: LoginInput, origin: SessionOrigin = {}): Promise<LoginResult> {
-    if (getInstanceSettings(this.db, this.config).registration_mode === 'sso_only') {
-      throw new ForbiddenError({
-        code: APIErrorCodes.SSO_REQUIRED,
-        message: 'Local sign-in is disabled; please sign in with SSO',
-      });
-    }
+    this.assertLocalSignInAllowed();
 
     const rawIdentifier = (input.email ?? input.login ?? '').trim();
     const normalized = rawIdentifier.toLowerCase();
@@ -785,8 +823,8 @@ export class AuthService {
     const user = normalized.includes('@')
       ? this.getUserByEmail(normalized)
       : ((this.db.sqlite
-          .query('SELECT * FROM users WHERE LOWER(email) = ? OR LOWER(username) = ? LIMIT 1')
-          .get(normalized, normalized) as UserRecord | null) ?? null);
+          .query('SELECT * FROM users WHERE LOWER(username) = ? AND is_bot = 0 ORDER BY discriminator ASC, id ASC LIMIT 1')
+          .get(normalized) as UserRecord | null) ?? null);
 
     if (!user || !user.password_hash) {
       await Bun.password.verify(input.password, await this.getDummyHash());
@@ -794,7 +832,7 @@ export class AuthService {
       throw this.invalidCredentialsError(field);
     }
 
-    if (user.disabled) {
+    if (isLockedOut(user)) {
       throw new ForbiddenError({
         code: APIErrorCodes.ACCESS_DENIED,
         message: 'Account is disabled',
@@ -825,37 +863,59 @@ export class AuthService {
       });
     }
 
-    const mfaRow = this.db.sqlite
-      .query('SELECT totp_enabled, backup_codes_json FROM user_mfa WHERE user_id = ?')
-      .get(user.id) as { totp_enabled: number; backup_codes_json: string } | null;
-    const hasTotp = Boolean(mfaRow?.totp_enabled);
-    const hasWebAuthn = Boolean(
+    return this.createMfaChallenge(user, origin) ?? this.createSessionForUser(user, origin);
+  }
+
+  /** Rejects password and passkey sign-in while the instance only accepts SSO. */
+  assertLocalSignInAllowed(): void {
+    if (getInstanceSettings(this.db, this.config).registration_mode === 'sso_only') {
+      throw new ForbiddenError({
+        code: APIErrorCodes.SSO_REQUIRED,
+        message: 'Local sign-in is disabled; please sign in with SSO',
+      });
+    }
+  }
+
+  private getSecondFactors(userId: string): { types: number[]; hasBackupCodes: boolean } {
+    const row = this.db.sqlite
+      .query('SELECT totp_enabled, webauthn_enabled, backup_codes_json FROM user_mfa WHERE user_id = ?')
+      .get(userId) as { totp_enabled: number; webauthn_enabled: number; backup_codes_json: string } | null;
+    if (!row) return { types: [], hasBackupCodes: false };
+    const types: number[] = [];
+    if (row.totp_enabled) types.push(AUTHENTICATOR_TYPE_TOTP);
+    if (row.webauthn_enabled) types.push(AUTHENTICATOR_TYPE_WEBAUTHN);
+    let hasBackupCodes = false;
+    try {
+      const parsed = JSON.parse(row.backup_codes_json || '[]') as Array<{ consumed?: boolean }>;
+      hasBackupCodes = Array.isArray(parsed) && parsed.some((c) => !c.consumed);
+    } catch {
+      hasBackupCodes = false;
+    }
+    return { types, hasBackupCodes };
+  }
+
+  /** Issues an MFA ticket when the account has a second factor turned on, otherwise returns null. */
+  private createMfaChallenge(user: UserRecord, origin: SessionOrigin): MfaLoginTicketResult | null {
+    const { types, hasBackupCodes } = this.getSecondFactors(user.id);
+    if (types.length === 0) return null;
+    const totp = types.includes(AUTHENTICATOR_TYPE_TOTP);
+    const webauthn = Boolean(
       this.db.sqlite.query('SELECT 1 FROM user_webauthn_credentials WHERE user_id = ? LIMIT 1').get(user.id),
     );
-    if (hasTotp) {
-      const ticket = randomBytes(24).toString('base64url');
-      this.store.putFlowState(
-        `mfa_ticket:${ticket}`,
-        { userId: user.id, origin },
-        5 * 60 * 1000,
-      );
-      let hasBackupCodes = false;
-      try {
-        const parsed = JSON.parse(mfaRow?.backup_codes_json || '[]') as Array<{ consumed?: boolean }>;
-        hasBackupCodes = Array.isArray(parsed) && parsed.some((c) => !c.consumed);
-      } catch {
-        hasBackupCodes = false;
-      }
-      return {
-        mfa: true,
-        ticket,
-        totp: true,
-        webauthn: hasWebAuthn,
-        backup_codes: hasBackupCodes,
-      };
-    }
-
-    return this.createSessionForUser(user, origin);
+    const ticket = randomBytes(24).toString('base64url');
+    this.store.putFlowState(`mfa_ticket:${ticket}`, { userId: user.id, origin }, 5 * 60 * 1000);
+    return {
+      mfa: true,
+      ticket,
+      allowed_methods: [
+        ...(totp ? ['totp'] : []),
+        ...(webauthn ? ['webauthn'] : []),
+        ...(hasBackupCodes ? ['backup_codes'] : []),
+      ],
+      totp,
+      webauthn,
+      backup_codes: hasBackupCodes,
+    };
   }
 
   private invalidCredentialsError(field: 'email' | 'login'): ValidationError {
@@ -875,6 +935,9 @@ export class AuthService {
     const expiresAtIso = new Date(nowMs + 30 * 24 * 60 * 60 * 1000).toISOString();
 
     this.db.writeTransaction(() => {
+      this.db.sqlite
+        .query('UPDATE users SET disabled = 0, self_disabled = 0 WHERE id = ? AND self_disabled = 1')
+        .run(user.id);
       this.db.sqlite
         .query(
           `INSERT INTO sessions (id, user_id, token_hash, user_agent, ip_address, intents, created_at, last_used_at, expires_at)
@@ -922,6 +985,18 @@ export class AuthService {
       .run(nowIso, nextExpiresAt, session.id);
 
     return { session: { ...session, last_used_at: nowIso, expires_at: nextExpiresAt }, user };
+  }
+
+  /** Read-only check that a token still maps to a live session of an enabled account. */
+  isSessionActive(token: string): boolean {
+    const row = this.db.sqlite
+      .query(
+        `SELECT s.expires_at FROM sessions s
+         JOIN users u ON u.id = s.user_id
+         WHERE s.token_hash = ? AND s.revoked_at IS NULL AND u.disabled = 0`,
+      )
+      .get(sha256Hex(token)) as { expires_at: string } | null;
+    return row !== null && !isExpired(row.expires_at);
   }
 
   getEphemeralStore(): EphemeralStore {
@@ -1000,7 +1075,7 @@ export class AuthService {
   async forgotPassword(rawEmail: string): Promise<void> {
     this.assertEmailDriverEnabled();
     const user = this.getUserByEmail(rawEmail);
-    if (!user || !user.email || user.disabled || user.is_bot) {
+    if (!user || !user.email || isLockedOut(user) || user.is_bot) {
       return;
     }
 
@@ -1040,8 +1115,9 @@ export class AuthService {
     return { valid: true };
   }
 
-  async resetPassword(token: string, newPassword: string, origin: SessionOrigin = {}): Promise<AuthTokenResult> {
+  async resetPassword(token: string, newPassword: string, origin: SessionOrigin = {}): Promise<LoginResult> {
     this.assertEmailDriverEnabled();
+    this.assertLocalSignInAllowed();
     const tokenHash = sha256Hex(token);
     const passwordHash = await Bun.password.hash(newPassword, { algorithm: 'argon2id' });
     const nowIso = new Date().toISOString();
@@ -1064,7 +1140,7 @@ export class AuthService {
       }
 
       const targetUser = this.getUserById(row.user_id);
-      if (!targetUser || targetUser.disabled || targetUser.is_bot) {
+      if (!targetUser || isLockedOut(targetUser) || targetUser.is_bot) {
         throw ValidationError.fromPath('token', APIErrorCodes.INVALID_TOKEN, 'Invalid or expired reset token');
       }
 
@@ -1086,7 +1162,7 @@ export class AuthService {
       return this.getUserById(row.user_id)!;
     });
 
-    return this.createSessionForUser(user, origin);
+    return this.createMfaChallenge(user, origin) ?? this.createSessionForUser(user, origin);
   }
 
   getUserSettings(userId: string): UserSettingsResponse {
@@ -1149,10 +1225,26 @@ export class AuthService {
     return updated;
   }
 
-  async updateCurrentUser(userId: string, input: UpdateCurrentUserInput): Promise<UserPrivateResponse> {
+  setDateOfBirth(userId: string, dateOfBirth: string): UserPrivateResponse {
+    this.db.sqlite
+      .query('UPDATE users SET date_of_birth = ?, updated_at = ? WHERE id = ?')
+      .run(dateOfBirth, new Date().toISOString(), userId);
+    const privateUser = this.toPrivateUser(this.getUserById(userId)!);
+    this.bus?.emit('USER_UPDATE', { ...privateUser });
+    return privateUser;
+  }
+
+  async updateCurrentUser(
+    userId: string,
+    input: UpdateCurrentUserInput,
+    currentSessionId?: string,
+  ): Promise<UserPrivateResponse> {
     const existing = this.getUserById(userId);
     if (!existing) {
       throw new NotFoundError({ message: 'User not found' });
+    }
+    if (input.new_password !== undefined && existing.password_hash) {
+      this.consumeFlowAttempt(userId);
     }
 
     let nextPasswordHash = existing.password_hash;
@@ -1220,6 +1312,9 @@ export class AuthService {
           nowIso,
           userId,
         );
+      if (input.new_password !== undefined) {
+        this.revokeOtherSessions(userId, currentSessionId);
+      }
 
       return this.getUserById(userId)!;
     });
@@ -1578,274 +1673,252 @@ export class AuthService {
     }
   }
 
-  async startEmailChange(
-    userId: string,
-    password?: string,
-  ): Promise<{ ticket: string; email: string | null; requires_original_verification: boolean }> {
+  private revokeOtherSessions(userId: string, keepSessionId?: string): void {
+    this.db.sqlite
+      .query('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND id != ? AND revoked_at IS NULL')
+      .run(new Date().toISOString(), userId, keepSessionId ?? '');
+  }
+
+  /** Counts a guess at an emailed code or current password; throws once the per-account budget is spent. */
+  private consumeFlowAttempt(userId: string): void {
+    const bucket = this.store.consumeRateLimit(
+      `flow_attempt:${userId}`,
+      FLOW_CODE_ATTEMPT_LIMIT,
+      FLOW_CODE_ATTEMPT_WINDOW_MS,
+    );
+    if (!bucket.allowed) {
+      throw new RateLimitError({
+        retryAfterSeconds: bucket.retryAfterSeconds,
+        message: 'Too many verification attempts',
+      });
+    }
+  }
+
+  private assertFlowCode(userId: string, code: string, expectedHash: string | null): void {
+    this.consumeFlowAttempt(userId);
+    if (!expectedHash || sha256Hex(code.trim()) !== expectedHash) {
+      throw ValidationError.fromPath('code', APIErrorCodes.INVALID_TOKEN, 'Invalid verification code');
+    }
+  }
+
+  /** Verifies a password supplied up front; returns false when none was given so the final step must ask for proof. */
+  private async checkOptionalPassword(user: UserRecord, password?: string): Promise<boolean> {
+    if (user.password_hash === null || password === undefined) return false;
+    this.consumeFlowAttempt(user.id);
+    await this.verifyPasswordIfSet(user, password);
+    return true;
+  }
+
+  private canDeliverEmail(): boolean {
+    return this.config.email.driver !== 'none';
+  }
+
+  private flowCodeTimes(): { expiresAt: string; resendAt: string } {
+    const now = Date.now();
+    return {
+      expiresAt: new Date(now + FLOW_TTL_MS).toISOString(),
+      resendAt: new Date(now + FLOW_RESEND_DELAY_MS).toISOString(),
+    };
+  }
+
+  private getEmailChangeFlow(userId: string, ticket: string): EmailChangeFlow {
+    const flow = this.store.getFlowState<EmailChangeFlow>(`email_change:${ticket}`);
+    if (!flow || flow.userId !== userId) {
+      throw ValidationError.fromPath('ticket', APIErrorCodes.INVALID_TOKEN, 'Invalid or expired email change ticket');
+    }
+    return flow;
+  }
+
+  private putEmailChangeFlow(ticket: string, flow: EmailChangeFlow): void {
+    this.store.putFlowState(`email_change:${ticket}`, flow, FLOW_TTL_MS);
+  }
+
+  private assertEmailAvailable(email: string, userId: string): void {
+    const taken = this.db.sqlite
+      .query('SELECT id FROM users WHERE LOWER(email) = LOWER(?) AND id != ?')
+      .get(email, userId) as { id: string } | null;
+    if (taken) {
+      throw ValidationError.fromPath('email', 'EMAIL_ALREADY_IN_USE', 'Email is already in use');
+    }
+  }
+
+  async startEmailChange(userId: string, password?: string): Promise<Record<string, unknown>> {
     const user = this.getUserById(userId);
     if (!user) {
       throw new NotFoundError({ message: 'User not found' });
     }
-    await this.verifyPasswordIfSet(user, password);
+    const passwordVerified = await this.checkOptionalPassword(user, password);
 
     const ticket = randomBytes(24).toString('base64url');
-    const requiresOriginal = Boolean(user.email);
+    // Without a mail driver no code can ever arrive, so the current address cannot be challenged.
+    const requiresOriginal = Boolean(user.email) && this.canDeliverEmail();
     let originalCodeHash: string | null = null;
 
-    if (user.email) {
+    if (user.email && requiresOriginal) {
       const code = this.generateVerificationCode();
       originalCodeHash = sha256Hex(code);
       await this.sendFlowCode(user.email, 'Verify your current email address', code);
     }
 
-    this.store.putFlowState(`email_change:${ticket}`, {
+    const originalProof = requiresOriginal ? null : randomBytes(24).toString('base64url');
+    this.putEmailChangeFlow(ticket, {
       userId: user.id,
       bounced: false,
-      originalVerified: !requiresOriginal,
+      passwordVerified,
+      originalProof,
       originalCodeHash,
-      newEmail: null as string | null,
-      newCodeHash: null as string | null,
+      newEmail: null,
+      newCodeHash: null,
     });
 
+    const times = this.flowCodeTimes();
     return {
       ticket,
-      email: user.email,
-      requires_original_verification: requiresOriginal,
+      require_original: requiresOriginal,
+      original_email: user.email,
+      original_proof: originalProof,
+      original_code_expires_at: requiresOriginal ? times.expiresAt : null,
+      resend_available_at: requiresOriginal ? times.resendAt : null,
     };
   }
 
-  verifyOriginalEmailChange(userId: string, ticket: string, code: string): { ticket: string; verified: boolean } {
-    const key = `email_change:${ticket}`;
-    const flow = this.store.getFlowState<{
-      userId: string;
-      bounced: boolean;
-      originalVerified: boolean;
-      originalCodeHash: string | null;
-      newEmail: string | null;
-      newCodeHash: string | null;
-    }>(key);
-
-    if (!flow || flow.userId !== userId) {
-      throw ValidationError.fromPath('ticket', APIErrorCodes.INVALID_TOKEN, 'Invalid or expired email change ticket');
-    }
-    if (!flow.originalCodeHash || sha256Hex(code.trim()) !== flow.originalCodeHash) {
-      throw ValidationError.fromPath('code', APIErrorCodes.INVALID_TOKEN, 'Invalid verification code');
-    }
-
-    this.store.putFlowState(key, {
-      ...flow,
-      originalVerified: true,
-      originalCodeHash: null,
-    });
-
-    return { ticket, verified: true };
+  verifyOriginalEmailChange(userId: string, ticket: string, code: string): { original_proof: string } {
+    const flow = this.getEmailChangeFlow(userId, ticket);
+    this.assertFlowCode(userId, code, flow.originalCodeHash);
+    const originalProof = randomBytes(24).toString('base64url');
+    this.putEmailChangeFlow(ticket, { ...flow, originalProof, originalCodeHash: null });
+    return { original_proof: originalProof };
   }
 
   async resendOriginalEmailChange(userId: string, ticket: string): Promise<void> {
     const user = this.getUserById(userId);
-    const key = `email_change:${ticket}`;
-    const flow = this.store.getFlowState<{
-      userId: string;
-      bounced: boolean;
-      originalVerified: boolean;
-      originalCodeHash: string | null;
-      newEmail: string | null;
-      newCodeHash: string | null;
-    }>(key);
-
-    if (!user || !user.email || !flow || flow.userId !== userId) {
+    const flow = this.getEmailChangeFlow(userId, ticket);
+    if (!user?.email || flow.originalProof) {
       throw ValidationError.fromPath('ticket', APIErrorCodes.INVALID_TOKEN, 'Invalid or expired email change ticket');
     }
-
     const code = this.generateVerificationCode();
-    this.store.putFlowState(key, {
-      ...flow,
-      originalCodeHash: sha256Hex(code),
-    });
+    this.putEmailChangeFlow(ticket, { ...flow, originalCodeHash: sha256Hex(code) });
     await this.sendFlowCode(user.email, 'Verify your current email address', code);
+  }
+
+  private assertOriginalProof(flow: EmailChangeFlow, proof?: string): void {
+    if (!flow.originalProof || (proof !== undefined && proof !== flow.originalProof)) {
+      throw new BadRequestError({
+        code: APIErrorCodes.BAD_REQUEST,
+        message: 'Original email must be verified first',
+      });
+    }
   }
 
   async requestNewEmailChange(
     userId: string,
     ticket: string,
     rawEmail: string,
-  ): Promise<{ ticket: string; email: string }> {
-    const key = `email_change:${ticket}`;
-    const flow = this.store.getFlowState<{
-      userId: string;
-      bounced: boolean;
-      originalVerified: boolean;
-      originalCodeHash: string | null;
-      newEmail: string | null;
-      newCodeHash: string | null;
-    }>(key);
-
-    if (!flow || flow.userId !== userId) {
-      throw ValidationError.fromPath('ticket', APIErrorCodes.INVALID_TOKEN, 'Invalid or expired email change ticket');
-    }
-    if (!flow.originalVerified) {
-      throw new BadRequestError({
-        code: APIErrorCodes.BAD_REQUEST,
-        message: 'Original email must be verified first',
-      });
-    }
-
+    originalProof?: string,
+  ): Promise<Record<string, unknown>> {
+    const flow = this.getEmailChangeFlow(userId, ticket);
+    this.assertOriginalProof(flow, originalProof);
     const newEmail = rawEmail.trim().toLowerCase();
-    const existing = this.db.sqlite
-      .query('SELECT id FROM users WHERE LOWER(email) = LOWER(?) AND id != ?')
-      .get(newEmail, userId) as { id: string } | null;
-    if (existing) {
-      throw ValidationError.fromPath('email', 'EMAIL_ALREADY_IN_USE', 'Email is already in use');
-    }
+    this.assertEmailAvailable(newEmail, userId);
+    return this.issueNewEmailCode(ticket, { ...flow, newEmail });
+  }
 
+  private async issueNewEmailCode(
+    ticket: string,
+    flow: EmailChangeFlow & { newEmail: string },
+  ): Promise<Record<string, unknown>> {
     const code = this.generateVerificationCode();
-    this.store.putFlowState(key, {
-      ...flow,
-      newEmail,
-      newCodeHash: sha256Hex(code),
-    });
-    await this.sendFlowCode(newEmail, 'Verify your new email address', code);
-
-    return { ticket, email: newEmail };
+    this.putEmailChangeFlow(ticket, { ...flow, newCodeHash: sha256Hex(code) });
+    await this.sendFlowCode(flow.newEmail, 'Verify your new email address', code);
+    const times = this.flowCodeTimes();
+    return {
+      ticket,
+      new_email: flow.newEmail,
+      new_code_expires_at: times.expiresAt,
+      resend_available_at: times.resendAt,
+    };
   }
 
   async requestBouncedNewEmailChange(
     userId: string,
-    input: { email: string; password?: string; ticket?: string },
-  ): Promise<{ ticket: string; email: string }> {
+    input: { email: string; password?: string },
+  ): Promise<Record<string, unknown>> {
     const user = this.getUserById(userId);
     if (!user) {
       throw new NotFoundError({ message: 'User not found' });
     }
-
-    let ticket = input.ticket;
-    if (ticket) {
-      const existingFlow = this.store.getFlowState<{ userId: string }>(`email_change:${ticket}`);
-      if (!existingFlow || existingFlow.userId !== userId) {
-        throw ValidationError.fromPath('ticket', APIErrorCodes.INVALID_TOKEN, 'Invalid or expired email change ticket');
-      }
-    } else {
-      await this.verifyPasswordIfSet(user, input.password);
-      ticket = randomBytes(24).toString('base64url');
-    }
+    // Skips the check on the current address, so an up-front password is mandatory here.
+    this.consumeFlowAttempt(userId);
+    await this.verifyPasswordIfSet(user, input.password);
 
     const newEmail = input.email.trim().toLowerCase();
-    const existing = this.db.sqlite
-      .query('SELECT id FROM users WHERE LOWER(email) = LOWER(?) AND id != ?')
-      .get(newEmail, userId) as { id: string } | null;
-    if (existing) {
-      throw ValidationError.fromPath('email', 'EMAIL_ALREADY_IN_USE', 'Email is already in use');
-    }
-
-    const code = this.generateVerificationCode();
-    this.store.putFlowState(`email_change:${ticket}`, {
+    this.assertEmailAvailable(newEmail, userId);
+    return this.issueNewEmailCode(randomBytes(24).toString('base64url'), {
       userId: user.id,
       bounced: true,
-      originalVerified: true,
+      passwordVerified: true,
+      originalProof: randomBytes(24).toString('base64url'),
       originalCodeHash: null,
       newEmail,
-      newCodeHash: sha256Hex(code),
+      newCodeHash: null,
     });
-    await this.sendFlowCode(newEmail, 'Verify your new email address', code);
-
-    return { ticket, email: newEmail };
   }
 
   async resendNewEmailChange(userId: string, ticket: string): Promise<void> {
-    const key = `email_change:${ticket}`;
-    const flow = this.store.getFlowState<{
-      userId: string;
-      bounced: boolean;
-      originalVerified: boolean;
-      originalCodeHash: string | null;
-      newEmail: string | null;
-      newCodeHash: string | null;
-    }>(key);
-
-    if (!flow || flow.userId !== userId || !flow.newEmail) {
+    const flow = this.getEmailChangeFlow(userId, ticket);
+    if (!flow.newEmail) {
       throw ValidationError.fromPath('ticket', APIErrorCodes.INVALID_TOKEN, 'Invalid or expired email change ticket');
     }
-
-    const code = this.generateVerificationCode();
-    this.store.putFlowState(key, {
-      ...flow,
-      newCodeHash: sha256Hex(code),
-    });
-    await this.sendFlowCode(flow.newEmail, 'Verify your new email address', code);
+    await this.issueNewEmailCode(ticket, { ...flow, newEmail: flow.newEmail });
   }
 
-  verifyNewEmailChange(userId: string, ticket: string, code: string): UserPrivateResponse {
-    const key = `email_change:${ticket}`;
-    const flow = this.store.getFlowState<{
-      userId: string;
-      bounced: boolean;
-      originalVerified: boolean;
-      originalCodeHash: string | null;
-      newEmail: string | null;
-      newCodeHash: string | null;
-    }>(key);
-
-    if (!flow || flow.userId !== userId || !flow.originalVerified || !flow.newEmail || !flow.newCodeHash) {
+  /** Confirms the code sent to the new address and returns the token that `applyEmailChange` consumes. */
+  verifyNewEmailChange(userId: string, ticket: string, code: string, originalProof?: string): { email_token: string } {
+    const flow = this.getEmailChangeFlow(userId, ticket);
+    this.assertOriginalProof(flow, originalProof);
+    if (!flow.newEmail || !flow.newCodeHash) {
       throw ValidationError.fromPath('ticket', APIErrorCodes.INVALID_TOKEN, 'Invalid or expired email change ticket');
     }
-    if (sha256Hex(code.trim()) !== flow.newCodeHash) {
-      throw ValidationError.fromPath('code', APIErrorCodes.INVALID_TOKEN, 'Invalid verification code');
+    const emailVerified = this.canDeliverEmail();
+    if (emailVerified) {
+      this.assertFlowCode(userId, code, flow.newCodeHash);
     }
 
-    const nowIso = new Date().toISOString();
-    const updatedUser = this.db.writeTransaction(() => {
-      const taken = this.db.sqlite
-        .query('SELECT id FROM users WHERE LOWER(email) = LOWER(?) AND id != ?')
-        .get(flow.newEmail, userId) as { id: string } | null;
-      if (taken) {
-        throw ValidationError.fromPath('email', 'EMAIL_ALREADY_IN_USE', 'Email is already in use');
-      }
-
-      this.db.sqlite
-        .query('UPDATE users SET email = ?, email_verified = 1, updated_at = ? WHERE id = ?')
-        .run(flow.newEmail, nowIso, userId);
-
-      return this.getUserById(userId)!;
-    });
-
-    this.store.deleteFlowState(key);
-    const privateUser = this.toPrivateUser(updatedUser);
-    this.bus?.emit('USER_UPDATE', { ...privateUser });
-    return privateUser;
+    this.store.deleteFlowState(`email_change:${ticket}`);
+    const emailToken = randomBytes(24).toString('base64url');
+    this.store.putFlowState<EmailChangeToken>(
+      `email_change_token:${emailToken}`,
+      { userId, newEmail: flow.newEmail, emailVerified, passwordVerified: flow.passwordVerified },
+      FLOW_TTL_MS,
+    );
+    return { email_token: emailToken };
   }
 
-  async applyEmailChange(
-    userId: string,
-    input: { email_token: string; password?: string },
-  ): Promise<UserPrivateResponse> {
-    const user = this.getUserById(userId);
-    if (!user) {
-      throw new NotFoundError({ message: 'User not found' });
+  verifyBouncedNewEmailChange(userId: string, ticket: string, code: string): UserPrivateResponse {
+    if (!this.getEmailChangeFlow(userId, ticket).bounced) {
+      throw ValidationError.fromPath('ticket', APIErrorCodes.INVALID_TOKEN, 'Invalid or expired email change ticket');
     }
-    await this.verifyPasswordIfSet(user, input.password);
+    return this.applyEmailChange(userId, this.verifyNewEmailChange(userId, ticket, code).email_token);
+  }
 
-    const key = `email_change:${input.email_token}`;
-    const flow = this.store.getFlowState<{
-      userId: string;
-      newEmail: string | null;
-      originalVerified: boolean;
-    }>(key);
+  /** True when the account password was already confirmed while starting this flow. */
+  isFlowPasswordVerified(userId: string, kind: 'email_change_token' | 'password_change', id: string): boolean {
+    const flow = this.store.getFlowState<{ userId: string; passwordVerified: boolean }>(`${kind}:${id}`);
+    return flow !== undefined && flow.userId === userId && flow.passwordVerified;
+  }
 
-    if (!flow || flow.userId !== userId || !flow.newEmail) {
+  applyEmailChange(userId: string, emailToken: string): UserPrivateResponse {
+    const key = `email_change_token:${emailToken}`;
+    const change = this.store.getFlowState<EmailChangeToken>(key);
+    if (!change || change.userId !== userId) {
       throw ValidationError.fromPath('email_token', APIErrorCodes.INVALID_TOKEN, 'Invalid or expired email change token');
     }
 
-    const nowIso = new Date().toISOString();
     const updatedUser = this.db.writeTransaction(() => {
-      const taken = this.db.sqlite
-        .query('SELECT id FROM users WHERE LOWER(email) = LOWER(?) AND id != ?')
-        .get(flow.newEmail, userId) as { id: string } | null;
-      if (taken) {
-        throw ValidationError.fromPath('email', 'EMAIL_ALREADY_IN_USE', 'Email is already in use');
-      }
+      this.assertEmailAvailable(change.newEmail, userId);
       this.db.sqlite
-        .query('UPDATE users SET email = ?, email_verified = 1, updated_at = ? WHERE id = ?')
-        .run(flow.newEmail, nowIso, userId);
+        .query('UPDATE users SET email = ?, email_verified = ?, updated_at = ? WHERE id = ?')
+        .run(change.newEmail, change.emailVerified ? 1 : 0, new Date().toISOString(), userId);
       return this.getUserById(userId)!;
     });
 
@@ -1855,111 +1928,97 @@ export class AuthService {
     return privateUser;
   }
 
-  async startPasswordChange(
-    userId: string,
-    password?: string,
-  ): Promise<{ ticket: string; requires_verification: boolean }> {
+  private getPasswordChangeFlow(userId: string, ticket: string): PasswordChangeFlow {
+    const flow = this.store.getFlowState<PasswordChangeFlow>(`password_change:${ticket}`);
+    if (!flow || flow.userId !== userId) {
+      throw ValidationError.fromPath('ticket', APIErrorCodes.INVALID_TOKEN, 'Invalid or expired password change ticket');
+    }
+    return flow;
+  }
+
+  private putPasswordChangeFlow(ticket: string, flow: PasswordChangeFlow): void {
+    this.store.putFlowState(`password_change:${ticket}`, flow, FLOW_TTL_MS);
+  }
+
+  async startPasswordChange(userId: string, password?: string): Promise<Record<string, unknown>> {
     const user = this.getUserById(userId);
     if (!user) {
       throw new NotFoundError({ message: 'User not found' });
     }
-    await this.verifyPasswordIfSet(user, password);
+    const passwordVerified = await this.checkOptionalPassword(user, password);
 
     const ticket = randomBytes(24).toString('base64url');
-    const requiresVerification = Boolean(user.email);
+    const requiresVerification = Boolean(user.email) && this.canDeliverEmail();
     let codeHash: string | null = null;
 
-    if (user.email) {
+    if (user.email && requiresVerification) {
       const code = this.generateVerificationCode();
       codeHash = sha256Hex(code);
       await this.sendFlowCode(user.email, 'Verify your password change request', code);
     }
-
-    this.store.putFlowState(`password_change:${ticket}`, {
+    this.putPasswordChangeFlow(ticket, {
       userId: user.id,
-      verified: !requiresVerification,
+      passwordVerified,
+      proof: requiresVerification ? null : randomBytes(24).toString('base64url'),
       codeHash,
     });
 
-    return { ticket, requires_verification: requiresVerification };
+    const times = this.flowCodeTimes();
+    return {
+      ticket,
+      code_expires_at: times.expiresAt,
+      resend_available_at: requiresVerification ? times.resendAt : null,
+      requires_verification: requiresVerification,
+    };
   }
 
-  verifyPasswordChange(userId: string, ticket: string, code: string): { ticket: string; verified: boolean } {
-    const key = `password_change:${ticket}`;
-    const flow = this.store.getFlowState<{
-      userId: string;
-      verified: boolean;
-      codeHash: string | null;
-    }>(key);
-
-    if (!flow || flow.userId !== userId) {
-      throw ValidationError.fromPath('ticket', APIErrorCodes.INVALID_TOKEN, 'Invalid or expired password change ticket');
+  verifyPasswordChange(userId: string, ticket: string, code: string): { verification_proof: string } {
+    const flow = this.getPasswordChangeFlow(userId, ticket);
+    if (flow.proof) {
+      return { verification_proof: flow.proof };
     }
-    if (!flow.codeHash || sha256Hex(code.trim()) !== flow.codeHash) {
-      throw ValidationError.fromPath('code', APIErrorCodes.INVALID_TOKEN, 'Invalid verification code');
-    }
-
-    this.store.putFlowState(key, {
-      ...flow,
-      verified: true,
-      codeHash: null,
-    });
-
-    return { ticket, verified: true };
+    this.assertFlowCode(userId, code, flow.codeHash);
+    const proof = randomBytes(24).toString('base64url');
+    this.putPasswordChangeFlow(ticket, { ...flow, proof, codeHash: null });
+    return { verification_proof: proof };
   }
 
   async resendPasswordChange(userId: string, ticket: string): Promise<void> {
     const user = this.getUserById(userId);
-    const key = `password_change:${ticket}`;
-    const flow = this.store.getFlowState<{
-      userId: string;
-      verified: boolean;
-      codeHash: string | null;
-    }>(key);
-
-    if (!user || !user.email || !flow || flow.userId !== userId) {
+    const flow = this.getPasswordChangeFlow(userId, ticket);
+    if (!user?.email || flow.proof) {
       throw ValidationError.fromPath('ticket', APIErrorCodes.INVALID_TOKEN, 'Invalid or expired password change ticket');
     }
-
     const code = this.generateVerificationCode();
-    this.store.putFlowState(key, {
-      ...flow,
-      codeHash: sha256Hex(code),
-    });
+    this.putPasswordChangeFlow(ticket, { ...flow, codeHash: sha256Hex(code) });
     await this.sendFlowCode(user.email, 'Verify your password change request', code);
   }
 
-  async completePasswordChange(userId: string, ticket: string, newPassword: string): Promise<void> {
-    const key = `password_change:${ticket}`;
-    const flow = this.store.getFlowState<{
-      userId: string;
-      verified: boolean;
-      codeHash: string | null;
-    }>(key);
-
-    if (!flow || flow.userId !== userId) {
-      throw ValidationError.fromPath('ticket', APIErrorCodes.INVALID_TOKEN, 'Invalid or expired password change ticket');
-    }
-    if (!flow.verified) {
+  /** Stores the new password and signs out every session except the one that made the change. */
+  async completePasswordChange(
+    userId: string,
+    input: { ticket: string; newPassword: string; verificationProof?: string; currentSessionId?: string },
+  ): Promise<void> {
+    const flow = this.getPasswordChangeFlow(userId, input.ticket);
+    if (!flow.proof || (input.verificationProof !== undefined && input.verificationProof !== flow.proof)) {
       throw new BadRequestError({
         code: APIErrorCodes.BAD_REQUEST,
         message: 'Verification code must be verified first',
       });
     }
 
-    const passwordHash = await Bun.password.hash(newPassword, { algorithm: 'argon2id' });
-    const nowIso = new Date().toISOString();
-
+    const passwordHash = await Bun.password.hash(input.newPassword, { algorithm: 'argon2id' });
     this.db.writeTransaction(() => {
       this.db.sqlite
         .query('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?')
-        .run(passwordHash, nowIso, userId);
+        .run(passwordHash, new Date().toISOString(), userId);
+      this.revokeOtherSessions(userId, input.currentSessionId);
     });
+    this.store.deleteFlowState(`password_change:${input.ticket}`);
+    this.emitSessionsReplace(userId);
+  }
 
-    this.store.deleteFlowState(key);
-    this.bus?.emit('AUTH_SESSION_CHANGE', {
-      user_id: userId,
-      auth_session_id_hash: '',
-    });
+  getSessionIdHash(sessionId: string): string {
+    return hashSessionId(sessionId);
   }
 }

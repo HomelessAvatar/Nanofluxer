@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type { Subprocess } from 'bun';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { AppConfig } from '../config/Config';
 import type { AppDatabase } from '../db/Database';
@@ -141,7 +141,9 @@ export class Supervisor {
 
     if (this.livekitSecret) {
       const livekitYaml = generateLiveKitConfigYaml(this.config, this.livekitSecret);
-      writeFileSync(livekitConfigPath, livekitYaml, 'utf8');
+      // The file holds the LiveKit secret, so other local users must not read it.
+      writeFileSync(livekitConfigPath, livekitYaml, { encoding: 'utf8', mode: 0o600 });
+      chmodSync(livekitConfigPath, 0o600);
     }
     const caddyfile = generateCaddyfile(this.config, this.webappRoot);
     writeFileSync(caddyfilePath, caddyfile, 'utf8');

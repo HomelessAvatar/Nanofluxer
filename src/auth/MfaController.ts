@@ -3,20 +3,52 @@
 import type { Context, Hono } from 'hono';
 import { z } from 'zod';
 import { APIErrorCodes } from '../core/Constants';
-import { BadRequestError, ValidationError } from '../core/Errors';
+import { BadRequestError, ForbiddenError, ValidationError } from '../core/Errors';
 import { type AppEnv, requireAuth } from './AuthMiddleware';
-import type { AuthService } from './AuthService';
-import type { MfaService } from './MfaService';
+import { isLockedOut, type AuthService, type UserRecord } from './AuthService';
+import type { MfaService, SudoProof } from './MfaService';
 
 const MfaTotpLoginBodySchema = z.object({
   code: z.string().trim().min(1).max(32),
   ticket: z.string().trim().min(1).max(256),
 });
 
-const WebAuthnAssertionResponseSchema = z.object({
-  id: z.string().trim().min(1).max(512).optional(),
-  rawId: z.string().trim().min(1).max(512).optional(),
+const Base64UrlSchema = z.string().trim().min(1).max(16_384);
+
+export const WebAuthnAssertionResponseSchema = z.object({
+  id: z.string().trim().min(1).max(2048),
+  response: z.object({
+    clientDataJSON: Base64UrlSchema,
+    authenticatorData: Base64UrlSchema,
+    signature: Base64UrlSchema,
+  }),
 });
+
+const WebAuthnAttestationResponseSchema = z.object({
+  id: z.string().trim().min(1).max(2048),
+  response: z.object({
+    clientDataJSON: Base64UrlSchema,
+    attestationObject: z.string().trim().min(1).max(65_536),
+  }),
+});
+
+/** Optional identity proof fields shared by every sudo-protected endpoint. */
+export const SudoProofSchema = z.object({
+  password: z.string().min(1).max(256).optional(),
+  mfa_method: z.enum(['totp', 'webauthn', 'email_code']).optional(),
+  mfa_code: z.string().trim().min(1).max(32).optional(),
+  email_code: z.string().trim().min(1).max(32).optional(),
+  webauthn_response: WebAuthnAssertionResponseSchema.optional(),
+  webauthn_challenge: z.string().trim().min(1).max(1024).optional(),
+});
+
+export const SUDO_MODE_HEADER = 'X-Fluxer-Sudo-Mode-JWT';
+
+/** Runs the sudo check for the current user and hands a reusable token back in the response header. */
+export async function enforceSudo(ctx: Context<AppEnv>, mfaService: MfaService, proof: SudoProof): Promise<void> {
+  const token = await mfaService.requireSudo(ctx.get('user')!, proof, ctx.req.header(SUDO_MODE_HEADER));
+  if (token) ctx.header(SUDO_MODE_HEADER, token);
+}
 
 const WebAuthnAuthenticateBodySchema = z.object({
   response: WebAuthnAssertionResponseSchema,
@@ -51,7 +83,7 @@ const BackupCodesChallengeRegenSchema = z.object({
   verification_proof: z.string().trim().min(1).max(256),
 });
 
-const TotpEnableBodySchema = z.object({
+const TotpEnableBodySchema = SudoProofSchema.extend({
   secret: z.string().trim().min(1).max(256).optional(),
   code: z.string().trim().min(1).max(32).optional(),
 });
@@ -70,36 +102,18 @@ const BackupCodeVerifyBodySchema = z.object({
   code: z.string().trim().min(1).max(32),
 });
 
-const WebAuthnCreateBodySchema = z
-  .object({
-    name: z.string().trim().min(1).max(64),
-    credential_id: z.string().trim().min(1).max(512).optional(),
-    public_key: z.string().max(4096).optional(),
-    credential: z
-      .object({
-        id: z.string().trim().min(1).max(512).optional(),
-        rawId: z.string().trim().min(1).max(512).optional(),
-        response: z
-          .object({
-            publicKey: z.string().max(4096).optional(),
-            attestationObject: z.string().max(4096).optional(),
-          })
-          .optional(),
-      })
-      .optional(),
-  })
-  .refine((v) => Boolean(v.credential_id || v.credential?.id || v.credential?.rawId), {
-    message: 'credential_id is required',
-    path: ['credential_id'],
-  });
-
-const WebAuthnPatchBodySchema = z.object({
-  name: z.string().trim().min(1).max(64),
+const WebAuthnCreateBodySchema = z.object({
+  name: z.string().trim().min(1).max(100),
+  challenge: z.string().trim().min(1).max(1024),
+  response: WebAuthnAttestationResponseSchema,
 });
 
-const WebAuthnTwoFactorBodySchema = z.object({
-  credential_id: z.string().trim().min(1).max(512).optional(),
-  id: z.string().trim().min(1).max(512).optional(),
+const WebAuthnPatchBodySchema = z.object({
+  name: z.string().trim().min(1).max(100),
+});
+
+const WebAuthnTwoFactorBodySchema = SudoProofSchema.extend({
+  enabled: z.boolean(),
 });
 
 const SudoEmailCodeBodySchema = z.object({
@@ -153,6 +167,18 @@ export interface MfaControllerDeps {
   authService: AuthService;
 }
 
+/** Loads the account behind a completed MFA or passkey ceremony, rejecting accounts that may not sign in. */
+export function getSignInUser(authService: AuthService, userId: string): UserRecord {
+  const user = authService.getUserById(userId);
+  if (!user) {
+    throw new BadRequestError({ code: APIErrorCodes.BAD_REQUEST, message: 'User not found' });
+  }
+  if (isLockedOut(user)) {
+    throw new ForbiddenError({ code: APIErrorCodes.ACCESS_DENIED, message: 'Account is disabled' });
+  }
+  return user;
+}
+
 /** Registers local MFA (TOTP, backup codes, WebAuthn), MFA login, sudo methods, and authorized IP endpoints. */
 export function MfaController(app: Hono<AppEnv>, deps: MfaControllerDeps): void {
   const { mfaService, authService } = deps;
@@ -163,32 +189,22 @@ export function MfaController(app: Hono<AppEnv>, deps: MfaControllerDeps): void 
     const { userId, origin } = mfaService.peekMfaTicket(body.ticket);
     mfaService.verifyTotpOrBackupForUser(userId, body.code);
     mfaService.consumeMfaTicket(body.ticket);
-    const user = authService.getUserById(userId);
-    if (!user) {
-      throw new BadRequestError({ code: APIErrorCodes.BAD_REQUEST, message: 'User not found' });
-    }
+    const user = getSignInUser(authService, userId);
     return ctx.json(authService.createSessionForUser(user, origin));
   });
 
   app.post('/auth/webauthn/authentication-options', (ctx) => {
-    const rpId = ctx.req.query('rp_id') || undefined;
-    return ctx.json(mfaService.getWebAuthnAuthenticationOptions({ rpId }));
+    return ctx.json(mfaService.getWebAuthnAuthenticationOptions());
   });
 
   app.post('/auth/webauthn/authenticate', async (ctx) => {
+    authService.assertLocalSignInAllowed();
     const body = await parseJsonBody(ctx, WebAuthnAuthenticateBodySchema);
-    const credentialId = body.response.id ?? body.response.rawId;
-    if (!credentialId) {
-      throw ValidationError.fromPath('response', APIErrorCodes.INVALID_FORM_BODY, 'Credential ID is required');
-    }
     const { userId } = mfaService.verifyWebAuthnAuthentication({
       challenge: body.challenge,
-      credentialId,
+      response: body.response,
     });
-    const user = authService.getUserById(userId);
-    if (!user) {
-      throw new BadRequestError({ code: APIErrorCodes.BAD_REQUEST, message: 'User not found' });
-    }
+    const user = getSignInUser(authService, userId);
     return ctx.json(
       authService.createSessionForUser(user, {
         userAgent: ctx.req.header('user-agent')?.trim() || null,
@@ -198,42 +214,39 @@ export function MfaController(app: Hono<AppEnv>, deps: MfaControllerDeps): void 
 
   app.post('/auth/login/mfa/webauthn/authentication-options', async (ctx) => {
     const body = await parseJsonBody(ctx, WebAuthnMfaOptionsBodySchema);
-    const rpId = ctx.req.query('rp_id') || undefined;
     const { userId } = mfaService.peekMfaTicket(body.ticket);
-    return ctx.json(mfaService.getWebAuthnAuthenticationOptions({ userId, rpId, ticket: body.ticket }));
+    return ctx.json(mfaService.getWebAuthnAuthenticationOptions({ userId, ticket: body.ticket }));
   });
 
   app.post('/auth/login/mfa/webauthn', async (ctx) => {
     const body = await parseJsonBody(ctx, WebAuthnMfaLoginBodySchema);
-    const credentialId = body.response.id ?? body.response.rawId;
-    if (!credentialId) {
-      throw ValidationError.fromPath('response', APIErrorCodes.INVALID_FORM_BODY, 'Credential ID is required');
-    }
     const { userId, origin } = mfaService.peekMfaTicket(body.ticket);
     mfaService.verifyWebAuthnAuthentication({
       challenge: body.challenge,
-      credentialId,
+      response: body.response,
       expectedUserId: userId,
       expectedTicket: body.ticket,
     });
     mfaService.consumeMfaTicket(body.ticket);
-    const user = authService.getUserById(userId);
-    if (!user) {
-      throw new BadRequestError({ code: APIErrorCodes.BAD_REQUEST, message: 'User not found' });
-    }
+    const user = getSignInUser(authService, userId);
     return ctx.json(authService.createSessionForUser(user, origin));
   });
 
   app.post('/users/@me/mfa/totp/enable', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const body = await parseJsonBody(ctx, TotpEnableBodySchema, { allowEmpty: true });
-    return ctx.json(mfaService.enableTotp(user, body));
+    // The first call only prepares a secret; the one carrying a code changes the account.
+    if (body.code) await enforceSudo(ctx, mfaService, body);
+    const result = mfaService.enableTotp(user, body);
+    if ('backup_codes' in result) authService.emitUserUpdate(user.id);
+    return ctx.json(result);
   });
 
   app.post('/users/@me/mfa/totp/disable', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const body = await parseJsonBody(ctx, TotpDisableBodySchema);
     mfaService.disableTotp(user.id, (body.code ?? body.backup_code)!);
+    authService.emitUserUpdate(user.id);
     return ctx.body(null, 204);
   });
 
@@ -293,49 +306,61 @@ export function MfaController(app: Hono<AppEnv>, deps: MfaControllerDeps): void 
     return ctx.json(mfaService.listWebAuthnCredentials(user.id));
   });
 
-  app.post('/users/@me/mfa/webauthn/credentials/registration-options', requireAuth, (ctx) => {
+  app.post('/users/@me/mfa/webauthn/credentials/registration-options', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
+    await enforceSudo(ctx, mfaService, await parseJsonBody(ctx, SudoProofSchema, { allowEmpty: true }));
     return ctx.json(mfaService.getWebAuthnRegistrationOptions(user));
   });
 
   app.post('/users/@me/mfa/webauthn/credentials', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const body = await parseJsonBody(ctx, WebAuthnCreateBodySchema);
-    const credentialId = (body.credential_id ?? body.credential?.id ?? body.credential?.rawId)!;
-    const publicKey =
-      body.public_key ?? body.credential?.response?.publicKey ?? body.credential?.response?.attestationObject ?? '';
-    const created = mfaService.createWebAuthnCredential(user.id, {
-      name: body.name,
-      credential_id: credentialId,
-      public_key: publicKey,
-    });
-    return ctx.json(created, 201);
+    mfaService.createWebAuthnCredential(user.id, body);
+    authService.emitUserUpdate(user.id);
+    return ctx.body(null, 204);
   });
 
   app.patch('/users/@me/mfa/webauthn/credentials/:id', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const id = ctx.req.param('id');
     const body = await parseJsonBody(ctx, WebAuthnPatchBodySchema);
-    return ctx.json(mfaService.updateWebAuthnCredential(user.id, id, body.name));
+    mfaService.updateWebAuthnCredential(user.id, id, body.name);
+    return ctx.body(null, 204);
   });
 
   app.delete('/users/@me/mfa/webauthn/credentials/:id', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
     const id = ctx.req.param('id');
     mfaService.deleteWebAuthnCredential(user.id, id);
+    authService.emitUserUpdate(user.id);
     return ctx.body(null, 204);
-  });
-
-  app.post('/users/@me/mfa/webauthn/two-factor', requireAuth, async (ctx) => {
-    const user = ctx.get('user')!;
-    const body = await parseJsonBody(ctx, WebAuthnTwoFactorBodySchema, { allowEmpty: true });
-    return ctx.json(mfaService.handleWebAuthnTwoFactor(user.id, body));
   });
 
   app.put('/users/@me/mfa/webauthn/two-factor', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
-    const body = await parseJsonBody(ctx, WebAuthnTwoFactorBodySchema, { allowEmpty: true });
-    return ctx.json(mfaService.handleWebAuthnTwoFactor(user.id, body));
+    const body = await parseJsonBody(ctx, WebAuthnTwoFactorBodySchema);
+    if (body.enabled) {
+      // Turning it on must prove the passkey works, otherwise a broken one would lock the account out.
+      if (mfaService.listWebAuthnCredentials(user.id).length === 0) {
+        throw new BadRequestError({ code: 'NO_PASSKEYS_REGISTERED', message: 'No passkeys are registered' });
+      }
+      if (!body.webauthn_response || !body.webauthn_challenge) {
+        throw new BadRequestError({
+          code: 'PASSKEY_CONFIRMATION_REQUIRED',
+          message: 'Confirm with a passkey to enable it as a second factor',
+        });
+      }
+      mfaService.verifyWebAuthnAuthentication({
+        challenge: body.webauthn_challenge,
+        response: body.webauthn_response,
+        expectedUserId: user.id,
+      });
+    } else {
+      await enforceSudo(ctx, mfaService, body);
+    }
+    const backupCodes = mfaService.setWebAuthnTwoFactor(user.id, body.enabled);
+    authService.emitUserUpdate(user.id);
+    return ctx.json({ user: authService.toPrivateUser(user), backup_codes: backupCodes });
   });
 
   app.get('/users/@me/sudo/mfa-methods', requireAuth, (ctx) => {
@@ -345,8 +370,7 @@ export function MfaController(app: Hono<AppEnv>, deps: MfaControllerDeps): void 
 
   app.post('/users/@me/sudo/webauthn/authentication-options', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
-    const rpId = ctx.req.query('rp_id') || undefined;
-    return ctx.json(mfaService.getWebAuthnAuthenticationOptions({ userId: user.id, rpId }));
+    return ctx.json(mfaService.getWebAuthnAuthenticationOptions({ userId: user.id }));
   });
 
   app.post('/users/@me/sudo/email-code', requireAuth, async (ctx) => {

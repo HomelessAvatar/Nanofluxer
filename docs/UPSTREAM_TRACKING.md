@@ -39,6 +39,9 @@ The script:
 
 - Publishes the Markdown report into the GitHub Actions Step Summary on every run.
 - When drift is detected (exit code `2`), automatically opens or updates a single open tracking issue labeled `upstream-sync` instead of creating duplicate issues.
+- When no drift remains, comments on the open `upstream-sync` issue and closes it.
+
+The check compares route names, event names, and the fields of the tracked response schemas. It does not compare request bodies or behavior, so a clean report does not prove that a route behaves like upstream.
 
 ## Official Sources to Watch
 

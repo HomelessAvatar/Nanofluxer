@@ -991,6 +991,36 @@ describe('Guilds, Channels, Roles, Invites, Threads, Forums & DMs', () => {
     });
     expect(delHoistRes.status).toBe(204);
 
+    const setHoistRes = await app.request(`/v1/guilds/${guild.id}/roles/hoist-positions`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
+      body: JSON.stringify([{ id: r1.id, hoist_position: 7 }]),
+    });
+    expect(setHoistRes.status).toBe(204);
+    const hoistOf = async (id: string) => {
+      const roles = (await (
+        await app.request(`/v1/guilds/${guild.id}/roles`, { headers: { Authorization: owner.token } })
+      ).json()) as Array<{ id: string; position: number; hoist_position: number | null }>;
+      return roles.find((r) => r.id === id);
+    };
+    expect(await hoistOf(r1.id)).toMatchObject({ position: 5, hoist_position: 7 });
+    await app.request(`/v1/guilds/${guild.id}/roles/hoist-positions`, {
+      method: 'DELETE',
+      headers: { Authorization: owner.token },
+    });
+    expect(await hoistOf(r1.id)).toMatchObject({ position: 5, hoist_position: null });
+
+    // Role member counts cover every role except @everyone
+    await app.request(`/v1/guilds/${guild.id}/members/${owner.userId}/roles/${r1.id}`, {
+      method: 'PUT',
+      headers: { Authorization: owner.token },
+    });
+    const countsRes = await app.request(`/v1/guilds/${guild.id}/roles/member-counts`, {
+      headers: { Authorization: owner.token },
+    });
+    expect(countsRes.status).toBe(200);
+    expect(await countsRes.json()).toEqual({ [r1.id]: 1, [r2.id]: 0 });
+
     // GET slowmode & POST post-data
     const slowRes = await app.request(`/v1/channels/${channelId}/slowmode`, {
       headers: { Authorization: owner.token },
@@ -1034,7 +1064,7 @@ describe('Guilds, Channels, Roles, Invites, Threads, Forums & DMs', () => {
     });
     expect(crosspostSrcRes.status).toBe(200);
 
-    // Abort attachment, preload-messages, entrance sound PATCH & POST, webauthn two-factor PUT
+    // Abort attachment, preload-messages, entrance sound PATCH & POST
     const abortRes = await app.request(`/v1/channels/${channelId}/attachments/abort`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: owner.token },
@@ -1071,13 +1101,6 @@ describe('Guilds, Channels, Roles, Invites, Threads, Forums & DMs', () => {
       body: JSON.stringify({ sound_id: sound.id }),
     });
     expect(playSoundRes.status).toBe(204);
-
-    const webauthnPutRes = await app.request('/v1/users/@me/mfa/webauthn/two-factor', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json', Authorization: owner.token },
-      body: JSON.stringify({ enabled: false }),
-    });
-    expect(webauthnPutRes.status).toBe(200);
 
     const membersSearchRes = await app.request(`/v1/guilds/${guild.id}/members-search`, {
       method: 'POST',

@@ -307,6 +307,13 @@ describe('Gateway Dispatch Events Parity', () => {
     expect((await ws.waitFor((f) => f.t === 'STAGE_INSTANCE_DELETE', 'STAGE_INSTANCE_DELETE')).d.channel_id).toBe(stageCh.id);
 
     // ENTRANCE_SOUND_PLAY & CHANNEL_PINS_ACK
+    await h.app.request('/v1/users/@me/entrance-sounds', {
+      method: 'POST',
+      headers: { Authorization: owner.token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'chime', url: 'https://example.com/chime.mp3' }),
+    });
+    h.store.setVoiceState({ userId: owner.user_id, guildId: guild.id, channelId: textCh.id, sessionId: 'voice-1',
+      deaf: false, mute: false, selfDeaf: false, selfMute: false, selfStream: false, selfVideo: false, suppress: false });
     await h.app.request(`/v1/voice/channels/${textCh.id}/entrance-sound`, {
       method: 'POST',
       headers: { Authorization: owner.token },

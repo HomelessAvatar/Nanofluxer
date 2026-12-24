@@ -817,7 +817,8 @@ describe('Real-Time WebSocket Gateway (Bun.serve)', () => {
     // Guild deletion cascades in DB before EventBus emits GUILD_DELETE; verify tracked guildIds delivers GUILD_DELETE!
     const delGuildRes = await fetch(`${harness.baseUrl}/v1/guilds/${guild.id}`, {
       method: 'DELETE',
-      headers: { Authorization: alice.token },
+      headers: { Authorization: alice.token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'Password123!' }),
     });
     expect(delGuildRes.status).toBe(204);
     const bobGuildDel = await bobConn.client.waitFor(
@@ -1063,5 +1064,17 @@ describe('Real-Time WebSocket Gateway (Bun.serve)', () => {
     } finally {
       ws.close();
     }
+  });
+
+  test('closes an open socket at the next heartbeat after its session was signed out', async () => {
+    const harness = createGatewayHarness();
+    const alice = await registerUser(harness.baseUrl, 'hb_revoked');
+    const { client } = await connectAndIdentify(harness, alice.token);
+    client.send({ op: GatewayOpcodes.HEARTBEAT, d: null });
+    await client.waitFor((f) => f.op === GatewayOpcodes.HEARTBEAT_ACK);
+
+    harness.db.sqlite.query("UPDATE sessions SET revoked_at = datetime('now') WHERE user_id = ?").run(alice.userId);
+    client.send({ op: GatewayOpcodes.HEARTBEAT, d: null });
+    expect((await client.waitForClose()).code).toBe(GatewayCloseCodes.AUTHENTICATION_FAILED);
   });
 });

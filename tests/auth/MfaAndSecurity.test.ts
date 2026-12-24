@@ -5,6 +5,7 @@ import { createHttpApp } from '../../src/app';
 import { computeTotpCode, verifyTotpCode } from '../../src/auth/MfaService';
 import { loadConfig, type ConfigOverrides } from '../../src/config/Config';
 import { SnowflakeGenerator } from '../../src/core/Snowflake';
+import { FakeAuthenticator, registerPasskey } from '../helpers/webauthn';
 import { openDatabase, type AppDatabase } from '../../src/db/Database';
 import type { EmailDriver, EmailMessage } from '../../src/email/EmailDriver';
 import { EphemeralStore } from '../../src/runtime/EphemeralStore';
@@ -127,7 +128,7 @@ describe('MFA & Security Endpoints', () => {
         Authorization: token,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ secret: initBody.secret, code: '000000' }),
+      body: JSON.stringify({ secret: initBody.secret, code: '000000', password: 'Password123!' }),
     });
     expect(badRes.status).toBe(400);
 
@@ -139,7 +140,7 @@ describe('MFA & Security Endpoints', () => {
         Authorization: token,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ secret: initBody.secret, code: validCode }),
+      body: JSON.stringify({ secret: initBody.secret, code: validCode, password: 'Password123!' }),
     });
     expect(enableRes.status).toBe(200);
     const enableBody = (await enableRes.json()) as { backup_codes: Array<{ code: string; consumed: boolean }> };
@@ -227,13 +228,14 @@ describe('MFA & Security Endpoints', () => {
     expect(reuseRes.status).toBe(400);
   });
 
-  test('WebAuthn registration options, credential CRUD, and two-factor verification', async () => {
+  test('WebAuthn registration options, credential CRUD, and two-factor toggle', async () => {
     const { app } = createHarness();
     const { token } = await registerAndGetToken(app);
 
     const optsRes = await app.request('/v1/users/@me/mfa/webauthn/credentials/registration-options', {
       method: 'POST',
-      headers: { Authorization: token },
+      headers: { Authorization: token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'Password123!' }),
     });
     expect(optsRes.status).toBe(200);
     const opts = (await optsRes.json()) as {
@@ -245,65 +247,75 @@ describe('MFA & Security Endpoints', () => {
     expect(opts.rp.id).toBe('chat.example.com');
     expect(opts.excludeCredentials).toEqual([]);
 
-    const createRes = await app.request('/v1/users/@me/mfa/webauthn/credentials', {
-      method: 'POST',
-      headers: {
-        Authorization: token,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        name: 'YubiKey 5',
-        credential_id: 'cred-abc-123',
-        public_key: 'pk-base64url',
-      }),
-    });
-    expect(createRes.status).toBe(201);
-    const created = (await createRes.json()) as { id: string; name: string; credential_id: string };
-    expect(created.name).toBe('YubiKey 5');
-    expect(created.credential_id).toBe('cred-abc-123');
+    const passkey = new FakeAuthenticator();
+    expect((await registerPasskey(app, token, passkey, 'YubiKey 5')).status).toBe(204);
 
     const listRes = await app.request('/v1/users/@me/mfa/webauthn/credentials', {
       headers: { Authorization: token },
     });
     expect(listRes.status).toBe(200);
-    const list = (await listRes.json()) as Array<{ id: string; name: string }>;
+    const list = (await listRes.json()) as Array<Record<string, unknown>>;
     expect(list).toHaveLength(1);
-
-    const twoFactorOptsRes = await app.request('/v1/users/@me/mfa/webauthn/two-factor', {
-      method: 'POST',
-      headers: { Authorization: token },
+    expect(list[0]).toMatchObject({
+      name: 'YubiKey 5',
+      credential_id: passkey.credentialId,
+      last_used_at: null,
+      rp_id: 'chat.example.com',
     });
-    expect(twoFactorOptsRes.status).toBe(200);
-    const tfOpts = (await twoFactorOptsRes.json()) as { allowCredentials: Array<{ id: string }> };
-    expect(tfOpts.allowCredentials).toHaveLength(1);
+    const created = list[0] as { id: string };
 
-    const twoFactorVerifyRes = await app.request('/v1/users/@me/mfa/webauthn/two-factor', {
-      method: 'POST',
-      headers: {
-        Authorization: token,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ credential_id: 'cred-abc-123' }),
+    const headers = { Authorization: token, 'Content-Type': 'application/json' };
+    const setTwoFactor = (body: Record<string, unknown>) =>
+      app.request('/v1/users/@me/mfa/webauthn/two-factor', {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify(body),
+      });
+
+    // Turning it on needs a signed passkey check
+    const unconfirmed = await setTwoFactor({ enabled: true });
+    expect(unconfirmed.status).toBe(400);
+    expect(((await unconfirmed.json()) as { code: string }).code).toBe('PASSKEY_CONFIRMATION_REQUIRED');
+
+    const sudoOptions = async () =>
+      (await (
+        await app.request('/v1/users/@me/sudo/webauthn/authentication-options', { method: 'POST', headers })
+      ).json()) as { challenge: string };
+    const { challenge } = await sudoOptions();
+    const enabled = await setTwoFactor({
+      enabled: true,
+      mfa_method: 'webauthn',
+      webauthn_challenge: challenge,
+      webauthn_response: passkey.assert(challenge),
     });
-    expect(twoFactorVerifyRes.status).toBe(200);
-    expect(await twoFactorVerifyRes.json()).toEqual({ verified: true, credential_id: 'cred-abc-123' });
+    expect(enabled.status).toBe(200);
+    const enabledBody = (await enabled.json()) as {
+      user: { mfa_enabled: boolean; authenticator_types: number[] };
+      backup_codes: unknown[];
+    };
+    expect(enabledBody.user).toMatchObject({ mfa_enabled: true, authenticator_types: [2] });
+    expect(enabledBody.backup_codes.length).toBeGreaterThan(0);
+
+    // Turning it off needs sudo mode
+    const noProof = await setTwoFactor({ enabled: false });
+    expect(noProof.status).toBe(403);
+    expect(await noProof.json()).toMatchObject({ code: 'SUDO_MODE_REQUIRED', has_mfa: true });
 
     const patchRes = await app.request(`/v1/users/@me/mfa/webauthn/credentials/${created.id}`, {
       method: 'PATCH',
-      headers: {
-        Authorization: token,
-        'Content-Type': 'application/json',
-      },
+      headers,
       body: JSON.stringify({ name: 'Primary YubiKey' }),
     });
-    expect(patchRes.status).toBe(200);
-    expect(((await patchRes.json()) as { name: string }).name).toBe('Primary YubiKey');
+    expect(patchRes.status).toBe(204);
 
     const delRes = await app.request(`/v1/users/@me/mfa/webauthn/credentials/${created.id}`, {
       method: 'DELETE',
       headers: { Authorization: token },
     });
     expect(delRes.status).toBe(204);
+
+    const me = (await (await app.request('/v1/users/@me', { headers })).json()) as { mfa_enabled: boolean };
+    expect(me.mfa_enabled).toBe(false);
 
     const afterDelList = (await (
       await app.request('/v1/users/@me/mfa/webauthn/credentials', {
@@ -322,7 +334,7 @@ describe('MFA & Security Endpoints', () => {
       headers: { Authorization: token },
     });
     expect(issueRes.status).toBe(200);
-    expect(await issueRes.json()).toEqual({ sent: true, expires_in: 300 });
+    expect(await issueRes.json()).toMatchObject({ sent: true, expires_in: 300 });
 
     const sudoEmail = email.sent.find((m) => m.subject.includes('verification code'));
     expect(sudoEmail).toBeDefined();

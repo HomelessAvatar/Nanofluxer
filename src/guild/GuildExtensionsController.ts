@@ -4,16 +4,24 @@ import { randomBytes } from 'node:crypto';
 import type { Hono } from 'hono';
 import { z } from 'zod';
 import { type AppEnv, requireAuth } from '../auth/AuthMiddleware';
+import { enforceSudo, SudoProofSchema } from '../auth/MfaController';
+import type { MfaService } from '../auth/MfaService';
 import { APIErrorCodes, PermissionBits } from '../core/Constants';
 import { BadRequestError, ForbiddenError, NotFoundError, ValidationError } from '../core/Errors';
 import type { SnowflakeGenerator } from '../core/Snowflake';
 import type { AppDatabase } from '../db/Database';
+import { type MessageService, resolveChannelAccess, serializeWebhookAuthor } from '../message/MessageService';
+import { hasPermission } from '../permissions/Permissions';
 import type { EventBus } from '../runtime/EventBus';
+import type { GuildService } from './GuildService';
 
 export interface GuildExtensionsControllerDeps {
   db: AppDatabase;
   snowflakes: SnowflakeGenerator;
   bus?: EventBus;
+  guildService: GuildService;
+  messageService: MessageService;
+  mfaService: MfaService;
 }
 
 const CreateEmojiSchema = z.object({
@@ -130,7 +138,19 @@ function assertGuildManager(db: AppDatabase, guildId: string, userId: string, pe
 
 /** Registers emojis, stickers, webhooks, and extended guild/channel endpoints. */
 export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensionsControllerDeps): void {
-  const { db, snowflakes, bus } = deps;
+  const { db, snowflakes, bus, guildService, messageService, mfaService } = deps;
+
+  /** Checks a permission on one channel, including its overwrites, and returns the channel. */
+  const requireWebhookChannel = (channelId: string, userId: string) => {
+    const access = resolveChannelAccess(db, channelId, userId, { requireTextCapable: true });
+    if (!access.isGuild || !access.channel.guild_id || access.isThread) {
+      throw new NotFoundError({ message: 'Channel not found' });
+    }
+    if (!access.isOwner && !hasPermission(access.permissions, PermissionBits.MANAGE_WEBHOOKS)) {
+      throw new ForbiddenError({ message: 'Missing permissions' });
+    }
+    return { id: access.channel.id, guild_id: access.channel.guild_id };
+  };
 
   const listGuildEmojisSerialized = (guildId: string) => {
     const rows = db.sqlite
@@ -179,17 +199,6 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
     });
   };
 
-  const formatWebhookAuthor = (wh: { id: string; name: string; avatar_hash: string | null }, overrideUsername?: string) => ({
-    id: wh.id,
-    username: overrideUsername ?? wh.name,
-    discriminator: '0000',
-    global_name: overrideUsername ?? wh.name,
-    avatar: wh.avatar_hash,
-    avatar_color: null,
-    bot: true,
-    flags: 0,
-  });
-
   const requireWebhookByToken = (webhookId: string, token: string) => {
     const wh = db.sqlite
       .query('SELECT id, guild_id, channel_id, name, avatar_hash, token, type FROM webhooks WHERE id = ? AND token = ?')
@@ -230,12 +239,21 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
     const nowIso = new Date().toISOString();
     const content = opts.content ?? '';
     const embeds = opts.embeds ?? [];
-    db.sqlite
-      .query(
-        `INSERT INTO messages (id, channel_id, guild_id, author_id, webhook_id, content, embeds_json, created_at)
-         VALUES (?, ?, ?, NULL, ?, ?, ?, ?)`,
-      )
-      .run(msgId, targetChannelId, wh.guild_id, wh.id, content, JSON.stringify(embeds), nowIso);
+    if (!content.trim() && embeds.length === 0) {
+      throw new BadRequestError({ code: APIErrorCodes.INVALID_FORM_BODY, message: 'Message cannot be empty' });
+    }
+    const username = opts.username?.trim() || wh.name;
+    db.writeTransaction(() => {
+      db.sqlite
+        .query(
+          `INSERT INTO messages (id, channel_id, guild_id, author_id, webhook_id, webhook_username, content, embeds_json, created_at)
+           VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
+        )
+        .run(msgId, targetChannelId, wh.guild_id, wh.id, username, content, JSON.stringify(embeds), nowIso);
+      db.sqlite
+        .query('UPDATE channels SET last_message_id = ?, message_count = message_count + 1 WHERE id = ?')
+        .run(msgId, targetChannelId);
+    });
 
     const payload = {
       id: msgId,
@@ -255,7 +273,7 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
       embeds,
       timestamp: nowIso,
       edited_timestamp: null,
-      author: formatWebhookAuthor(wh, opts.username),
+      author: serializeWebhookAuthor(wh, username),
     };
     bus?.emit('MESSAGE_CREATE', payload);
     return payload;
@@ -522,9 +540,7 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
   app.get('/channels/:channel_id/webhooks', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
     const channelId = ctx.req.param('channel_id');
-    const ch = db.sqlite.query('SELECT guild_id FROM channels WHERE id = ?').get(channelId) as { guild_id: string | null } | null;
-    if (!ch || !ch.guild_id) throw new NotFoundError({ message: 'Channel not found' });
-    assertGuildManager(db, ch.guild_id, user.id, PermissionBits.MANAGE_WEBHOOKS);
+    requireWebhookChannel(channelId, user.id);
     return ctx.json(
       db.sqlite
         .query('SELECT id, guild_id, channel_id, name, avatar_hash AS avatar, token, type, created_at FROM webhooks WHERE channel_id = ?')
@@ -535,9 +551,7 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
   app.post('/channels/:channel_id/webhooks', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const channelId = ctx.req.param('channel_id');
-    const ch = db.sqlite.query('SELECT guild_id FROM channels WHERE id = ?').get(channelId) as { guild_id: string | null } | null;
-    if (!ch || !ch.guild_id) throw new NotFoundError({ message: 'Channel not found' });
-    assertGuildManager(db, ch.guild_id, user.id, PermissionBits.MANAGE_WEBHOOKS);
+    const ch = requireWebhookChannel(channelId, user.id);
     const body = await parseBody(ctx.req.text(), CreateWebhookSchema);
     const id = snowflakes.generateString();
     const token = randomBytes(32).toString('hex');
@@ -591,6 +605,12 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
     const body = await parseBody(ctx.req.text(), PatchWebhookSchema, true);
     const nextName = body.name ?? row.name;
     const nextChannel = body.channel_id ?? row.channel_id;
+    if (nextChannel !== row.channel_id && requireWebhookChannel(nextChannel, user.id).guild_id !== row.guild_id) {
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_FORM_BODY,
+        message: 'Webhooks can only move to a channel of the same guild',
+      });
+    }
     const nextAvatar = body.avatar !== undefined ? body.avatar : row.avatar_hash;
     db.sqlite
       .query('UPDATE webhooks SET name = ?, channel_id = ?, avatar_hash = ? WHERE id = ?')
@@ -689,7 +709,7 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
     const msg = db.sqlite
       .query(
         `SELECT id, channel_id, guild_id, webhook_id, type, content, flags, tts, pinned,
-                mention_everyone, embeds_json, created_at, edited_timestamp
+                mention_everyone, embeds_json, webhook_username, created_at, edited_timestamp
          FROM messages
          WHERE id = ? AND channel_id = ? AND webhook_id = ?`,
       )
@@ -705,6 +725,7 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
       pinned: number;
       mention_everyone: number;
       embeds_json: string;
+      webhook_username: string | null;
       created_at: string;
       edited_timestamp: string | null;
     } | null;
@@ -727,7 +748,7 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
       embeds: JSON.parse(msg.embeds_json || '[]'),
       timestamp: msg.created_at,
       edited_timestamp: msg.edited_timestamp,
-      author: formatWebhookAuthor(wh),
+      author: serializeWebhookAuthor(wh, msg.webhook_username),
     });
   });
 
@@ -737,7 +758,7 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
     const msgId = ctx.req.param('message_id');
     const msg = db.sqlite
       .query(
-        'SELECT id, channel_id, guild_id, webhook_id, type, content, flags, tts, pinned, mention_everyone, embeds_json, created_at FROM messages WHERE id = ? AND channel_id = ? AND webhook_id = ?',
+        'SELECT id, channel_id, guild_id, webhook_id, type, content, flags, tts, pinned, mention_everyone, embeds_json, webhook_username, created_at FROM messages WHERE id = ? AND channel_id = ? AND webhook_id = ?',
       )
       .get(msgId, targetChannelId, wh.id) as {
       id: string;
@@ -751,6 +772,7 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
       pinned: number;
       mention_everyone: number;
       embeds_json: string;
+      webhook_username: string | null;
       created_at: string;
     } | null;
     if (!msg) throw new NotFoundError({ message: 'Webhook message not found' });
@@ -788,7 +810,7 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
       embeds: nextEmbeds,
       timestamp: msg.created_at,
       edited_timestamp: nowIso,
-      author: formatWebhookAuthor(wh),
+      author: serializeWebhookAuthor(wh, msg.webhook_username),
     };
     bus?.emit('MESSAGE_UPDATE', payload);
     return ctx.json(payload);
@@ -798,10 +820,22 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
     const wh = requireWebhookByToken(ctx.req.param('webhook_id'), ctx.req.param('token'));
     const targetChannelId = resolveWebhookTargetChannel(wh.channel_id, ctx.req.query('thread_id'));
     const msgId = ctx.req.param('message_id');
-    const res = db.sqlite
-      .query('DELETE FROM messages WHERE id = ? AND channel_id = ? AND webhook_id = ?')
-      .run(msgId, targetChannelId, wh.id);
-    if (res.changes === 0) throw new NotFoundError({ message: 'Webhook message not found' });
+    const deleted = db.writeTransaction(() => {
+      const res = db.sqlite
+        .query('DELETE FROM messages WHERE id = ? AND channel_id = ? AND webhook_id = ?')
+        .run(msgId, targetChannelId, wh.id);
+      if (res.changes === 0) return false;
+      db.sqlite
+        .query(
+          `UPDATE channels
+           SET last_message_id = (SELECT id FROM messages WHERE channel_id = channels.id ORDER BY LENGTH(id) DESC, id DESC LIMIT 1),
+               message_count = MAX(0, message_count - 1)
+           WHERE id = ?`,
+        )
+        .run(targetChannelId);
+      return true;
+    });
+    if (!deleted) throw new NotFoundError({ message: 'Webhook message not found' });
     bus?.emit('MESSAGE_DELETE', { id: msgId, channel_id: targetChannelId, guild_id: wh.guild_id });
     return ctx.body(null, 204);
   });
@@ -889,16 +923,14 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
   app.post('/guilds/:guild_id/transfer-ownership', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const guildId = ctx.req.param('guild_id');
-    const guild = assertGuildMember(db, guildId, user.id);
-    if (guild.owner_id !== user.id) {
-      throw new ForbiddenError({ message: 'Only the guild owner can transfer ownership' });
-    }
-    const body = await parseBody(ctx.req.text(), z.object({ owner_id: z.string().min(1) }));
-    assertGuildMember(db, guildId, body.owner_id);
-    db.sqlite.query('UPDATE guilds SET owner_id = ? WHERE id = ?').run(body.owner_id, guildId);
-    const updated = db.sqlite.query('SELECT * FROM guilds WHERE id = ?').get(guildId) as Record<string, unknown>;
-    bus?.emit('GUILD_UPDATE', { id: guildId, ...updated });
-    return ctx.json(updated);
+    const body = await parseBody(
+      ctx.req.text(),
+      SudoProofSchema.extend({ new_owner_id: z.string().min(1).optional(), owner_id: z.string().min(1).optional() }),
+    );
+    const newOwnerId = body.new_owner_id ?? body.owner_id;
+    if (!newOwnerId) throw ValidationError.fromPath('new_owner_id', 'required', 'new_owner_id is required');
+    await enforceSudo(ctx, mfaService, body);
+    return ctx.json(guildService.transferOwnership(user.id, guildId, newOwnerId));
   });
 
   app.post('/guilds/:guild_id/members-search', requireAuth, async (ctx) => {
@@ -991,13 +1023,14 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
     });
   });
 
-  app.post('/invites/:code/visit', (ctx) => {
-    return ctx.json({ code: ctx.req.param('code'), visited: true });
+  app.post('/invites/:code/visit', requireAuth, (ctx) => {
+    return ctx.json(guildService.visitInvite(ctx.get('user')!.id, ctx.req.param('code')));
   });
 
   app.post('/channels/:channel_id/pins/ack', requireAuth, (ctx) => {
     const user = ctx.get('user')!;
     const channelId = ctx.req.param('channel_id');
+    resolveChannelAccess(db, channelId, user.id);
     bus?.emit('CHANNEL_PINS_ACK', {
       user_id: user.id,
       channel_id: channelId,
@@ -1009,26 +1042,15 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
   app.post('/channels/:channel_id/messages/purge', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const channelId = ctx.req.param('channel_id');
-    const ch = db.sqlite.query('SELECT guild_id FROM channels WHERE id = ?').get(channelId) as { guild_id: string | null } | null;
-    if (!ch || !ch.guild_id) throw new NotFoundError({ message: 'Channel not found' });
-    assertGuildManager(db, ch.guild_id, user.id, PermissionBits.MANAGE_MESSAGES);
     const body = await parseBody(ctx.req.text(), z.object({ limit: z.number().int().min(1).max(100).optional() }), true);
-    const limit = body.limit ?? 50;
-    const rows = db.sqlite
-      .query('SELECT id FROM messages WHERE channel_id = ? ORDER BY id DESC LIMIT ?')
-      .all(channelId, limit) as Array<{ id: string }>;
-    const ids = rows.map((r) => r.id);
-    if (ids.length > 0) {
-      const placeholders = ids.map(() => '?').join(',');
-      db.sqlite.query(`DELETE FROM messages WHERE id IN (${placeholders})`).run(...ids);
-      bus?.emit('MESSAGE_DELETE_BULK', { ids, channel_id: channelId, guild_id: ch.guild_id });
-    }
-    return ctx.json({ deleted_count: ids.length });
+    return ctx.json({ deleted_count: await messageService.purgeMessages(user.id, channelId, body.limit ?? 50) });
   });
 
-  app.post('/channels/:channel_id/followers', requireAuth, async (ctx) => {
-    const body = await parseBody(ctx.req.text(), z.object({ webhook_channel_id: z.string().min(1) }));
-    return ctx.json({ channel_id: ctx.req.param('channel_id'), webhook_id: snowflakes.generateString(), webhook_channel_id: body.webhook_channel_id });
+  app.post('/channels/:channel_id/followers', requireAuth, () => {
+    throw new BadRequestError({
+      code: APIErrorCodes.NOT_IMPLEMENTED,
+      message: 'Following announcement channels is not supported on this server',
+    });
   });
 
   app.get('/channels/:channel_id/follower-stats', requireAuth, (ctx) => {
@@ -1036,28 +1058,13 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
   });
 
   app.get('/channels/:channel_id/slowmode', requireAuth, (ctx) => {
-    const channelId = ctx.req.param('channel_id');
-    const ch = db.sqlite
-      .query('SELECT rate_limit_per_user FROM channels WHERE id = ?')
-      .get(channelId) as { rate_limit_per_user: number | null } | null;
-    if (!ch) throw new NotFoundError({ message: 'Channel not found' });
-    return ctx.json({
-      rate_limit_per_user: ch.rate_limit_per_user ?? 0,
-      cooldown_expires_at: null,
-    });
+    return ctx.json(messageService.getSlowmodeState(ctx.get('user')!.id, ctx.req.param('channel_id')));
   });
 
   app.patch('/channels/:channel_id/slowmode', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
-    const channelId = ctx.req.param('channel_id');
-    const ch = db.sqlite.query('SELECT guild_id FROM channels WHERE id = ?').get(channelId) as { guild_id: string | null } | null;
-    if (!ch || !ch.guild_id) throw new NotFoundError({ message: 'Channel not found' });
-    assertGuildManager(db, ch.guild_id, user.id, PermissionBits.MANAGE_CHANNELS);
     const body = await parseBody(ctx.req.text(), z.object({ rate_limit_per_user: z.number().int().min(0).max(21600) }));
-    db.sqlite.query('UPDATE channels SET rate_limit_per_user = ? WHERE id = ?').run(body.rate_limit_per_user, channelId);
-    const updated = db.sqlite.query('SELECT * FROM channels WHERE id = ?').get(channelId) as Record<string, unknown>;
-    bus?.emit('CHANNEL_UPDATE', { id: channelId, type: Number(updated.type ?? 0), guild_id: ch.guild_id, ...updated });
-    return ctx.json(updated);
+    return ctx.json(guildService.updateChannel(user.id, ctx.req.param('channel_id'), body));
   });
 
   app.patch('/channels/:channel_id/thread-members/@me/settings', requireAuth, (ctx) => {
@@ -1065,11 +1072,26 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
   });
 
   app.get('/channels/:channel_id/threads/search', requireAuth, (ctx) => {
-    const channelId = ctx.req.param('channel_id');
-    const q = `%${(ctx.req.query('query') ?? '').trim()}%`;
-    const threads = db.sqlite
-      .query('SELECT * FROM channels WHERE parent_id = ? AND name LIKE ? ORDER BY id DESC LIMIT 25')
-      .all(channelId, q);
-    return ctx.json({ threads, has_more: false });
+    const query = z
+      .object({
+        name: z.string().max(100).optional(),
+        query: z.string().max(100).optional(),
+        archived: z.enum(['true', 'false']).optional(),
+        sort_order: z.enum(['asc', 'desc']).optional(),
+        limit: z.coerce.number().int().min(1).max(100).default(25),
+        offset: z.coerce.number().int().min(0).max(9975).default(0),
+      })
+      .safeParse(ctx.req.query());
+    if (!query.success) throw ValidationError.fromZodError(query.error);
+    const { name, query: legacyName, archived, sort_order: sortOrder, limit, offset } = query.data;
+    return ctx.json(
+      guildService.searchThreads(ctx.get('user')!.id, ctx.req.param('channel_id'), {
+        name: name ?? legacyName,
+        archived: archived === undefined ? undefined : archived === 'true',
+        ascending: sortOrder === 'asc',
+        limit,
+        offset,
+      }),
+    );
   });
 }

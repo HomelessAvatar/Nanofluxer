@@ -21,7 +21,7 @@ interface TestHarness {
 
 const harnesses: TestHarness[] = [];
 
-function createHarness(): TestHarness {
+function createHarness(extra: { resolveTxt?: (host: string) => Promise<string[][]> } = {}): TestHarness {
   const mediaDir = mkdtempSync(join(tmpdir(), 'nf-fav-test-'));
   const config = loadConfig({
     server: { publicUrl: 'https://chat.example.com' },
@@ -31,7 +31,7 @@ function createHarness(): TestHarness {
   const db = openDatabase(':memory:');
   const snowflakes = new SnowflakeGenerator({ workerId: 1 });
   const store = new EphemeralStore({ cleanupIntervalMs: 0 });
-  const app = createHttpApp({ config, db, snowflakes, store });
+  const app = createHttpApp({ config, db, snowflakes, store, ...extra });
   const h = { db, store, mediaDir, app };
   harnesses.push(h);
   return h;
@@ -255,7 +255,11 @@ describe('Favorites, Self-Assignable Roles, Stage/Voice, OAuth2 Provider, Report
     const appRes = await app.request('/v1/oauth2/applications', {
       method: 'POST',
       headers: { Authorization: dev.token, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: 'My Bot App', description: 'Integration test app' }),
+      body: JSON.stringify({
+        name: 'My Bot App',
+        description: 'Integration test app',
+        redirect_uris: ['https://client.example.com/cb'],
+      }),
     });
     expect(appRes.status).toBe(201);
     const botApp = (await appRes.json()) as { id: string };
@@ -340,6 +344,130 @@ describe('Favorites, Self-Assignable Roles, Stage/Voice, OAuth2 Provider, Report
     expect(delAuth.status).toBe(204);
   });
 
+  test('OAuth2 rejects unregistered redirects and unauthenticated clients', async () => {
+    const { app } = createHarness();
+    const dev = await registerUser(app, 'dev2@example.com', 'oauthdev2');
+    const post = (path: string, body: unknown, token?: string) =>
+      app.request(`/v1${path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: token } : {}) },
+        body: JSON.stringify(body),
+      });
+
+    expect((await post('/oauth2/applications', { name: 'Bad', redirect_uris: ['javascript:alert(1)'] }, dev.token)).status).toBe(400);
+    const redirect = 'https://client.example.com/cb';
+    const created = (await (
+      await post('/oauth2/applications', { name: 'Confidential', redirect_uris: [redirect] }, dev.token)
+    ).json()) as { id: string; client_secret: string; redirect_uris: string[] };
+    expect(created.redirect_uris).toEqual([redirect]);
+
+    const consent = (body: Record<string, unknown>) =>
+      post('/oauth2/authorize/consent', { client_id: created.id, scope: 'identify', ...body }, dev.token);
+    expect((await consent({ redirect_uri: 'https://evil.example.com/cb' })).status).toBe(400);
+    const newCode = async () => {
+      const res = await consent({ redirect_uri: redirect });
+      expect(res.status).toBe(200);
+      return new URL(((await res.json()) as { redirect_to: string }).redirect_to).searchParams.get('code')!;
+    };
+    const exchange = (code: string, extra: Record<string, string>) =>
+      post('/oauth2/token', { grant_type: 'authorization_code', code, client_id: created.id, ...extra });
+
+    // Without PKCE the client secret is mandatory, and the redirect URI must be repeated.
+    expect((await exchange(await newCode(), { redirect_uri: redirect })).status).toBe(401);
+    expect((await exchange(await newCode(), { redirect_uri: redirect, client_secret: 'wrong' })).status).toBe(401);
+    expect((await exchange(await newCode(), { client_secret: created.client_secret })).status).toBe(400);
+    const ok = await exchange(await newCode(), { redirect_uri: redirect, client_secret: created.client_secret });
+    expect(ok.status).toBe(200);
+    const tokens = (await ok.json()) as { access_token: string; refresh_token: string };
+
+    const refresh = (extra: Record<string, string>) =>
+      post('/oauth2/token', { grant_type: 'refresh_token', refresh_token: tokens.refresh_token, ...extra });
+    expect((await refresh({})).status).toBe(401);
+    expect((await refresh({ client_id: created.id, client_secret: 'wrong' })).status).toBe(401);
+    expect((await refresh({ client_id: created.id, client_secret: created.client_secret })).status).toBe(200);
+
+    const clientCredentials = (secret?: string) =>
+      post('/oauth2/token', {
+        grant_type: 'client_credentials',
+        client_id: created.id,
+        ...(secret ? { client_secret: secret } : {}),
+      });
+    expect((await clientCredentials()).status).toBe(401);
+    expect((await clientCredentials(created.client_secret)).status).toBe(200);
+    const reset = (await (
+      await post(`/oauth2/applications/${created.id}/client-secret/reset`, { password: 'Password123!' }, dev.token)
+    ).json()) as { client_secret: string };
+    expect((await clientCredentials(created.client_secret)).status).toBe(401);
+    expect((await clientCredentials(reset.client_secret)).status).toBe(200);
+
+    const list = (await (
+      await app.request('/v1/oauth2/@me/authorizations', { headers: { Authorization: dev.token } })
+    ).json()) as Array<{ application: { id: string }; scopes: string[]; authorized_at: string }>;
+    expect(list[0]?.application.id).toBe(created.id);
+    expect(list[0]?.scopes).toEqual(['identify']);
+    expect((await post('/oauth2/@me/authorizations/revoke', { application_ids: [created.id] }, dev.token)).status).toBe(204);
+    const me = await app.request('/v1/oauth2/@me', { headers: { Authorization: `Bearer ${tokens.access_token}` } });
+    expect(me.status).toBe(401);
+  });
+
+  test('discovery join and visit require a listed guild and honour bans', async () => {
+    const { app, db } = createHarness();
+    const owner = await registerUser(app, 'disc-owner@example.com', 'discowner');
+    const guest = await registerUser(app, 'disc-guest@example.com', 'discguest');
+    const guild = (await (
+      await app.request('/v1/guilds', {
+        method: 'POST',
+        headers: { Authorization: owner.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Private Guild' }),
+      })
+    ).json()) as { id: string };
+    const post = (path: string) =>
+      app.request(`/v1${path}`, { method: 'POST', headers: { Authorization: guest.token } });
+
+    expect((await post(`/discovery/guilds/${guild.id}/visit`)).status).toBe(404);
+    expect((await post(`/users/@me/guild-visits/${guild.id}/join`)).status).toBe(404);
+
+    db.sqlite.query('INSERT INTO guild_discovery (guild_id, listed) VALUES (?, 1)').run(guild.id);
+    const visit = await post(`/discovery/guilds/${guild.id}/visit`);
+    expect(visit.status).toBe(200);
+    expect(await visit.json()).toMatchObject({ guild_id: guild.id, member: false, visit: { source: 'discovery' } });
+
+    db.sqlite.query('INSERT INTO guild_bans (guild_id, user_id) VALUES (?, ?)').run(guild.id, guest.user_id);
+    expect((await post(`/discovery/guilds/${guild.id}/join`)).status).toBe(403);
+    expect((await post(`/users/@me/guild-visits/${guild.id}/join`)).status).toBe(403);
+
+    db.sqlite.query('DELETE FROM guild_bans WHERE guild_id = ?').run(guild.id);
+    expect((await post(`/discovery/guilds/${guild.id}/join`)).status).toBe(204);
+    expect(await (await post(`/discovery/guilds/${guild.id}/visit`)).json()).toEqual({
+      guild_id: guild.id,
+      member: true,
+      visit: null,
+    });
+  });
+
+  test('connections are only verified after a matching DNS record is found', async () => {
+    let record = 'fluxer-verification=other';
+    const { app } = createHarness({
+      resolveTxt: async (host) => (host === '_fluxer.example.com' ? [[record]] : []),
+    });
+    const user = await registerUser(app, 'dns@example.com', 'dnsuser');
+    const post = (path: string, body: unknown) =>
+      app.request(`/v1${path}`, {
+        method: 'POST',
+        headers: { Authorization: user.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+    expect((await post('/users/@me/connections', { type: 'domain', identifier: 'not a domain' })).status).toBe(400);
+    const init = (await (
+      await post('/users/@me/connections', { type: 'domain', identifier: 'example.com' })
+    ).json()) as { token: string; initiation_token: string };
+    expect((await post('/users/@me/connections/verify', { initiation_token: init.initiation_token })).status).toBe(400);
+    record = `fluxer-verification=${init.token}`;
+    const done = await post('/users/@me/connections/verify', { initiation_token: init.initiation_token });
+    expect(done.status).toBe(201);
+    expect(((await done.json()) as { verified: boolean }).verified).toBe(true);
+  });
+
   test('supports mobile-devices, @me/memes, guild-visits, connections, report flows, harvest signed-downloads, GIFs, /ip, and /openapi.json', async () => {
     const { app, db } = createHarness();
     const user = await registerUser(app, 'misc@example.com', 'miscuser');
@@ -389,6 +517,7 @@ describe('Favorites, Self-Assignable Roles, Stage/Voice, OAuth2 Provider, Report
       body: JSON.stringify({ initiation_token, visibility_flags: 1 }),
     });
     expect(connVerify.status).toBe(201);
+    expect(((await connVerify.json()) as { verified: boolean }).verified).toBe(false);
 
     const patchConn = await app.request(`/v1/users/@me/connections/github/${connId}`, {
       method: 'PATCH',
@@ -407,7 +536,7 @@ describe('Favorites, Self-Assignable Roles, Stage/Voice, OAuth2 Provider, Report
       body: JSON.stringify({
         revision_hash: 'nanofluxer-flow-v1',
         steps: [{ screen_id: 'category', option_id: 'spam' }],
-        user_id: '99999999',
+        user_id: user.user_id,
       }),
     });
     expect(submitUser.status).toBe(200);

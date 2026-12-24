@@ -25,6 +25,7 @@ import {
   MissingPermissionsError,
   NotFoundError,
   RateLimitError,
+  ApiError,
 } from '../core/Errors';
 import { compareSnowflakes, type SnowflakeGenerator } from '../core/Snowflake';
 import type { AppDatabase } from '../db/Database';
@@ -78,6 +79,7 @@ export interface MessageRow {
   guild_id: string | null;
   author_id: string | null;
   webhook_id: string | null;
+  webhook_username: string | null;
   type: number;
   content: string;
   flags: number;
@@ -502,6 +504,27 @@ function loadPollVotesMap(
   return result;
 }
 
+interface WebhookIdentity {
+  id: string;
+  name: string;
+  avatar_hash: string | null;
+}
+
+/** Builds the message author shown for webhook messages. */
+export function serializeWebhookAuthor(webhook: WebhookIdentity, username?: string | null): UserPartialResponse {
+  const name = username || webhook.name;
+  return {
+    id: webhook.id,
+    username: name,
+    discriminator: '0000',
+    global_name: name,
+    avatar: webhook.avatar_hash,
+    avatar_color: null,
+    bot: true,
+    flags: 0,
+  } as UserPartialResponse;
+}
+
 /** Batch-serializes message rows including authors, mentions, attachments, reactions, and optional referenced messages. */
 export function serializeMessageRows(
   db: AppDatabase,
@@ -546,6 +569,22 @@ export function serializeMessageRows(
   const reactionsMap = loadReactionsMap(db, allMessageIds, options.viewerUserId);
   const attachmentsMap = loadAttachmentsMap(db, allMessageIds, options.formatAttachmentUrl);
   const pollVotesMap = loadPollVotesMap(db, pollMessageIds, options.viewerUserId);
+
+  const webhookIds = [...new Set(allRows.filter((r) => !r.author_id && r.webhook_id).map((r) => r.webhook_id!))];
+  const webhookMap = new Map<string, WebhookIdentity>();
+  if (webhookIds.length > 0) {
+    const placeholders = webhookIds.map(() => '?').join(', ');
+    for (const webhook of db.sqlite
+      .query(`SELECT id, name, avatar_hash FROM webhooks WHERE id IN (${placeholders})`)
+      .all(...webhookIds) as WebhookIdentity[]) {
+      webhookMap.set(webhook.id, webhook);
+    }
+  }
+  const webhookAuthor = (row: MessageRow): UserPartialResponse | null => {
+    if (!row.webhook_id) return null;
+    const webhook = webhookMap.get(row.webhook_id) ?? { id: row.webhook_id, name: 'Deleted Webhook', avatar_hash: null };
+    return serializeWebhookAuthor(webhook, row.webhook_username);
+  };
 
   const toBase = (row: MessageRow): Omit<SerializedMessage, 'referenced_message'> => {
     const mentionIds = safeJsonParse<string[]>(row.mentions_json, []);
@@ -612,7 +651,7 @@ export function serializeMessageRows(
       id: row.id,
       channel_id: row.channel_id,
       guild_id: row.guild_id,
-      author: row.author_id ? (userMap.get(row.author_id) ?? null) : null,
+      author: row.author_id ? (userMap.get(row.author_id) ?? null) : webhookAuthor(row),
       ...(row.webhook_id ? { webhook_id: row.webhook_id } : {}),
       type: row.type,
       content: row.content,
@@ -766,6 +805,28 @@ export function resolveChannelAccess(
     threadLocked: false,
     isThreadModerator: false,
   };
+}
+
+/** Whether `userId` can currently see the channel. */
+export function canViewChannel(db: AppDatabase, channelId: string, userId: string): boolean {
+  try {
+    resolveChannelAccess(db, channelId, userId);
+    return true;
+  } catch (error) {
+    if (error instanceof ApiError) return false;
+    throw error;
+  }
+}
+
+/** Whether `userId` can currently open the channel and read its past messages. */
+export function canReadChannelHistory(db: AppDatabase, channelId: string, userId: string): boolean {
+  try {
+    const access = resolveChannelAccess(db, channelId, userId);
+    return !access.isGuild || access.isOwner || hasPermission(access.permissions, PermissionBits.READ_MESSAGE_HISTORY);
+  } catch (error) {
+    if (error instanceof ApiError) return false;
+    throw error;
+  }
 }
 
 export function assertNotTimedOut(access: ChannelAccessInfo): void {
@@ -924,6 +985,106 @@ export class MessageService {
       hasPermission(access.permissions, PermissionBits.MANAGE_MESSAGES) ||
       hasPermission(access.permissions, PermissionBits.BYPASS_SLOWMODE)
     );
+  }
+
+  /** Reports the channel slowmode and how long `userId` still has to wait. */
+  getSlowmodeState(userId: string, channelId: string): Record<string, unknown> {
+    const access = resolveChannelAccess(this.db, channelId, userId);
+    const rateLimit = access.channel.rate_limit_per_user ?? 0;
+    const canBypass = this.canBypassSlowmode(access);
+    let retryAfterMs = 0;
+    if (rateLimit > 0 && !canBypass) {
+      const state = this.store.peekRateLimit(`slowmode:${channelId}:${userId}`, 1, rateLimit * 1000);
+      if (!state.allowed) retryAfterMs = Math.ceil(state.retryAfterSeconds * 1000);
+    }
+    return {
+      rate_limit_per_user: rateLimit,
+      retry_after_ms: retryAfterMs,
+      next_send_allowed_at: retryAfterMs > 0 ? new Date(Date.now() + retryAfterMs).toISOString() : null,
+      can_bypass: canBypass,
+    };
+  }
+
+  /** Clears the caller's personal notes, or removes the newest `limit` messages of a guild channel they moderate. */
+  async purgeMessages(userId: string, channelId: string, limit: number): Promise<number> {
+    const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
+    if (access.channel.type === ChannelTypes.DM_PERSONAL_NOTES) {
+      return this.deleteOwnMessages(userId, { channelId });
+    }
+    if (!access.isGuild) {
+      throw new BadRequestError({ code: APIErrorCodes.CANNOT_EXECUTE_ON_DM, message: 'Cannot purge a DM channel' });
+    }
+    if (!access.isOwner && !hasPermission(access.permissions, PermissionBits.MANAGE_MESSAGES)) {
+      throw new MissingPermissionsError();
+    }
+    const ids = (
+      this.db.sqlite
+        .query('SELECT id FROM messages WHERE channel_id = ? ORDER BY LENGTH(id) DESC, id DESC LIMIT ?')
+        .all(channelId, limit) as Array<{ id: string }>
+    ).map((row) => row.id);
+    if (ids.length > 0) await this.bulkDeleteMessages(userId, channelId, ids);
+    return ids.length;
+  }
+
+  /** Deletes messages written by `userId`, including their files, and notifies every affected channel. */
+  async deleteOwnMessages(userId: string, scope: { channelId?: string; guildId?: string } = {}): Promise<number> {
+    const conditions = ['m.author_id = ?'];
+    const params = [userId];
+    if (scope.channelId) {
+      conditions.push('m.channel_id = ?');
+      params.push(scope.channelId);
+    }
+    if (scope.guildId) {
+      conditions.push('m.channel_id IN (SELECT id FROM channels WHERE guild_id = ?)');
+      params.push(scope.guildId);
+    }
+    const where = conditions.join(' AND ');
+    const { rows, storageKeys } = this.db.writeTransaction(() => {
+      const found = this.db.sqlite
+        .query(`SELECT m.id, m.channel_id, m.guild_id FROM messages m WHERE ${where}`)
+        .all(...params) as Array<{ id: string; channel_id: string; guild_id: string | null }>;
+      const files = this.db.sqlite
+        .query(`SELECT a.storage_key FROM attachments a JOIN messages m ON m.id = a.message_id WHERE ${where}`)
+        .all(...params) as Array<{ storage_key: string }>;
+      this.db.sqlite
+        .query(`DELETE FROM messages WHERE id IN (SELECT m.id FROM messages m WHERE ${where})`)
+        .run(...params);
+
+      const removedByChannel = new Map<string, number>();
+      for (const row of found) removedByChannel.set(row.channel_id, (removedByChannel.get(row.channel_id) ?? 0) + 1);
+      for (const [channelId, removed] of removedByChannel) {
+        this.db.sqlite
+          .query(
+            `UPDATE channels
+             SET last_message_id = (SELECT id FROM messages WHERE channel_id = channels.id ORDER BY LENGTH(id) DESC, id DESC LIMIT 1),
+                 message_count = MAX(0, message_count - ?)
+             WHERE id = ?`,
+          )
+          .run(removed, channelId);
+      }
+      return { rows: found, storageKeys: files.map((file) => file.storage_key) };
+    });
+
+    if (storageKeys.length > 0 && this.attachmentService) {
+      await this.attachmentService.deleteAttachmentFiles(storageKeys);
+    }
+    const byChannel = new Map<string, { guildId: string | null; ids: string[] }>();
+    for (const row of rows) {
+      const entry = byChannel.get(row.channel_id) ?? { guildId: row.guild_id, ids: [] };
+      entry.ids.push(row.id);
+      byChannel.set(row.channel_id, entry);
+    }
+    for (const [channelId, { guildId, ids }] of byChannel) {
+      for (let i = 0; i < ids.length; i += 100) {
+        this.bus?.emit('MESSAGE_DELETE_BULK', { ids: ids.slice(i, i + 100), channel_id: channelId, guild_id: guildId });
+      }
+    }
+    return rows.length;
+  }
+
+  /** Serializes stored rows for `viewerUserId`. */
+  serializeRows(rows: MessageRow[], viewerUserId: string): SerializedMessage[] {
+    return serializeMessageRows(this.db, rows, { viewerUserId, formatAttachmentUrl: this.formatAttachmentUrl });
   }
 
   private checkSlowmode(access: ChannelAccessInfo, userId: string): void {

@@ -86,7 +86,7 @@ describe('Database WAL & FTS5', () => {
       expect(auditColumns.some((c) => c.name === 'actor_type')).toBe(true);
 
       const migrations = db.getAppliedMigrations();
-      expect(migrations.length).toBe(6);
+      expect(migrations.length).toBe(7);
       expect(migrations[0]?.version).toBe('0001');
       expect(migrations[1]?.version).toBe('0002');
       expect(migrations[1]?.name).toBe('0002_admin_reports.sql');
@@ -98,6 +98,7 @@ describe('Database WAL & FTS5', () => {
       expect(migrations[4]?.name).toBe('0005_social_and_extensions.sql');
       expect(migrations[5]?.version).toBe('0006');
       expect(migrations[5]?.name).toBe('0006_upstream_parity.sql');
+      expect(migrations[6]?.name).toBe('0007_account_and_webhook_state.sql');
     } finally {
       db.close();
     }
@@ -169,7 +170,7 @@ describe('Database WAL & FTS5', () => {
       // Re-opening is idempotent and does not fail or re-apply migrations.
       const reopened = openDatabase(dbPath);
       try {
-        expect(reopened.getAppliedMigrations().length).toBe(6);
+        expect(reopened.getAppliedMigrations().length).toBe(7);
       } finally {
         reopened.close();
       }

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type { AppConfig } from '../config/Config';
-import { APIErrorCodes } from '../core/Constants';
+import { APIErrorCodes, THREAD_CHANNEL_TYPES } from '../core/Constants';
 import { BadRequestError, NotFoundError } from '../core/Errors';
+import { canViewChannel } from '../message/MessageService';
 import type { SnowflakeGenerator } from '../core/Snowflake';
 import type { AppDatabase } from '../db/Database';
 import type { PushDiscoveryConfig } from '../instance/InstanceController';
@@ -158,6 +159,45 @@ export function enforcePushPayloadLimit(
   return textEncoder.encode(finalJson);
 }
 
+const NotificationLevels = { ALL: 0, MENTIONS: 1, NONE: 2, INHERIT: 3 } as const;
+const PUSH_REQUEST_TIMEOUT_MS = 10_000;
+const MAX_SUBSCRIPTIONS_PER_USER = 25;
+
+interface StoredNotificationSettings {
+  message_notifications?: number | null;
+  muted?: boolean;
+  mute_config?: { end_time?: string | null } | null;
+  suppress_everyone?: boolean;
+  suppress_roles?: boolean;
+  channel_overrides?: Record<string, StoredNotificationSettings | undefined> | null;
+}
+
+/**
+ * Push endpoints are chosen by clients, so they must not point back at this machine or at cloud metadata.
+ * Other private networks stay allowed for self-hosted ntfy servers.
+ */
+function assertPublicPushEndpoint(endpoint: string): void {
+  const url = new URL(endpoint);
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  const mapped = /^::ffff:([0-9a-f]{1,4}):[0-9a-f]{1,4}$/.exec(host);
+  const mappedHigh = mapped ? Number.parseInt(mapped[1]!, 16) : 0;
+  const isLocal =
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host === '::' ||
+    host === '::1' ||
+    /^(0|127)\./.test(host) ||
+    /^169\.254\./.test(host) ||
+    /^fe[89ab][0-9a-f]:/.test(host) ||
+    (mapped !== null && (mappedHigh >> 8 === 127 || mappedHigh >> 8 === 0 || mappedHigh === 0xa9fe));
+  if ((url.protocol !== 'https:' && url.protocol !== 'http:') || isLocal) {
+    throw new BadRequestError({
+      code: APIErrorCodes.VALIDATION_ERROR,
+      message: 'Push endpoint must be a reachable http(s) address outside this server',
+    });
+  }
+}
+
 /** Dispatches Web Push (RFC 8291 + VAPID), UnifiedPush/ntfy, and optional FCM/APNs notifications. */
 export class PushDispatcher {
   private readonly db: AppDatabase;
@@ -285,6 +325,7 @@ export class PushDispatcher {
     const endpoint = input.endpoint?.trim() || null;
     const deviceToken = input.device_token?.trim() || null;
     const userAgent = input.user_agent?.trim() || null;
+    if (endpoint) assertPublicPushEndpoint(endpoint);
 
     if (input.platform === 'web') {
       if (!endpoint || !p256dh || !auth) {
@@ -310,6 +351,10 @@ export class PushDispatcher {
     }
 
     return this.db.writeTransaction(() => {
+      // A device belongs to whoever signed in last; the previous account must not keep notifying it.
+      this.db.sqlite
+        .query('DELETE FROM push_subscriptions WHERE user_id != ? AND platform = ? AND (endpoint = ? OR device_token = ?)')
+        .run(userId, input.platform, endpoint, deviceToken);
       const existing = endpoint
         ? (this.db.sqlite
             .query('SELECT * FROM push_subscriptions WHERE user_id = ? AND platform = ? AND endpoint = ?')
@@ -332,6 +377,13 @@ export class PushDispatcher {
           .get(existing.id) as PushSubscriptionRow;
       }
 
+      this.db.sqlite
+        .query(
+          `DELETE FROM push_subscriptions WHERE id IN (
+             SELECT id FROM push_subscriptions WHERE user_id = ? ORDER BY updated_at DESC, id DESC LIMIT -1 OFFSET ?
+           )`,
+        )
+        .run(userId, MAX_SUBSCRIPTIONS_PER_USER - 1);
       const id = this.nextId();
       this.db.sqlite
         .query(
@@ -353,6 +405,7 @@ export class PushDispatcher {
     const nextEndpoint = input.endpoint?.trim();
     const nextDeviceToken = input.device_token?.trim();
     const nextUserAgent = input.user_agent?.trim();
+    if (nextEndpoint) assertPublicPushEndpoint(nextEndpoint);
 
     let target: PushSubscriptionRow | null = null;
     if (input.subscription_id) {
@@ -486,47 +539,120 @@ export class PushDispatcher {
     await this.dispatchToUsers(recipients, notification, payload.ttl ?? 0);
   }
 
-  private resolveMessageRecipients(
-    payload: DomainEventMap['MESSAGE_CREATE'],
-    authorId?: string,
-  ): string[] {
-    let candidateIds: string[] = [];
+  /** Selects subscribed users who may see the message and whose own settings ask for a notification. */
+  private resolveMessageRecipients(payload: DomainEventMap['MESSAGE_CREATE'], authorId?: string): string[] {
+    const channel = this.db.sqlite.query('SELECT type FROM channels WHERE id = ?').get(payload.channel_id) as {
+      type: number;
+    } | null;
+    if (!channel) return [];
+    const isThread = THREAD_CHANNEL_TYPES.has(channel.type);
+    const candidates = (
+      payload.guild_id
+        ? this.db.sqlite
+            .query(
+              `SELECT DISTINCT gm.user_id FROM guild_members gm
+               JOIN push_subscriptions ps ON ps.user_id = gm.user_id
+               WHERE gm.guild_id = ?`,
+            )
+            .all(payload.guild_id)
+        : this.db.sqlite
+            .query(
+              `SELECT DISTINCT dr.user_id FROM dm_recipients dr
+               JOIN push_subscriptions ps ON ps.user_id = dr.user_id
+               WHERE dr.channel_id = ?`,
+            )
+            .all(payload.channel_id)
+    ) as Array<{ user_id: string }>;
+    if (candidates.length === 0) return [];
 
-    if (!payload.guild_id) {
-      const rows = this.db.sqlite
-        .query('SELECT user_id FROM dm_recipients WHERE channel_id = ?')
-        .all(payload.channel_id) as Array<{ user_id: string }>;
-      candidateIds = rows.map((r) => r.user_id);
-    } else {
-      const guild = this.db.sqlite
-        .query('SELECT default_message_notifications FROM guilds WHERE id = ?')
-        .get(payload.guild_id) as { default_message_notifications: number } | null;
+    const guildDefault = payload.guild_id
+      ? ((
+          this.db.sqlite
+            .query('SELECT default_message_notifications AS level FROM guilds WHERE id = ?')
+            .get(payload.guild_id) as { level: number } | null
+        )?.level ?? NotificationLevels.ALL)
+      : NotificationLevels.ALL;
+    const mentions = new Set(
+      (Array.isArray(payload.mentions) ? (payload.mentions as Array<{ id?: string } | string>) : []).map((m) =>
+        typeof m === 'string' ? m : m?.id,
+      ),
+    );
+    const mentionRoles = Array.isArray(payload.mention_roles) ? (payload.mention_roles as string[]) : [];
 
-      const mentionEveryone = payload.mention_everyone === true;
-      const mentions = Array.isArray(payload.mentions)
-        ? (payload.mentions as Array<{ id?: string } | string>)
-            .map((m) => (typeof m === 'string' ? m : m?.id))
-            .filter((id): id is string => typeof id === 'string')
-        : [];
+    return candidates
+      .map((row) => row.user_id)
+      .filter((userId) => {
+        if (userId === authorId || this.store.getPresence(userId)?.status === 'online') return false;
+        if (authorId && this.hasBlocked(userId, authorId)) return false;
+        const settings = this.loadNotificationSettings(userId, payload.guild_id ?? null, payload.channel_id, guildDefault);
+        const isMentioned =
+          mentions.has(userId) ||
+          (payload.mention_everyone === true && !settings.suppressEveryone) ||
+          (!settings.suppressRoles && mentionRoles.length > 0 && this.hasAnyRole(userId, payload.guild_id, mentionRoles));
+        if (settings.level === NotificationLevels.NONE) return false;
+        if (!isMentioned) {
+          if (settings.muted || settings.level === NotificationLevels.MENTIONS) return false;
+          if (isThread && !this.isThreadMember(payload.channel_id, userId)) return false;
+        }
+        // Checked last because it is the most expensive test; it keeps private channels private.
+        return canViewChannel(this.db, payload.channel_id, userId);
+      });
+  }
 
-      if (guild?.default_message_notifications === 1 && !mentionEveryone) {
-        candidateIds = mentions;
-      } else {
-        const rows = this.db.sqlite
-          .query('SELECT user_id FROM guild_members WHERE guild_id = ?')
-          .all(payload.guild_id) as Array<{ user_id: string }>;
-        candidateIds = rows.map((r) => r.user_id);
-      }
+  private hasBlocked(userId: string, targetId: string): boolean {
+    return (
+      this.db.sqlite
+        .query('SELECT 1 FROM relationships WHERE user_id = ? AND target_user_id = ? AND type = 2')
+        .get(userId, targetId) !== null
+    );
+  }
+
+  private hasAnyRole(userId: string, guildId: string | null | undefined, roleIds: string[]): boolean {
+    if (!guildId) return false;
+    return (
+      this.db.sqlite
+        .query(
+          'SELECT 1 FROM member_roles WHERE guild_id = ? AND user_id = ? AND role_id IN (SELECT value FROM json_each(?)) LIMIT 1',
+        )
+        .get(guildId, userId, JSON.stringify(roleIds)) !== null
+    );
+  }
+
+  private isThreadMember(threadId: string, userId: string): boolean {
+    return (
+      this.db.sqlite.query('SELECT 1 FROM thread_members WHERE thread_id = ? AND user_id = ?').get(threadId, userId) !==
+      null
+    );
+  }
+
+  private loadNotificationSettings(
+    userId: string,
+    guildId: string | null,
+    channelId: string,
+    guildDefault: number,
+  ): { level: number; muted: boolean; suppressEveryone: boolean; suppressRoles: boolean } {
+    const row = this.db.sqlite
+      .query('SELECT settings_json FROM user_guild_settings WHERE user_id = ? AND guild_id = ?')
+      .get(userId, guildId ?? '@me') as { settings_json: string } | null;
+    let guild: StoredNotificationSettings = {};
+    try {
+      guild = row ? ((JSON.parse(row.settings_json) as StoredNotificationSettings | null) ?? {}) : {};
+    } catch {
+      // Broken settings fall back to the defaults.
     }
-
-    const unique = new Set<string>();
-    for (const userId of candidateIds) {
-      if (userId === authorId) continue;
-      const presence = this.store.getPresence(userId);
-      if (presence?.status === 'online') continue;
-      unique.add(userId);
-    }
-    return Array.from(unique);
+    const channel = guild.channel_overrides?.[channelId] ?? {};
+    const isMuted = (settings: StoredNotificationSettings) => {
+      const end = settings.mute_config?.end_time;
+      return settings.muted === true && !(end && Date.parse(end) <= Date.now());
+    };
+    const pick = (level: number | null | undefined, parent: number) =>
+      level == null || level === NotificationLevels.INHERIT ? parent : level;
+    return {
+      level: pick(channel.message_notifications, pick(guild.message_notifications, guildDefault)),
+      muted: isMuted(guild) || isMuted(channel),
+      suppressEveryone: guild.suppress_everyone === true,
+      suppressRoles: guild.suppress_roles === true,
+    };
   }
 
   /** Dispatches a push notification to all registered subscriptions for the given user IDs. */
@@ -539,7 +665,10 @@ export class PushDispatcher {
 
     const placeholders = userIds.map(() => '?').join(', ');
     const subscriptions = this.db.sqlite
-      .query(`SELECT * FROM push_subscriptions WHERE user_id IN (${placeholders})`)
+      .query(
+        `SELECT ps.* FROM push_subscriptions ps JOIN users u ON u.id = ps.user_id
+         WHERE u.disabled = 0 AND ps.user_id IN (${placeholders})`,
+      )
       .all(...userIds) as PushSubscriptionRow[];
 
     if (subscriptions.length === 0) return;
@@ -591,6 +720,8 @@ export class PushDispatcher {
 
     const response = await this.fetchFn(sub.endpoint, {
       method: 'POST',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(PUSH_REQUEST_TIMEOUT_MS),
       headers: {
         Authorization: `vapid t=${jwt}, k=${vapidKeys.publicKey}`,
         'Content-Encoding': 'aes128gcm',
@@ -631,6 +762,8 @@ export class PushDispatcher {
 
     const response = await this.fetchFn(sub.endpoint, {
       method: 'POST',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(PUSH_REQUEST_TIMEOUT_MS),
       headers,
       body: body as unknown as RequestInit['body'],
     });

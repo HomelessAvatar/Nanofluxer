@@ -1,11 +1,19 @@
 # Project Status
 
-- **Current Version:** `0.4.1`
-- **Test Baseline:** `168 pass, 0 fail` across 26 test files (`tests/`), `0` TypeScript errors (`bunx tsc --noEmit`), `0` missing in-scope REST routes or Gateway events (`bun run upstream:check`).
+- **Current Version:** `0.4.2`
+- **Test Baseline:** `187 pass, 0 fail` across 27 test files (`tests/`), `0` TypeScript errors (`bunx tsc --noEmit`), `0` missing in-scope REST routes or Gateway events (`bun run upstream:check`).
 - **Build & CI:** Automated CI (`.github/workflows/ci.yml`) and tag-driven multi-platform releases (`.github/workflows/release.yml` for Linux x64/arm64, Windows x64, and multi-arch GHCR Docker images).
 
 ## Recent Compatibility Milestones
 
+- **`v0.4.2`:** Security and parity review.
+  - Added `GET /guilds/:guild_id/roles/member-counts`, the one route reported missing by the upstream watch.
+  - Passkey login, MFA, sudo, and the Passkey Bridge now verify real WebAuthn signatures and limit guesses.
+  - The OAuth2 provider enforces registered redirect URIs, client secrets, and PKCE S256.
+  - Push notifications, saved messages, mentions, favorites, memes, webhooks, stream previews, and reports now check channel access.
+  - Kicks, bans, and timeouts remove participants from LiveKit immediately.
+  - Destructive account and guild actions ask for the password again, and an admin password reset signs the account out everywhere.
+  - Added SQLite migration `0007_account_and_webhook_state.sql`.
 - **`v0.4.1`:** Added `/admin` operational controls for `v0.4.0` subsystems (OAuth2 Applications list/token revocation/deletion at `/admin/api/applications*`, active Stage instances monitoring & force-end at `/admin/api/voice/stages/:channel_id`, structured multi-step `report_submissions` flow inspection in `/admin/api/reports*`, guild webhook management at `/admin/api/guilds/:id/webhooks/:webhook_id`, and user mobile push device management + favorites storage summaries) plus automated upstream Fluxer tracking (`.github/workflows/upstream-watch.yml`, `scripts/upstream-baseline.json` diffing 15 critical OpenAPI schemas, `/.well-known/fluxer`, and `fluxerapp` GitHub org repositories).
 - **`v0.4.0`:** Full upstream Fluxer REST & Gateway parity milestone (`0` missing in-scope OpenAPI routes and `0` missing in-scope Gateway events against `fluxerapp/fluxer`). Added SQLite migration `0006_upstream_parity.sql`, `bun run upstream:check` tracking script (`docs/UPSTREAM_TRACKING.md`), MFA login ticket & WebAuthn/backup-code/sudo flows, Passkey Bridge (`/auth/passkey-bridge*`, `/users/@me/passkey-bridge*`), Polls (`/channels/:id/polls/*`), 11 Unified Favorites routes (`/users/@me/favorites*`), Self-Assignable Role sections, Webhook token/message CRUD & GitHub/Slack/Instatus/LibreDesk providers, bulk emoji/sticker import, Stage Instances (`/stage-instances*`), Guild Voice State `@me`/`/:user_id`, full OAuth2 PKCE provider (`/oauth2/authorize/consent`, `/oauth2/token`, `/introspect`, `/userinfo`, `/@me`, `/applications/@me`), Multi-step Report Flows (`/reports/flows/*`), Persistent Mobile Devices (`/users/@me/mobile-devices*`), Guild Visits, Connections CRUD/verify, Klipy/Tenor GIF stubs, signed harvest downloads, `/ip`, `/openapi.json`, and 19 additional Gateway dispatch events (with `GUILD_AUDIT_LOG_ENTRY_CREATE` wire event parity).
 - **`v0.3.27`:** Defaulted missing `User-Agent` headers in `DesktopHandoffService` to `Fluxer Desktop` (`Nanofluxer Desktop` in `parseSessionClientInfo`) so desktop sessions appear as `Nanofluxer Desktop` instead of `Unknown` in Devices.

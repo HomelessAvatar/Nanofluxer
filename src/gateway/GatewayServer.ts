@@ -725,6 +725,12 @@ export class GatewayServer {
       }
     }
 
+    // Logging out or changing the password elsewhere must also end sockets that are already open.
+    if (ws.data.authenticated && ws.data.token && !this.authService.isSessionActive(ws.data.token)) {
+      this.closeSocket(ws, GatewayCloseCodes.AUTHENTICATION_FAILED, 'Session is no longer valid');
+      return;
+    }
+
     ws.data.lastHeartbeatAt = Date.now();
     this.sendRawFrame(ws, { op: GatewayOpcodes.HEARTBEAT_ACK });
   }
