@@ -290,7 +290,7 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
   });
   SocialController(routes, { socialService, authService, mfaService, assetService, config: deps.config });
   GatewayController(routes, { config: deps.config });
-  GuildController(routes, { guildService, mfaService, assetService });
+  GuildController(routes, { guildService, mfaService, assetService, attachmentService });
   ExpressionController(routes, {
     db: deps.db,
     snowflakes: deps.snowflakes,
@@ -344,7 +344,7 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
   ExternalMediaController(routes, { externalMedia: outbound.externalMedia });
   GifController(routes, { ...outbound, store: deps.store });
   AttachmentController(routes, { attachmentService, config: deps.config });
-  MessageController(routes, { messageService, announcementService });
+  MessageController(routes, { messageService, announcementService, attachmentService });
   SearchController(routes, { searchService });
   VoiceController(routes, { liveKitService });
   PushController(routes, { pushDispatcher });

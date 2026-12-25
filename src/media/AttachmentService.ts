@@ -2,7 +2,7 @@
 
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { AppConfig } from '../config/Config';
-import { APIErrorCodes, PermissionBits } from '../core/Constants';
+import { APIErrorCodes, PermissionBits, THREAD_ONLY_CHANNEL_TYPES } from '../core/Constants';
 import {
   BadRequestError,
   ConflictError,
@@ -18,14 +18,18 @@ import type { AppDatabase } from '../db/Database';
 import {
   assertNotTimedOut,
   assertThreadMutable,
+  isTextCapableChannelType,
   resolveChannelAccess,
 } from '../message/MessageService';
 import { hasPermission } from '../permissions/Permissions';
+import { type Dimensions, readDimensions } from './MediaDimensions';
 import type { ReadStreamRange, ReadStreamResult, StorageDriver } from '../storage/StorageDriver';
 
 const MAX_FILENAME_LENGTH = 200;
 const CONTROL_AND_UNSAFE_FILENAME_CHARS_RE = /[\u0000-\u001f\u007f<>:"|?*]/g;
 const SNOWFLAKE_RE = /^\d+$/;
+const ATTACHMENT_PATH_RE = /^\/(?:media\/files|channels(?=\/\d+\/attachments\/))\/(\d+)\/(?:attachments\/)?(\d+)\/([^/]+)$/;
+const FILE_TOKEN_TTL_MS = 5 * 60 * 1000;
 const MIME_TYPE_RE = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i;
 
 const EXTENSION_MIME_MAP: Record<string, string> = {
@@ -312,7 +316,14 @@ export class AttachmentService {
   }
 
   private assertCanUploadToChannel(userId: string, channelId: string): void {
-    const access = resolveChannelAccess(this.db, channelId, userId, { requireTextCapable: true });
+    const access = resolveChannelAccess(this.db, channelId, userId);
+    // Files for a new post are uploaded to its forum or media channel, which holds no messages itself.
+    if (!isTextCapableChannelType(access.channel.type) && !THREAD_ONLY_CHANNEL_TYPES.has(access.channel.type)) {
+      throw new BadRequestError({
+        code: APIErrorCodes.CANNOT_SEND_MESSAGES_IN_NON_TEXT_CHANNEL,
+        message: 'Cannot send messages in a non-text channel',
+      });
+    }
     assertNotTimedOut(access);
     assertThreadMutable(access);
     if (access.isGuild && !access.isOwner) {
@@ -460,9 +471,14 @@ export class AttachmentService {
 
     const written = await this.storage.writeStream(row.storage_key, stream, { maxBytes });
 
+    const dimensions = await this.measure(row.storage_key, row.content_type, written.size);
+
     this.db.sqlite
-      .query("UPDATE attachments SET size = ?, sha256 = ?, status = 'uploaded' WHERE id = ? AND status = 'pending'")
-      .run(written.size, written.sha256, row.id);
+      .query(
+        `UPDATE attachments SET size = ?, sha256 = ?, width = ?, height = ?, status = 'uploaded'
+         WHERE id = ? AND status = 'pending'`,
+      )
+      .run(written.size, written.sha256, dimensions?.width ?? null, dimensions?.height ?? null, row.id);
 
     return {
       id: row.id,
@@ -474,6 +490,68 @@ export class AttachmentService {
       etag: written.etag,
       status: 'uploaded',
     };
+  }
+
+  private measure(storageKey: string, contentType: string | null, size: number): Promise<Dimensions | null> {
+    return readDimensions(contentType ?? '', size, async (start, length) => {
+      const end = Math.min(start + length, size) - 1;
+      if (end < start) return Buffer.alloc(0);
+      const { stream } = await this.storage.openReadStream(storageKey, { start, end });
+      return Buffer.from(await new Response(stream).arrayBuffer());
+    });
+  }
+
+  /** Stores a file that arrived together with its message and returns the attachment ID. */
+  async storeFile(input: {
+    userId: string;
+    channelId: string;
+    filename: string;
+    contentType: string | undefined;
+    stream: ReadableStream<Uint8Array>;
+  }): Promise<string> {
+    this.assertCanUploadToChannel(input.userId, input.channelId);
+    const id = this.snowflakes.generateString();
+    const filename = sanitizeFilename(input.filename);
+    // Some clients label every file as binary; the extension says more then.
+    const declared = input.contentType?.startsWith('application/octet-stream') ? null : input.contentType;
+    const contentType = inferContentType(filename, declared);
+    const storageKey = `attachments/${input.channelId}/${id}/${filename}`;
+    const written = await this.storage.writeStream(storageKey, input.stream, {
+      maxBytes: this.config.media.maxFileSizeBytes,
+    });
+    const dimensions = await this.measure(storageKey, contentType, written.size);
+    this.db.sqlite
+      .query(
+        `INSERT INTO attachments (
+          id, message_id, channel_id, uploader_id, filename, content_type,
+          size, storage_key, sha256, width, height, status, expires_at
+        ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?)`,
+      )
+      .run(
+        id,
+        input.channelId,
+        input.userId,
+        filename,
+        contentType,
+        written.size,
+        storageKey,
+        written.sha256,
+        dimensions?.width ?? null,
+        dimensions?.height ?? null,
+        new Date(Date.now() + this.config.media.uploadUrlTtlSeconds * 1000).toISOString(),
+      );
+    return id;
+  }
+
+  /** Deletes those of the given attachments that no message uses. */
+  async discardUnused(ids: string[]): Promise<void> {
+    const storageKeys = ids.flatMap((id) => {
+      const row = this.db.sqlite
+        .query('DELETE FROM attachments WHERE id = ? AND message_id IS NULL RETURNING storage_key')
+        .get(id) as { storage_key: string } | null;
+      return row ? [row.storage_key] : [];
+    });
+    if (storageKeys.length > 0) await this.deleteAttachmentFiles(storageKeys);
   }
 
   /** Finalizes uploaded attachments so they can be linked to a message. */
@@ -525,9 +603,23 @@ export class AttachmentService {
     return results;
   }
 
-  /** Formats the public or signed read URL for an attachment row. */
-  formatAttachmentUrl(row: Pick<AttachmentRow, 'id' | 'channel_id' | 'filename'>): FormattedAttachmentUrl {
-    const base = `${this.publicBaseUrl}/media/files/${row.channel_id}/${row.id}/${encodeURIComponent(row.filename)}`;
+  /** Files are read through the API with the access checks of their message, as announced to clients in discovery. */
+  private get servedThroughApi(): boolean {
+    return !this.config.media.publicCaddyServe;
+  }
+
+  /** Formats the API, public or signed read URL for an attachment row. */
+  formatAttachmentUrl(
+    row: Pick<AttachmentRow, 'id' | 'channel_id' | 'filename'> & { message_id?: string | null },
+  ): FormattedAttachmentUrl {
+    const filename = encodeURIComponent(row.filename);
+    if (this.servedThroughApi) {
+      // Clients only send credentials for exactly this path.
+      const path = `${this.publicBaseUrl}/v1/channels/${row.channel_id}/attachments/${row.id}/${filename}`;
+      const url = row.message_id ? `${path}?mid=${row.message_id}` : path;
+      return { url, proxy_url: url, expires_at: null };
+    }
+    const base = `${this.publicBaseUrl}/media/files/${row.channel_id}/${row.id}/${filename}`;
     if (!this.config.media.signedReadUrls) {
       return { url: base, proxy_url: base, expires_at: null };
     }
@@ -575,7 +667,7 @@ export class AttachmentService {
       }
       pathname = pathname.replace(/^\/v\d+(?=\/)/, '');
 
-      const match = /^\/media\/files\/(\d+)\/(\d+)\/([^/]+)$/.exec(pathname);
+      const match = ATTACHMENT_PATH_RE.exec(pathname);
       if (!match) {
         return { original, refreshed: original };
       }
@@ -592,10 +684,7 @@ export class AttachmentService {
         throw new BadRequestError({ message: 'Invalid attachment filename' });
       }
 
-      const access = resolveChannelAccess(this.db, channelId, userId);
-      if (access.isGuild && !access.isOwner && !hasPermission(access.permissions, PermissionBits.READ_MESSAGE_HISTORY)) {
-        throw new MissingAccessError();
-      }
+      this.assertCanRead(userId, channelId);
 
       const row = this.db.sqlite
         .query('SELECT id, channel_id, uploader_id, filename, status FROM attachments WHERE id = ? AND channel_id = ?')
@@ -613,29 +702,67 @@ export class AttachmentService {
         throw new NotFoundError({ message: 'Attachment not found' });
       }
 
-      const base = `${this.publicBaseUrl}/media/files/${channelId}/${attachmentId}/${encodeURIComponent(decodedFilename)}`;
-      const preservedParams = new URLSearchParams();
+      const refreshed = new URL(this.formatAttachmentUrl(row).url);
       for (const [k, v] of target.searchParams.entries()) {
-        if (k !== 'ex' && k !== 'hm') {
-          preservedParams.append(k, v);
-        }
+        if (!['ex', 'hm', 'mid', 'mt'].includes(k)) refreshed.searchParams.append(k, v);
       }
-
-      if (this.config.media.signedReadUrls) {
-        const { ex, hm } = this.signReadParams(channelId, attachmentId, decodedFilename);
-        preservedParams.set('ex', String(ex));
-        preservedParams.set('hm', hm);
-      }
-
-      const qs = preservedParams.toString();
-      return {
-        original,
-        refreshed: qs ? `${base}?${qs}` : base,
-      };
+      return { original, refreshed: refreshed.toString() };
     });
   }
 
-  /** Resolves an attachment for reading after enforcing auth, channel/DM access, and HMAC read signature. */
+  /** Issues a token that opens one file for a few minutes in requests that cannot send credentials, such as video players. */
+  createFileToken(userId: string, sessionId: string, url: string): { token: string; expires_at: string } {
+    const match = this.servedThroughApi && this.parseOwnUrl(url);
+    const row =
+      match &&
+      (this.db.sqlite
+        .query("SELECT channel_id FROM attachments WHERE id = ? AND channel_id = ? AND status = 'attached'")
+        .get(match.attachmentId, match.channelId) as { channel_id: string } | null);
+    if (!row) throw new NotFoundError({ message: 'Attachment not found' });
+    this.assertCanRead(userId, row.channel_id);
+    const expiresAt = Date.now() + FILE_TOKEN_TTL_MS;
+    const payload = `${sessionId}.${expiresAt}`;
+    return {
+      token: `${payload}.${this.signHmac(`file:${match.attachmentId}:${payload}`)}`,
+      expires_at: new Date(expiresAt).toISOString(),
+    };
+  }
+
+  /** Returns the user behind a file token while the session it was issued to is still signed in. */
+  resolveFileToken(attachmentId: string, token: string): string {
+    const [sessionId = '', expiresAt = '', signature = ''] = token.split('.');
+    const valid =
+      constantTimeEquals(signature, this.signHmac(`file:${attachmentId}:${sessionId}.${expiresAt}`)) &&
+      Number(expiresAt) > Date.now();
+    const session = valid
+      ? (this.db.sqlite
+          .query(
+            `SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id
+             WHERE s.id = ? AND s.revoked_at IS NULL AND u.disabled = 0`,
+          )
+          .get(sessionId) as { user_id: string } | null)
+      : null;
+    if (!session) {
+      throw new UnauthorizedError({ code: APIErrorCodes.INVALID_TOKEN, message: 'Invalid or expired attachment token' });
+    }
+    return session.user_id;
+  }
+
+  private parseOwnUrl(url: string): { channelId: string; attachmentId: string } | null {
+    if (!url.startsWith(`${this.publicBaseUrl}/`) || !URL.canParse(url)) return null;
+    const path = new URL(url).pathname.slice(new URL(this.publicBaseUrl).pathname.replace(/\/+$/, '').length);
+    const match = ATTACHMENT_PATH_RE.exec(path.replace(/^\/v\d+(?=\/)/, ''));
+    return match && { channelId: match[1]!, attachmentId: match[2]! };
+  }
+
+  private assertCanRead(userId: string, channelId: string): void {
+    const access = resolveChannelAccess(this.db, channelId, userId);
+    if (access.isGuild && !access.isOwner && !hasPermission(access.permissions, PermissionBits.READ_MESSAGE_HISTORY)) {
+      throw new MissingAccessError();
+    }
+  }
+
+  /** Resolves an attachment for reading: by channel/DM access through the API, by signature when served publicly. */
   async resolveReadableAttachment(params: {
     userId?: string;
     channelId: string;
@@ -649,17 +776,12 @@ export class AttachmentService {
       throw new BadRequestError({ message: 'Invalid attachment filename' });
     }
 
-    if (!this.config.media.publicCaddyServe) {
+    if (this.servedThroughApi) {
       if (!params.userId) {
         throw new UnauthorizedError({ code: APIErrorCodes.UNAUTHORIZED });
       }
-      const access = resolveChannelAccess(this.db, params.channelId, params.userId);
-      if (access.isGuild && !access.isOwner && !hasPermission(access.permissions, PermissionBits.READ_MESSAGE_HISTORY)) {
-        throw new MissingAccessError();
-      }
-    }
-
-    if (this.config.media.signedReadUrls) {
+      this.assertCanRead(params.userId, params.channelId);
+    } else if (this.config.media.signedReadUrls) {
       this.verifyReadSignature(params.channelId, params.attachmentId, params.filename, params.ex, params.hm);
     }
 

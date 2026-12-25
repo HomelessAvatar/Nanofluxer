@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { type AppEnv, requireAuth } from '../auth/AuthMiddleware';
 import type { AppConfig } from '../config/Config';
 import { APIErrorCodes, HttpStatus } from '../core/Constants';
-import { BadRequestError, ValidationError } from '../core/Errors';
+import { BadRequestError, ForbiddenError, NotFoundError, ValidationError } from '../core/Errors';
 import type { AttachmentService } from './AttachmentService';
 
 const SnowflakeSchema = z.string().regex(/^\d+$/, 'Invalid snowflake ID');
@@ -39,6 +39,10 @@ const CompleteUploadsRequestSchema = z.object({
 const RefreshUrlsRequestSchema = z.object({
   attachment_urls: z.array(z.string().min(1).max(2048)).min(1).max(50),
 });
+
+const AttachmentTokenRequestSchema = z.object({ url: z.string().min(1).max(2048) });
+
+const IMAGE_FORMATS = new Set(['webp', 'png', 'jpeg', 'jpg', 'avif', 'gif']);
 
 async function parseJson<T extends z.ZodTypeAny>(ctx: Context<AppEnv>, schema: T): Promise<z.infer<T>> {
   let raw: unknown;
@@ -152,6 +156,13 @@ export function AttachmentController(app: Hono<AppEnv>, deps: AttachmentControll
     });
   });
 
+  app.post('/users/@me/attachment-token', requireAuth, async (ctx) => {
+    const session = ctx.get('authSession');
+    if (!session) throw new ForbiddenError({ message: 'Bots cannot use this endpoint' });
+    const { url } = await parseJson(ctx, AttachmentTokenRequestSchema);
+    return ctx.json(attachmentService.createFileToken(session.user_id, session.id, url));
+  });
+
   app.put('/media/upload/:id', async (ctx) => {
     const attachmentId = requireSnowflakeParam(ctx.req.param('id'), 'id');
     const token = ctx.req.query('token');
@@ -171,22 +182,27 @@ export function AttachmentController(app: Hono<AppEnv>, deps: AttachmentControll
     const channelId = requireSnowflakeParam(ctx.req.param('channel_id') ?? '', 'channel_id');
     const attachmentId = requireSnowflakeParam(ctx.req.param('attachment_id') ?? '', 'attachment_id');
     const filename = ctx.req.param('filename') ?? '';
-    const authUser = ctx.get('user');
+    const fileToken = ctx.req.query('mt');
+    const userId = ctx.get('user')?.id ?? (fileToken && attachmentService.resolveFileToken(attachmentId, fileToken));
 
     const media = await attachmentService.resolveReadableAttachment({
-      userId: authUser?.id,
+      userId: userId || undefined,
       channelId,
       attachmentId,
       filename,
       ex: ctx.req.query('ex'),
       hm: ctx.req.query('hm'),
-      download: ctx.req.query('download') === 'true',
+      download: ['1', 'true'].includes(ctx.req.query('download') ?? ''),
     });
+    // Clients ask for a still image of a video this way. Sending the whole video instead would only waste bandwidth.
+    if (media.contentType.startsWith('video/') && IMAGE_FORMATS.has(ctx.req.query('format') ?? '')) {
+      throw new NotFoundError({ message: 'No preview image available' });
+    }
 
     const baseHeaders = new Headers({
       'Content-Type': media.contentType,
       'Accept-Ranges': 'bytes',
-      'Cache-Control': media.cacheControl,
+      'Cache-Control': fileToken ? 'private, no-store' : media.cacheControl,
       ETag: media.etag,
       'Content-Disposition': media.disposition,
       'X-Content-Type-Options': 'nosniff',

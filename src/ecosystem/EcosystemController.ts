@@ -570,7 +570,7 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
   });
 
   app.post('/users/@me/profile-badges/preview', requireAuth, (ctx) => {
-    return ctx.json({ badges: [] });
+    return ctx.json({ profile_badges: [], own_badges: [] });
   });
 
   app.post('/oauth2/applications', requireAuth, async (ctx) => {
@@ -809,7 +809,7 @@ export function EcosystemController(app: Hono<AppEnv>, deps: EcosystemController
 
     let resolvedUrl = body.url;
     if (!resolvedUrl && attachment) {
-      resolvedUrl = attachmentService.formatAttachmentUrl({ ...attachment, channel_id: channelId }).url;
+      resolvedUrl = attachmentService.formatAttachmentUrl({ ...attachment, channel_id: channelId, message_id: messageId }).url;
     }
     if (!resolvedUrl) {
       try {

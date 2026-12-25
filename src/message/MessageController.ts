@@ -7,11 +7,13 @@ import { APIErrorCodes } from '../core/Constants';
 import { BadRequestError, ValidationError } from '../core/Errors';
 import { parseAuditLogReasonHeader } from '../moderation/AuditLogService';
 import type { AnnouncementService } from './AnnouncementService';
+import type { AttachmentService } from '../media/AttachmentService';
+import { withMessageBody } from './MessageBody';
 import type { MessageService } from './MessageService';
 
 const SnowflakeSchema = z.string().regex(/^\d+$/, 'Invalid snowflake ID');
 
-const AllowedMentionsSchema = z.object({
+export const AllowedMentionsSchema = z.object({
   parse: z.array(z.enum(['roles', 'users', 'everyone'])).max(10).optional(),
   users: z.array(SnowflakeSchema).max(100).optional(),
   roles: z.array(SnowflakeSchema).max(100).optional(),
@@ -25,7 +27,7 @@ const MessageReferenceSchema = z.object({
   type: z.number().int().min(0).max(1).optional(),
 });
 
-const MessageAttachmentInputSchema = z.object({
+export const MessageAttachmentInputSchema = z.object({
   id: z.union([z.coerce.number().int(), z.string().min(1)]).optional(),
   upload_filename: z.string().min(1).max(1024).optional(),
   filename: z.string().min(1).max(1024).optional(),
@@ -223,11 +225,12 @@ function decodeEmojiParam(raw: string): string {
 export interface MessageControllerDeps {
   announcementService: AnnouncementService;
   messageService: MessageService;
+  attachmentService: AttachmentService;
 }
 
 /** Registers message CRUD, reaction, pin, typing, and read-state HTTP endpoints. */
 export function MessageController(app: Hono<AppEnv>, deps: MessageControllerDeps): void {
-  const { messageService, announcementService } = deps;
+  const { messageService, announcementService, attachmentService } = deps;
 
   // ---- Messages ----
   app.post('/channels/messages/bulk', requireAuth, async (ctx) => {
@@ -288,8 +291,12 @@ export function MessageController(app: Hono<AppEnv>, deps: MessageControllerDeps
   app.post('/channels/:channel_id/messages', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
-    const body = await parseJson(ctx, SendMessageSchema);
-    return ctx.json(messageService.sendMessage(user.id, channelId, body));
+    const message = await withMessageBody(ctx, { attachmentService, userId: user.id, channelId }, (payload) => {
+      const parsed = SendMessageSchema.safeParse(payload);
+      if (!parsed.success) throw ValidationError.fromZodError(parsed.error);
+      return messageService.sendMessage(user.id, channelId, parsed.data);
+    });
+    return ctx.json(message);
   });
 
   app.patch('/channels/:channel_id/messages/:message_id', requireAuth, async (ctx) => {

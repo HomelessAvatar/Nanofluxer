@@ -1037,6 +1037,7 @@ export class GatewayServer {
       ws.data.subscriptions.set(data.guild_id, next);
       session?.subscriptions.set(data.guild_id, next);
       if (session) {
+        this.dispatchGuildSync(session, userId, data.guild_id, existing, data);
         this.dispatchLazyMemberLists(session, userId, data.guild_id, data);
       }
     }
@@ -1049,10 +1050,25 @@ export class GatewayServer {
         ws.data.subscriptions.set(guildId, next);
         session?.subscriptions.set(guildId, next);
         if (session) {
+          this.dispatchGuildSync(session, userId, guildId, existing, sub);
           this.dispatchLazyMemberLists(session, userId, guildId, sub);
         }
       }
     }
+  }
+
+  /** Clients ask for the full state of a guild when they open it, and ask again until it arrives. */
+  private dispatchGuildSync(
+    session: StoredGatewaySession,
+    userId: string,
+    guildId: string,
+    previous: Record<string, unknown>,
+    request: Record<string, unknown>,
+  ): void {
+    const switched = typeof previous.active === 'boolean' && typeof request.active === 'boolean' && previous.active !== request.active;
+    if (request.sync !== true && !switched) return;
+    const guild = this.buildGuildReadyData(guildId, userId);
+    if (guild) this.dispatchToSession(session, 'GUILD_SYNC', guild);
   }
 
   private handleRequestGuildCounts(ws: ServerWebSocket<GatewaySocketData>, data: unknown): void {

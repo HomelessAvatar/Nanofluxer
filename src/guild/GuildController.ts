@@ -8,6 +8,9 @@ import type { MfaService } from '../auth/MfaService';
 import { APIErrorCodes } from '../core/Constants';
 import { BadRequestError, ValidationError } from '../core/Errors';
 import { parseAuditLogReasonHeader } from '../moderation/AuditLogService';
+import { withMessageBody } from '../message/MessageBody';
+import { AllowedMentionsSchema, MessageAttachmentInputSchema } from '../message/MessageController';
+import type { AttachmentService } from '../media/AttachmentService';
 import type { AssetService } from '../media/AssetService';
 import { isValidUnicodeEmoji } from '../message/MessageService';
 import type { GuildService } from './GuildService';
@@ -151,6 +154,8 @@ const StartThreadFromMessageSchema = z.object({
   rate_limit_per_user: z.number().int().min(0).max(21600).optional(),
 });
 
+const PostDataSchema = z.object({ thread_ids: z.array(SnowflakeSchema).min(1).max(100) });
+
 const StartThreadSchema = z.object({
   name: z.string().trim().min(1).max(100),
   type: z.number().int().optional(),
@@ -160,8 +165,12 @@ const StartThreadSchema = z.object({
   applied_tags: z.array(SnowflakeSchema).max(5).optional(),
   message: z
     .object({
-      content: z.string().max(4000).optional(),
+      content: z.string().max(4000).nullish(),
       embeds: z.array(z.unknown()).max(10).optional(),
+      attachments: z.array(MessageAttachmentInputSchema).max(10).optional(),
+      allowed_mentions: AllowedMentionsSchema.nullish(),
+      flags: z.number().int().min(0).optional(),
+      sticker_ids: z.array(SnowflakeSchema).max(3).nullish(),
     })
     .optional(),
 });
@@ -219,11 +228,12 @@ export interface GuildControllerDeps {
   guildService: GuildService;
   mfaService: MfaService;
   assetService: AssetService;
+  attachmentService: AttachmentService;
 }
 
 /** Registers guild, role, member, invite, channel, thread, forum, and DM/Group DM HTTP endpoints. */
 export function GuildController(app: Hono<AppEnv>, deps: GuildControllerDeps): void {
-  const { guildService, mfaService, assetService } = deps;
+  const { guildService, mfaService, assetService, attachmentService } = deps;
 
   const updateGuildImages = (
     guildId: string,
@@ -542,7 +552,8 @@ export function GuildController(app: Hono<AppEnv>, deps: GuildControllerDeps): v
 
   app.post('/channels/:channel_id/post-data', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
-    return ctx.json(guildService.getChannelPostData(user.id, ctx.req.param('channel_id')));
+    const { thread_ids } = await parseJson(ctx, PostDataSchema);
+    return ctx.json(guildService.listPostData(user.id, ctx.req.param('channel_id'), thread_ids));
   });
 
   app.patch('/channels/:channel_id', requireAuth, async (ctx) => {
@@ -676,8 +687,14 @@ export function GuildController(app: Hono<AppEnv>, deps: GuildControllerDeps): v
   app.post('/channels/:channel_id/threads', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const reason = parseAuditLogReasonHeader(ctx.req.header('X-Audit-Log-Reason'));
-    const body = await parseJson(ctx, StartThreadSchema);
-    return ctx.json(guildService.startThread(user.id, ctx.req.param('channel_id'), body, reason), 201);
+    const channelId = ctx.req.param('channel_id');
+    const options = { attachmentService, userId: user.id, channelId, messageKey: 'message' };
+    const thread = await withMessageBody(ctx, options, (payload) => {
+      const parsed = StartThreadSchema.safeParse(payload);
+      if (!parsed.success) throw ValidationError.fromZodError(parsed.error);
+      return guildService.startThread(user.id, channelId, parsed.data, reason);
+    });
+    return ctx.json(thread, 201);
   });
 
   app.get('/guilds/:guild_id/threads/active', requireAuth, (ctx) => {

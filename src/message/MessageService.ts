@@ -470,6 +470,54 @@ export function loadAttachmentsMap(
   return result;
 }
 
+const CLIENT_ATTACHMENT_FLAGS = (1 << 3) | (1 << 4);
+
+/** Attaches uploaded files to a message that was just stored. Call it inside the transaction of the message. */
+export function linkAttachments(
+  db: AppDatabase,
+  attachments: SendAttachmentInput[],
+  target: { userId: string; uploadChannelId: string; channelId: string; messageId: string },
+): void {
+  const seenIds = new Set<string>();
+  for (const item of attachments) {
+    const id = item.upload_filename ?? (typeof item.id === 'string' ? item.id : undefined);
+    if (!id || seenIds.has(id)) {
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_FORM_BODY,
+        message: 'Invalid or duplicate attachment reference',
+      });
+    }
+    seenIds.add(id);
+
+    const row = db.sqlite
+      .query(
+        `SELECT flags, description FROM attachments
+         WHERE id = ? AND channel_id = ? AND uploader_id = ? AND message_id IS NULL
+           AND status IN ('uploaded', 'completed')`,
+      )
+      .get(id, target.uploadChannelId, target.userId) as { flags: number; description: string | null } | null;
+    if (!row) {
+      throw new BadRequestError({
+        code: APIErrorCodes.INVALID_FORM_BODY,
+        message: 'Uploaded attachment not found or not ready',
+      });
+    }
+    db.sqlite
+      .query(
+        `UPDATE attachments
+         SET message_id = ?, channel_id = ?, description = ?, flags = ?, status = 'attached'
+         WHERE id = ? AND message_id IS NULL`,
+      )
+      .run(
+        target.messageId,
+        target.channelId,
+        item.description !== undefined ? item.description : row.description,
+        item.flags !== undefined ? item.flags & CLIENT_ATTACHMENT_FLAGS : row.flags,
+        id,
+      );
+  }
+}
+
 function buildStoredPoll(input: PollCreateInput): StoredPollData {
   const durationHours = Math.max(1, Math.min(768, Math.trunc(input.duration ?? 24)));
   const anonymous = Boolean(input.anonymous_voting);
@@ -884,7 +932,7 @@ export function assertThreadMutable(access: ChannelAccessInfo): void {
   }
 }
 
-function extractMentions(
+export function extractMentions(
   content: string,
   allowedMentions: AllowedMentionsInput | null | undefined,
   canMentionEveryone: boolean,
@@ -1303,44 +1351,7 @@ export class MessageService {
         this.db.sqlite.query('UPDATE channels SET last_message_id = ? WHERE id = ?').run(messageId, channelId);
       }
 
-      if (attachmentInputs.length > 0) {
-        const seenIds = new Set<string>();
-        for (const item of attachmentInputs) {
-          const attId = item.upload_filename ?? (typeof item.id === 'string' ? item.id : undefined);
-          if (!attId || seenIds.has(attId)) {
-            throw new BadRequestError({
-              code: APIErrorCodes.INVALID_FORM_BODY,
-              message: 'Invalid or duplicate attachment reference',
-            });
-          }
-          seenIds.add(attId);
-
-          const attRow = this.db.sqlite
-            .query(
-              `SELECT id, flags, description FROM attachments
-               WHERE id = ? AND channel_id = ? AND uploader_id = ? AND message_id IS NULL
-                 AND status IN ('uploaded', 'completed')`,
-            )
-            .get(attId, channelId, userId) as { id: string; flags: number; description: string | null } | null;
-          if (!attRow) {
-            throw new BadRequestError({
-              code: APIErrorCodes.INVALID_FORM_BODY,
-              message: 'Uploaded attachment not found or not ready',
-            });
-          }
-
-          const nextDescription = item.description !== undefined ? (item.description ?? null) : attRow.description;
-          const CLIENT_ATTACHMENT_FLAGS = (1 << 3) | (1 << 4);
-          const nextFlags = item.flags !== undefined ? (item.flags & CLIENT_ATTACHMENT_FLAGS) : attRow.flags;
-          this.db.sqlite
-            .query(
-              `UPDATE attachments
-               SET message_id = ?, description = ?, flags = ?, status = 'attached'
-               WHERE id = ? AND message_id IS NULL`,
-            )
-            .run(messageId, nextDescription, nextFlags, attId);
-        }
-      }
+      linkAttachments(this.db, attachmentInputs, { userId, uploadChannelId: channelId, channelId, messageId });
 
       if (!access.isGuild) {
         this.db.sqlite.query('UPDATE dm_recipients SET closed = 0 WHERE channel_id = ?').run(channelId);

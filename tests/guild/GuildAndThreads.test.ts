@@ -1031,7 +1031,7 @@ describe('Guilds, Channels, Roles, Invites, Threads, Forums & DMs', () => {
     const postDataRes = await app.request(`/v1/channels/${channelId}/post-data`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: owner.token },
-      body: JSON.stringify({ thread_ids: [] }),
+      body: JSON.stringify({ thread_ids: [channelId] }),
     });
     expect(postDataRes.status).toBe(200);
 

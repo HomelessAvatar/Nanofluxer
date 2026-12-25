@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { toRichEmbeds } from '../message/MessageService';
+import { getStickerRow, sanitizeCustomEmojis } from './Expressions';
+import {
+  extractMentions,
+  linkAttachments,
+  type MessageRow,
+  type SendMessageInput,
+  serializeMessageRows,
+  toRichEmbeds,
+} from '../message/MessageService';
 import { randomBytes } from 'node:crypto';
 import type { UserPartialResponse } from '../auth/AuthService';
 import {
@@ -22,6 +30,7 @@ import {
   TEXT_THREAD_PARENT_CHANNEL_TYPES,
   THREAD_AUTO_ARCHIVE_DURATIONS,
   THREAD_CHANNEL_TYPES,
+  SENDABLE_MESSAGE_FLAGS,
   THREAD_ONLY_CHANNEL_TYPES,
   THREAD_PARENT_CHANNEL_TYPES,
   ThreadMemberFlags,
@@ -185,28 +194,6 @@ interface InviteRow {
   max_age: number;
   temporary: number;
   expires_at: string | null;
-  created_at: string;
-}
-
-interface MessageRow {
-  id: string;
-  channel_id: string;
-  guild_id: string | null;
-  author_id: string | null;
-  webhook_id: string | null;
-  type: number;
-  content: string;
-  flags: number;
-  tts: number;
-  pinned: number;
-  mention_everyone: number;
-  mentions_json: string;
-  mention_roles_json: string;
-  embeds_json: string;
-  referenced_message_id: string | null;
-  message_reference_json: string | null;
-  thread_id: string | null;
-  edited_timestamp: string | null;
   created_at: string;
 }
 
@@ -673,29 +660,12 @@ export class GuildService {
     return base;
   }
 
-  private serializeMessage(row: MessageRow): Record<string, unknown> {
-    const author = row.author_id
-      ? (this.db.sqlite
-          .query('SELECT id, username, discriminator, global_name, avatar_hash, flags, is_bot FROM users WHERE id = ?')
-          .get(row.author_id) as UserRow | null)
-      : null;
-    return {
-      id: row.id,
-      channel_id: row.channel_id,
-      guild_id: row.guild_id,
-      author: author ? this.toPartialUser(author) : null,
-      type: row.type,
-      content: row.content,
-      flags: row.flags,
-      tts: Boolean(row.tts),
-      pinned: Boolean(row.pinned),
-      mention_everyone: Boolean(row.mention_everyone),
-      mentions: safeJsonParse<unknown[]>(row.mentions_json, []),
-      mention_roles: safeJsonParse<string[]>(row.mention_roles_json, []),
-      embeds: safeJsonParse<unknown[]>(row.embeds_json, []),
-      timestamp: toIsoTimestamp(row.created_at),
-      edited_timestamp: row.edited_timestamp ? toIsoTimestamp(row.edited_timestamp) : null,
-    };
+  private serializeMessage(row: MessageRow, viewerUserId?: string): Record<string, unknown> {
+    const [message] = serializeMessageRows(this.db, [row], {
+      viewerUserId,
+      formatAttachmentUrl: this.attachmentService && ((attachment) => this.attachmentService!.formatAttachmentUrl(attachment)),
+    });
+    return { ...message, guild_id: row.guild_id };
   }
 
   private emitThreadEvent(
@@ -2470,6 +2440,33 @@ export class GuildService {
     };
   }
 
+  /** Author and first message of several posts, which clients show as cards in forum and media channels. */
+  listPostData(userId: string, channelId: string, threadIds: string[]): { threads: Record<string, unknown> } {
+    const parent = this.getChannelOrThrow(channelId);
+    this.assertChannelViewAccess(userId, parent);
+    const threads: Record<string, unknown> = {};
+    for (const threadId of new Set(threadIds)) {
+      const thread = this.db.sqlite
+        .query('SELECT owner_id, starter_message_id FROM channels WHERE id = ? AND parent_id = ? AND type = ?')
+        .get(threadId, channelId, ChannelTypes.PUBLIC_THREAD) as {
+        owner_id: string | null;
+        starter_message_id: string | null;
+      } | null;
+      if (!thread) continue;
+      const isMember = this.db.sqlite
+        .query('SELECT 1 FROM guild_members WHERE guild_id = ? AND user_id = ?')
+        .get(parent.guild_id, thread.owner_id);
+      const first = this.db.sqlite
+        .query('SELECT * FROM messages WHERE channel_id = ? AND id = ?')
+        .get(threadId, thread.starter_message_id) as MessageRow | null;
+      threads[threadId] = {
+        owner: isMember ? this.getMember(userId, parent.guild_id!, thread.owner_id!) : null,
+        first_message: first ? this.serializeMessage(first, userId) : null,
+      };
+    }
+    return { threads };
+  }
+
   updateChannel(
     userId: string,
     channelId: string,
@@ -3308,7 +3305,7 @@ export class GuildService {
       rate_limit_per_user?: number;
       invitable?: boolean;
       applied_tags?: string[];
-      message?: { content?: string; embeds?: unknown[] };
+      message?: Pick<SendMessageInput, 'content' | 'embeds' | 'attachments' | 'allowed_mentions' | 'flags' | 'sticker_ids'>;
     },
     auditLogReason?: string | null,
   ): Record<string, unknown> {
@@ -3329,9 +3326,36 @@ export class GuildService {
       }
       assertThreadAllowed(canCreateThread(actor, 'forum_post'));
 
-      const content = input.message?.content?.trim() ?? '';
+      const may = (permission: bigint) => actor.isOwner || hasPermission(actor.permissions, permission);
+      const content = sanitizeCustomEmojis(
+        this.db,
+        input.message?.content?.trim() ?? '',
+        parent.guild_id,
+        may(PermissionBits.USE_EXTERNAL_EMOJIS),
+      );
       const embeds = toRichEmbeds(input.message?.embeds ?? []);
-      if (!content && embeds.length === 0) {
+      const attachments = input.message?.attachments ?? [];
+      const stickers = [...new Set(input.message?.sticker_ids ?? [])].map((id) => {
+        const sticker = getStickerRow(this.db, id);
+        if (!sticker) throw new BadRequestError({ code: APIErrorCodes.INVALID_FORM_BODY, message: 'Unknown sticker' });
+        if (sticker.guild_id !== parent.guild_id && !may(PermissionBits.USE_EXTERNAL_STICKERS)) {
+          throw new MissingPermissionsError();
+        }
+        return { id, name: sticker.name, animated: Boolean(sticker.animated) };
+      });
+      if (
+        (embeds.length > 0 && !may(PermissionBits.EMBED_LINKS)) ||
+        (attachments.length > 0 && !may(PermissionBits.ATTACH_FILES))
+      ) {
+        throw new MissingPermissionsError();
+      }
+      const mentions = extractMentions(
+        content,
+        input.message?.allowed_mentions,
+        may(PermissionBits.MENTION_EVERYONE),
+        null,
+      );
+      if (!content && embeds.length === 0 && attachments.length === 0 && stickers.length === 0) {
         throw new BadRequestError({
           code: APIErrorCodes.CANNOT_SEND_EMPTY_MESSAGE,
           message: 'Forum post starter message cannot be empty',
@@ -3386,8 +3410,9 @@ export class GuildService {
         this.db.sqlite
           .query(
             `INSERT INTO messages (
-              id, channel_id, guild_id, author_id, type, content, embeds_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+              id, channel_id, guild_id, author_id, type, content, flags, mention_everyone,
+              mentions_json, mention_roles_json, embeds_json, stickers_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             threadId,
@@ -3396,9 +3421,20 @@ export class GuildService {
             userId,
             MessageTypes.DEFAULT,
             content,
+            (input.message?.flags ?? 0) & SENDABLE_MESSAGE_FLAGS,
+            mentions.mentionEveryone ? 1 : 0,
+            JSON.stringify(mentions.userIds),
+            JSON.stringify(mentions.roleIds),
             JSON.stringify(embeds),
+            stickers.length > 0 ? JSON.stringify(stickers) : null,
             nowIso,
           );
+        linkAttachments(this.db, attachments, {
+          userId,
+          uploadChannelId: parent.id,
+          channelId: threadId,
+          messageId: threadId,
+        });
       });
 
       const threadRow = this.getChannelOrThrow(threadId);

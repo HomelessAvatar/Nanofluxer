@@ -318,25 +318,6 @@ export function SocialController(app: Hono<AppEnv>, deps: SocialControllerDeps):
     return ctx.json(authService.verifyEmail(body.token));
   });
 
-  const issueAttachmentToken = (userId: string) => {
-    const exp = Math.floor(Date.now() / 1000) + 3600;
-    const sig = createHmac('sha256', signingSecret)
-      .update(`${userId}:${exp}`)
-      .digest('hex');
-    return { token: `${userId}.${exp}.${sig}`, expires_at: new Date(exp * 1000).toISOString() };
-  };
-
-  app.get('/users/@me/attachment-token', requireAuth, (ctx) => {
-    const user = ctx.get('user')!;
-    return ctx.json(issueAttachmentToken(user.id));
-  });
-
-  app.post('/users/@me/attachment-token', requireAuth, async (ctx) => {
-    const user = ctx.get('user')!;
-    await parseJson(ctx.req.text(), z.object({ url: z.string().optional() }), true);
-    return ctx.json(issueAttachmentToken(user.id));
-  });
-
   app.put('/users/@me/settings/voice-activity-sharing', requireAuth, async (ctx) => {
     const user = ctx.get('user')!;
     const body = await parseJson(ctx.req.text(), VoiceActivitySharingSchema, true);

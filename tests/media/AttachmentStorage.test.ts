@@ -237,7 +237,7 @@ describe('Local Media Storage & API-Proxied Attachments', () => {
     expect(att.filename).toBe('hello.txt');
     expect(att.description).toBe('greeting file');
     expect(att.size).toBe(payload.byteLength);
-    expect(att.url).toContain(`/media/files/${channelId}/${att.id}/hello.txt`);
+    expect(att.url).toContain(`/v1/channels/${channelId}/attachments/${att.id}/hello.txt?mid=`);
 
     // 5. Authorized GET /media/files/... full body + ETag + Cache-Control
     const readPath = toRequestPath(att.url);
@@ -606,22 +606,16 @@ describe('Local Media Storage & API-Proxied Attachments', () => {
     const msg = (await sentMsg.json()) as { id: string; attachments: Array<{ url: string }> };
     const signedUrl = msg.attachments[0]!.url;
 
-    // Tampered read signature rejected
-    const tamperedRead = new URL(signedUrl);
-    tamperedRead.searchParams.set('hm', '0000000000000000');
-    const badReadRes = await app.request(`${tamperedRead.pathname}${tamperedRead.search}`, {
-      method: 'GET',
-      headers: { Authorization: owner.token },
-    });
-    expect([401, 403]).toContain(badReadRes.status);
+    const readUrl = new URL(signedUrl);
+    const legacyPath = readUrl.pathname.replace('/v1/channels/', '/media/files/').replace('/attachments/', '/');
 
-    // POST /attachments/refresh-urls re-signs instance URLs and leaves external URLs unchanged
+    // POST /attachments/refresh-urls renews instance URLs, including the old form, and leaves external URLs unchanged
     const refreshRes = await app.request('/v1/attachments/refresh-urls', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: owner.token },
       body: JSON.stringify({
         attachment_urls: [
-          `${tamperedRead.origin}${tamperedRead.pathname}?ex=1&hm=old`,
+          `${readUrl.origin}${legacyPath}?ex=1&hm=old`,
           'https://cdn.other.example/img.png',
         ],
       }),
@@ -694,6 +688,9 @@ describe('Local Media Storage & API-Proxied Attachments', () => {
     expect(await pubGet.text()).toBe('public caddy content');
 
     // Unsigned or tampered request still rejected
+    const tampered = new URL(msg.attachments[0]!.url);
+    tampered.searchParams.set('hm', '0000000000000000');
+    expect((await app.request(tampered.pathname + tampered.search)).status).toBe(403);
     const badPubGet = await app.request(new URL(msg.attachments[0]!.url).pathname, { method: 'GET' });
     expect([401, 403]).toContain(badPubGet.status);
   });

@@ -36,7 +36,7 @@ Always run both typecheck and `bun test` after code changes and confirm 0 errors
 - `src/push/` - Direct VAPID Web Push (RFC 8291 `aes128gcm`), UnifiedPush/ntfy, optional FCM/APNs.
 - `src/admin/` - Embedded `/admin` web console (`src/admin/web/`) and `nanofluxer ctl` CLI.
 - `src/ecosystem/` & `src/social/` - Relationships, saved messages, OAuth2 apps, webhooks, discovery, entrance sounds, memes.
-- `tests/` - 33 integration/unit test files mirroring `src/` using in-memory SQLite (`:memory:`).
+- `tests/` - 34 integration/unit test files mirroring `src/` using in-memory SQLite (`:memory:`).
 
 ## Deeper Documentation
 
