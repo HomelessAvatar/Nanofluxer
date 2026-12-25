@@ -2,7 +2,7 @@
 
 Nanofluxer loads configuration in the following precedence order (later sources override earlier ones):
 
-1. Built-in defaults (`0.5.4`)
+1. Built-in defaults (`0.5.5`)
 2. Config file (`--config <path>`, `NANOFLUXER_CONFIG`, or auto-detected `./nanofluxer.toml` / `./nanofluxer.json`)
 3. Environment variables (`NANOFLUXER_*`)
 4. CLI flags (`--host`, `--port`, `--db`, `--cli-only`, `--web-admin`)
@@ -13,7 +13,7 @@ Nanofluxer loads configuration in the following precedence order (later sources 
 ## Example `nanofluxer.toml`
 
 ```toml
-version = "0.5.4"
+version = "0.5.5"
 
 [server]
 host = "127.0.0.1"
@@ -97,7 +97,7 @@ cliOnly = true
 | `NANOFLUXER_HOST` | `server.host` | `127.0.0.1` |
 | `NANOFLUXER_PORT` | `server.port` | `18080` |
 | `NANOFLUXER_PUBLIC_URL` | `server.publicUrl` | `http://127.0.0.1:18080` |
-| `NANOFLUXER_STATIC_CDN_URL` | `server.staticCdnUrl` | `https://fluxerstatic.com` |
+| `NANOFLUXER_STATIC_CDN_URL` | `server.staticCdnUrl` | `<publicUrl>/brand/static` (built-in default avatars) |
 | `NANOFLUXER_TRUST_PROXY` | `server.trustProxy` | `true` |
 | `NANOFLUXER_DB_PATH` | `db.path` | `./data/nanofluxer.db` |
 | `NANOFLUXER_DB_BUSY_TIMEOUT_MS` | `db.busyTimeoutMs` | `5000` |

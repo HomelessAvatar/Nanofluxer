@@ -34,7 +34,7 @@ A single compiled Bun/SQLite/Hono binary paired with LiveKit SFU that speaks the
 ## Brand Commitments
 
 - **Name:** Nanofluxer
-- **Visual Assets:** Ruby Red signal mark and wordmark (`src/assets/brand/logo.png`, `icon.png`, `favicon.png`, `favicon.ico`, `logo.svg`), served at `/brand/*`.
+- **Visual Assets:** Ruby Red signal mark and wordmark (`src/assets/brand/logo.png`, `icon.png`, `favicon.png`, `favicon.ico`, `logo.svg`, `symbol.svg`, `symbol.png`) and default avatars (`avatars/0.png` to `5.png`), served at `/brand/*`.
 - **Default Theme Color:** `#B8324F` (muted ruby on dark obsidian surfaces).
 
 ## Evidence on Hand

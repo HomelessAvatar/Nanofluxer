@@ -1,0 +1,11 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs><linearGradient id="r" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#e11d48"/><stop offset="1" stop-color="#a50f2d"/></linearGradient></defs>
+  <rect width="512" height="512" rx="112" fill="url(#r)"/>
+  <g fill="#fff" transform="translate(2.88 3.16) scale(0.56)">
+  <path d="M235 204H343L524 486C545 518 570 528 600 528C628 528 650 515 669 497V699H561L378 412C360 387 335 375 305 375C278 375 253 387 235 405Z"/>
+  <path d="M235 452C258 425 282 408 307 408C313 408 318 409 323 411V699H235Z"/>
+  <path d="M581 204H669V452C645 478 622 495 598 495C592 495 586 494 581 492Z"/>
+  <circle cx="726" cy="215" r="25"/>
+  </g>
+</svg>

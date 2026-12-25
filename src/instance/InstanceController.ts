@@ -4,11 +4,22 @@ import type { Hono } from 'hono';
 import type { AppEnv } from '../auth/AuthMiddleware';
 import type { AppConfig } from '../config/Config';
 import type { AppDatabase } from '../db/Database';
+import avatar0Path from '../assets/brand/avatars/0.png' with { type: 'file' };
+import avatar1Path from '../assets/brand/avatars/1.png' with { type: 'file' };
+import avatar2Path from '../assets/brand/avatars/2.png' with { type: 'file' };
+import avatar3Path from '../assets/brand/avatars/3.png' with { type: 'file' };
+import avatar4Path from '../assets/brand/avatars/4.png' with { type: 'file' };
+import avatar5Path from '../assets/brand/avatars/5.png' with { type: 'file' };
 import faviconIcoPath from '../assets/brand/favicon.ico' with { type: 'file' };
 import faviconPngPath from '../assets/brand/favicon.png' with { type: 'file' };
 import iconPngPath from '../assets/brand/icon.png' with { type: 'file' };
 import logoPngPath from '../assets/brand/logo.png' with { type: 'file' };
 import logoSvgText from '../assets/brand/logo.svg' with { type: 'text' };
+import symbolPngPath from '../assets/brand/symbol.png' with { type: 'file' };
+
+/** Clients pick one by user ID and color the profile to match, so number and background colors have to stay. */
+const DEFAULT_AVATAR_PATHS = [avatar0Path, avatar1Path, avatar2Path, avatar3Path, avatar4Path, avatar5Path];
+const FLUXER_STATIC_CDN = 'https://fluxerstatic.com';
 
 export interface InstanceSettings {
   product_name: string;
@@ -174,12 +185,14 @@ export function InstanceController(app: Hono<AppEnv>, deps: InstanceControllerDe
       headers: {
         'Content-Type': contentType,
         'Cache-Control': 'public, max-age=86400',
+        'Access-Control-Allow-Origin': '*',
       },
     });
   };
 
   app.get('/brand/logo.png', serveBinaryAsset(logoPngPath, 'image/png'));
   app.get('/brand/icon.png', serveBinaryAsset(iconPngPath, 'image/png'));
+  app.get('/brand/symbol.png', serveBinaryAsset(symbolPngPath, 'image/png'));
   app.get('/brand/favicon.png', serveBinaryAsset(faviconPngPath, 'image/png'));
   app.get('/brand/favicon.ico', serveBinaryAsset(faviconIcoPath, 'image/x-icon'));
   app.get('/favicon.ico', serveBinaryAsset(faviconIcoPath, 'image/x-icon'));
@@ -189,6 +202,16 @@ export function InstanceController(app: Hono<AppEnv>, deps: InstanceControllerDe
       'Cache-Control': 'public, max-age=86400',
     }),
   );
+
+  DEFAULT_AVATAR_PATHS.forEach((path, index) => {
+    app.get(`/brand/static/avatars/${index}.png`, serveBinaryAsset(path, 'image/png'));
+  });
+  // Standard emojis and badges are not part of this server.
+  app.get('/brand/static/:folder{emoji|badges}/:file{[\\w-]+\\.(?:svg|webp|png)}', (ctx) => {
+    ctx.header('Access-Control-Allow-Origin', '*');
+    ctx.header('Cache-Control', 'public, max-age=86400');
+    return ctx.redirect(`${FLUXER_STATIC_CDN}/${ctx.req.param('folder')}/${ctx.req.param('file')}${new URL(ctx.req.url).search}`);
+  });
 
   app.get('/.well-known/fluxer', async (ctx) => {
     ctx.header('Access-Control-Allow-Origin', '*');
@@ -207,7 +230,7 @@ export function InstanceController(app: Hono<AppEnv>, deps: InstanceControllerDe
         gateway: `${wsBaseUrl}/gateway`,
         media: `${publicUrl}/media`,
         upload_relay: `${publicUrl}/media/upload`,
-        static_cdn: config.server.staticCdnUrl.replace(/\/+$/, ''),
+        static_cdn: config.server.staticCdnUrl?.replace(/\/+$/, '') ?? `${publicUrl}/brand/static`,
         marketing: publicUrl,
         admin: `${publicUrl}/admin`,
         invite: `${publicUrl}/invite`,
@@ -286,7 +309,7 @@ export function InstanceController(app: Hono<AppEnv>, deps: InstanceControllerDe
         branding: {
           product_name: settings.product_name,
           icon_url: settings.icon_url ?? `${publicUrl}/brand/icon.png`,
-          symbol_url: null,
+          symbol_url: settings.icon_url ? null : `${publicUrl}/brand/symbol.png`,
           logo_url: settings.logo_url ?? `${publicUrl}/brand/logo.png`,
           wordmark_url: null,
           favicon_url: settings.favicon_url ?? `${publicUrl}/brand/favicon.png`,

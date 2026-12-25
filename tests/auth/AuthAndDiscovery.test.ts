@@ -83,8 +83,7 @@ describe('Instance Discovery (/.well-known/fluxer)', () => {
       api_public: 'https://chat.example.com/v1',
       gateway: 'wss://chat.example.com/gateway',
       media: 'https://chat.example.com/media',
-      // Default avatars and standard emojis are not served here, so clients must not look for them on this server.
-      static_cdn: 'https://fluxerstatic.com',
+      static_cdn: 'https://chat.example.com/brand/static',
     });
     expect(body.features).toMatchObject({
       proxy_attachments_through_api: true,
@@ -107,6 +106,30 @@ describe('Instance Discovery (/.well-known/fluxer)', () => {
     const v1Res = await app.request('/v1/.well-known/fluxer');
     expect(v1Res.status).toBe(200);
     expect(((await v1Res.json()) as Record<string, any>).api_code_version).toBe(1);
+  });
+
+  test('serves default avatars and hands emojis and badges to the Fluxer CDN', async () => {
+    const { app } = createHarness();
+    const avatars = new Set<string>();
+    for (let index = 0; index < 6; index += 1) {
+      const res = await app.request(`/brand/static/avatars/${index}.png`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get('Content-Type')).toBe('image/png');
+      const bytes = Buffer.from(await res.arrayBuffer());
+      expect(bytes.subarray(1, 4).toString()).toBe('PNG');
+      avatars.add(bytes.toString('base64'));
+    }
+    expect(avatars.size).toBe(6);
+    expect((await app.request('/brand/static/avatars/6.png')).status).toBe(404);
+
+    const emoji = await app.request('/brand/static/emoji/1f600.svg?v=2');
+    expect(emoji.status).toBe(302);
+    expect(emoji.headers.get('Location')).toBe('https://fluxerstatic.com/emoji/1f600.svg?v=2');
+    const badge = await app.request('/brand/static/badges/abc123.webp');
+    expect(badge.headers.get('Location')).toBe('https://fluxerstatic.com/badges/abc123.webp');
+    for (const path of ['other/a.png', 'emoji/%2e%2e%2fa.svg', 'emoji/a.html']) {
+      expect((await app.request(`/brand/static/${path}`)).status).toBe(404);
+    }
   });
 
   test('announces a configured static CDN', async () => {
@@ -943,6 +966,7 @@ describe('Local Auth & /users/@me', () => {
       for (const [path, expectedType] of [
         ['/brand/logo.png', 'image/png'],
         ['/brand/icon.png', 'image/png'],
+        ['/brand/symbol.png', 'image/png'],
         ['/brand/favicon.png', 'image/png'],
         ['/brand/logo.svg', 'image/svg+xml'],
         ['/favicon.ico', 'image/x-icon'],
@@ -954,9 +978,10 @@ describe('Local Auth & /users/@me', () => {
 
       const wkRes = await app.request('/.well-known/fluxer');
       const wkJson = (await wkRes.json()) as {
-        app_public: { branding: { icon_url: string; logo_url: string; favicon_url: string; theme_color: string } };
+        app_public: { branding: { icon_url: string; symbol_url: string; logo_url: string; favicon_url: string; theme_color: string } };
       };
       expect(wkJson.app_public.branding.icon_url).toContain('/brand/icon.png');
+      expect(wkJson.app_public.branding.symbol_url).toContain('/brand/symbol.png');
       expect(wkJson.app_public.branding.logo_url).toContain('/brand/logo.png');
       expect(wkJson.app_public.branding.favicon_url).toContain('/brand/favicon.png');
       expect(wkJson.app_public.branding.theme_color).toBe('#B8324F');

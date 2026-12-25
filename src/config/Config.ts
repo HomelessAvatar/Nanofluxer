@@ -20,14 +20,14 @@ const SmtpConfigSchema = z.object({
 });
 
 const AppConfigSchema = z.object({
-  version: z.string().min(1).default('0.5.4'),
+  version: z.string().min(1).default('0.5.5'),
   server: z
     .object({
       host: z.string().min(1).default('127.0.0.1'),
       port: z.number().int().min(1).max(65535).default(18080),
       publicUrl: z.string().min(1).default('http://127.0.0.1:18080'),
-      /** Where clients load default avatars, standard emojis and badges. This server does not host them. */
-      staticCdnUrl: z.string().url().default('https://fluxerstatic.com'),
+      /** Replaces the built-in address from which clients load default avatars, standard emojis and badges. */
+      staticCdnUrl: z.string().url().optional(),
       trustProxy: z.boolean().default(true),
       corsOrigins: z.array(z.string()).default([]),
     })

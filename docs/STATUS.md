@@ -1,11 +1,15 @@
 # Project Status
 
-- **Current Version:** `0.5.4`
-- **Test Baseline:** `276 pass, 0 fail` across 35 test files (`tests/`), `0` TypeScript errors (`bunx tsc --noEmit`), `0` missing in-scope REST routes or Gateway events (`bun run upstream:check`).
+- **Current Version:** `0.5.5`
+- **Test Baseline:** `277 pass, 0 fail` across 35 test files (`tests/`), `0` TypeScript errors (`bunx tsc --noEmit`), `0` missing in-scope REST routes or Gateway events (`bun run upstream:check`).
 - **Build & CI:** Automated CI (`.github/workflows/ci.yml`) and tag-driven multi-platform releases (`.github/workflows/release.yml` for Linux x64/arm64, Windows x64, and multi-arch GHCR Docker images).
 
 ## Recent Compatibility Milestones
 
+- **`v0.5.5`:** Nanofluxer default avatars and symbol.
+  - Default avatars carry the Nanofluxer mark and come from this server (`/brand/static/avatars/0.png` to `5.png`). The mobile app shows them. The web and desktop apps use the neutral avatars they ship with.
+  - `/.well-known/fluxer` announces `/brand/static` as `static_cdn`, unless `NANOFLUXER_STATIC_CDN_URL` is set. Standard emojis and badges redirect to `https://fluxerstatic.com`.
+  - `symbol_url` announces a symbol without the dark margin of `icon.png` (`/brand/symbol.png`). A configured `icon_url` still takes its place.
 - **`v0.5.4`:** Default avatars in the mobile app.
   - `/.well-known/fluxer` announced a `static_cdn` address that this server does not serve, so default avatars, standard emojis, and badges stayed blank in the mobile app. It now announces `https://fluxerstatic.com`, which `NANOFLUXER_STATIC_CDN_URL` changes.
   - Documented that the mobile app needs a new sign-in after the public address changes.

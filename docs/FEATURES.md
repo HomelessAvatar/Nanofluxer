@@ -6,7 +6,7 @@ Summary of implemented capabilities in Nanofluxer and what is intentionally out 
 
 ### Discovery & Instance Management
 - `/.well-known/fluxer` and `/v1/.well-known/fluxer` discovery with branding, limits (including 4K 120fps screen share), SSO status, and direct VAPID push config.
-- `/_health` health check, `/ip` geolocation compatibility stub, `/openapi.json` schema descriptor, and embedded `/brand/*` assets.
+- `/_health` health check, `/ip` geolocation compatibility stub, `/openapi.json` schema descriptor, and embedded `/brand/*` assets, including the default avatars (`/brand/static/avatars/0.png` to `5.png`). Standard emojis and badges redirect to `https://fluxerstatic.com`.
 - Runtime instance settings persisted in `instance_config`.
 
 ### Authentication, SSO & Security
