@@ -20,12 +20,14 @@ const SmtpConfigSchema = z.object({
 });
 
 const AppConfigSchema = z.object({
-  version: z.string().min(1).default('0.5.3'),
+  version: z.string().min(1).default('0.5.4'),
   server: z
     .object({
       host: z.string().min(1).default('127.0.0.1'),
       port: z.number().int().min(1).max(65535).default(18080),
       publicUrl: z.string().min(1).default('http://127.0.0.1:18080'),
+      /** Where clients load default avatars, standard emojis and badges. This server does not host them. */
+      staticCdnUrl: z.string().url().default('https://fluxerstatic.com'),
       trustProxy: z.boolean().default(true),
       corsOrigins: z.array(z.string()).default([]),
     })
@@ -177,6 +179,7 @@ function envToPartialConfig(env: Record<string, string | undefined>): Record<str
       host: env.NANOFLUXER_HOST,
       port: parseIntEnv(env.NANOFLUXER_PORT),
       publicUrl: env.NANOFLUXER_PUBLIC_URL,
+      staticCdnUrl: env.NANOFLUXER_STATIC_CDN_URL,
       trustProxy: parseBooleanEnv(env.NANOFLUXER_TRUST_PROXY),
     },
     db: {

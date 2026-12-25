@@ -83,6 +83,8 @@ describe('Instance Discovery (/.well-known/fluxer)', () => {
       api_public: 'https://chat.example.com/v1',
       gateway: 'wss://chat.example.com/gateway',
       media: 'https://chat.example.com/media',
+      // Default avatars and standard emojis are not served here, so clients must not look for them on this server.
+      static_cdn: 'https://fluxerstatic.com',
     });
     expect(body.features).toMatchObject({
       proxy_attachments_through_api: true,
@@ -105,6 +107,12 @@ describe('Instance Discovery (/.well-known/fluxer)', () => {
     const v1Res = await app.request('/v1/.well-known/fluxer');
     expect(v1Res.status).toBe(200);
     expect(((await v1Res.json()) as Record<string, any>).api_code_version).toBe(1);
+  });
+
+  test('announces a configured static CDN', async () => {
+    const { app } = createHarness({ server: { publicUrl: 'https://chat.example.com', staticCdnUrl: 'https://static.example.com/' } });
+    const body = (await (await app.request('/.well-known/fluxer')).json()) as Record<string, any>;
+    expect(body.endpoints.static_cdn).toBe('https://static.example.com');
   });
 
   test('supports optional ssoProvider and pushConfigProvider hooks', async () => {

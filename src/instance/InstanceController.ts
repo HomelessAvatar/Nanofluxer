@@ -207,7 +207,7 @@ export function InstanceController(app: Hono<AppEnv>, deps: InstanceControllerDe
         gateway: `${wsBaseUrl}/gateway`,
         media: `${publicUrl}/media`,
         upload_relay: `${publicUrl}/media/upload`,
-        static_cdn: `${publicUrl}/static`,
+        static_cdn: config.server.staticCdnUrl.replace(/\/+$/, ''),
         marketing: publicUrl,
         admin: `${publicUrl}/admin`,
         invite: `${publicUrl}/invite`,

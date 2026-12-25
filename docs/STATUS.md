@@ -1,11 +1,14 @@
 # Project Status
 
-- **Current Version:** `0.5.3`
-- **Test Baseline:** `275 pass, 0 fail` across 35 test files (`tests/`), `0` TypeScript errors (`bunx tsc --noEmit`), `0` missing in-scope REST routes or Gateway events (`bun run upstream:check`).
+- **Current Version:** `0.5.4`
+- **Test Baseline:** `276 pass, 0 fail` across 35 test files (`tests/`), `0` TypeScript errors (`bunx tsc --noEmit`), `0` missing in-scope REST routes or Gateway events (`bun run upstream:check`).
 - **Build & CI:** Automated CI (`.github/workflows/ci.yml`) and tag-driven multi-platform releases (`.github/workflows/release.yml` for Linux x64/arm64, Windows x64, and multi-arch GHCR Docker images).
 
 ## Recent Compatibility Milestones
 
+- **`v0.5.4`:** Default avatars in the mobile app.
+  - `/.well-known/fluxer` announced a `static_cdn` address that this server does not serve, so default avatars, standard emojis, and badges stayed blank in the mobile app. It now announces `https://fluxerstatic.com`, which `NANOFLUXER_STATIC_CDN_URL` changes.
+  - Documented that the mobile app needs a new sign-in after the public address changes.
 - **`v0.5.3`:** Files in edits, embeds, and webhooks, webhook posts in forums, and cleanup after deletions.
   - `PATCH /channels/:channel_id/messages/:message_id` accepts `attachments` and `multipart/form-data` files. The list names every attachment the message keeps or gets, so files can be added, described, and removed.
   - Webhooks accept files (`multipart/form-data`), and their messages report attachments. Deleting a webhook message deletes its files.

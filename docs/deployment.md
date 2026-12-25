@@ -1,6 +1,6 @@
 # Deployment & Packaging Guide
 
-Nanofluxer `v0.5.3` is designed for single-host deployment with **Caddy** (TLS + `fluxer_app` SPA), **LiveKit** (WebRTC SFU), and the compiled **Nanofluxer** binary.
+Nanofluxer `v0.5.4` is designed for single-host deployment with **Caddy** (TLS + `fluxer_app` SPA), **LiveKit** (WebRTC SFU), and the compiled **Nanofluxer** binary.
 
 ---
 
@@ -42,7 +42,7 @@ Ready-to-use templates live in [`deploy/`](../deploy):
 ## Option 3: Docker & Docker Compose
 
 A ready-to-use multi-service template is provided in [`deploy/compose.yaml`](../deploy/compose.yaml), which runs:
-- `nanofluxer` (`ghcr.io/homelessavatar/nanofluxer:0.5.3`)
+- `nanofluxer` (`ghcr.io/homelessavatar/nanofluxer:0.5.4`)
 - `livekit` (`livekit/livekit-server:latest` on `7881/tcp` + `7882/udp`)
 - `fluxer-app` (`ghcr.io/fluxerapp/fluxer-app-proxy:latest` serving the official Fluxer web client)
 
@@ -60,6 +60,10 @@ docker run -d \
 > The Docker image contains FFmpeg for preview images of videos. With the standalone binary, install `ffmpeg` with the package manager of your system to get them.
 
 > When `NANOFLUXER_HOST=0.0.0.0` (the Dockerfile default), Nanofluxer automatically normalizes the LiveKit webhook URL to `127.0.0.1` when generating `livekit.yaml`.
+
+### Changing the public address
+
+The mobile app keeps the API address it signed in with. After `NANOFLUXER_PUBLIC_URL` changes, an old sign-in still works through the old domain, but pictures and files stay blank: their links use the new domain, and the app does not send its session there. Sign out of the app and sign in again with the new address.
 
 ---
 
