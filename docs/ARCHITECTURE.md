@@ -35,7 +35,7 @@ Inside the Nanofluxer binary (`src/index.ts`):
 | `src/auth/` | Local auth (`argon2id` via `Bun.password`), sliding 30-day sessions, OIDC SSO (`OidcService.ts`), TOTP + WebAuthn MFA (`MfaService.ts`). |
 | `src/config/` | Typed environment/CLI config loader (`Config.ts`) and version constant. |
 | `src/core/` | Protocol constants (`ChannelTypes`, `PermissionBits`, `GatewayOpcodes`, `APIErrorCodes`), Snowflake ID generator, error classes, `SafeFetch.ts` (the only way to fetch addresses chosen by users; refuses private networks). |
-| `src/db/` | SQLite wrapper (`Database.ts`) with WAL mode, foreign keys, `writeTransaction`, and ordered SQL migrations (`src/db/migrations/0001`..`0008`). |
+| `src/db/` | SQLite wrapper (`Database.ts`) with WAL mode, foreign keys, `writeTransaction`, and ordered SQL migrations (`src/db/migrations/0001`..`0009`). |
 | `src/ecosystem/` | Guild discovery, OAuth2 applications & authorizations, bot accounts (`BotService.ts`), webhooks, Klipy GIF search (`GifService.ts`), favorite memes, user connections, entrance sounds, mobile device registration, experiments stub. |
 | `src/email/` | Pluggable email drivers (`none`, `smtp`, `resend`) for verification, password resets, and sudo email codes. |
 | `src/gateway/` | Real-time WebSocket Gateway v1 (`GatewayServer.ts`, `GatewayController.ts`), `zstd-stream` compression, `READY`/`RESUME` replay, presence, lazy guild lists, voice state hooks. |
@@ -64,6 +64,7 @@ Inside the Nanofluxer binary (`src/index.ts`):
   - `0006_upstream_parity.sql`
   - `0007_account_and_webhook_state.sql` (webhook author names in history, reversible self-disable, connections reset to unverified)
   - `0008_images_and_expressions.sql` (picture hashes, stickers in messages, custom emoji reactions, followed announcement channels, bot tokens)
+  - `0009_mentions_and_webhook_posts.sql` (mentions removed from the list of recent mentions, pictures of single webhook messages, forum posts owned by webhooks)
 - **Backups:** Hot online backups use SQLite `VACUUM INTO` (exposed via `/admin/api/backup` and `nanofluxer ctl backup`).
 - **EphemeralStore:** Volatile runtime state (presences, typing indicators, voice states, OIDC PKCE/state nonces, sudo codes) is held in memory with TTL cleanup and does not require Redis.
 

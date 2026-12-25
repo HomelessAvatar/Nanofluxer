@@ -214,6 +214,44 @@ describe('Custom emojis and stickers', () => {
     expect((await s.image(`stickers/${clone.json.id}.webp`)).status).toBe(200);
   });
 
+  test('deleting a guild deletes its pictures except expressions still shown elsewhere', async () => {
+    const s = await createScenario();
+    const other = await s.createGuild('Other');
+    const guild = `/guilds/${s.guild.id}`;
+    const { icon, banner } = (await s.call(s.owner, 'PATCH', guild, { icon: ANIMATED_GIF, banner: PNG_IMAGE })).json;
+    const role = (await s.call(s.owner, 'POST', `${guild}/roles`, { name: 'r' })).json;
+    const roleIcon = (await s.call(s.owner, 'PATCH', `${guild}/roles/${role.id}`, { icon: PNG_IMAGE })).json.icon;
+    const nickAvatar = (await s.call(s.member, 'PATCH', `${guild}/members/@me`, { avatar: PNG_IMAGE })).json.avatar;
+    const webhook = (await s.call(s.owner, 'POST', `/channels/${s.guild.channel}/webhooks`, { name: 'w', avatar: PNG_IMAGE })).json;
+    const create = async (kind: string, name: string) =>
+      (await s.call(s.owner, 'POST', `${guild}/${kind}`, { name, tags: ['x'], image: PNG_IMAGE })).json.id as string;
+    const [usedEmoji, reactedEmoji, unusedEmoji] = [await create('emojis', 'used'), await create('emojis', 'reacted'), await create('emojis', 'unused')];
+    const [usedSticker, unusedSticker] = [await create('stickers', 'used'), await create('stickers', 'unused')];
+    const messages = `/channels/${other.channel}/messages`;
+    const sent = await s.call(s.owner, 'POST', messages, { content: `<:used:${usedEmoji}>`, sticker_ids: [usedSticker] });
+    expect(sent.json.stickers).toHaveLength(1);
+    const reaction = encodeURIComponent(`reacted:${reactedEmoji}`);
+    expect((await s.call(s.owner, 'PUT', `${messages}/${sent.json.id}/reactions/${reaction}/@me`)).status).toBe(204);
+    // Only used in the guild that goes away.
+    await s.call(s.owner, 'POST', `/channels/${s.guild.channel}/messages`, { content: `<:unused:${unusedEmoji}>`, sticker_ids: [unusedSticker] });
+
+    const gone = [
+      `icons/${s.guild.id}/${icon}`,
+      `banners/${s.guild.id}/${banner}`,
+      `role-icons/${role.id}/${roleIcon}`,
+      `guilds/${s.guild.id}/users/${s.member.user_id}/avatars/${nickAvatar}`,
+      `avatars/${webhook.id}/${webhook.avatar}`,
+      `emojis/${unusedEmoji}`,
+      `stickers/${unusedSticker}`,
+    ];
+    const kept = [`emojis/${usedEmoji}`, `emojis/${reactedEmoji}`, `stickers/${usedSticker}`];
+    const statuses = (paths: string[]) => Promise.all(paths.map(async (path) => (await s.image(`${path}.webp`)).status));
+    expect(await statuses([...gone, ...kept])).toEqual([...gone, ...kept].map(() => 200));
+    expect((await s.call(s.owner, 'POST', `${guild}/delete`, { password: 'Password123!' })).status).toBe(204);
+    expect(await statuses(gone)).toEqual(gone.map(() => 404));
+    expect(await statuses(kept)).toEqual(kept.map(() => 200));
+  });
+
   test('members need a permission and strangers cannot look up the community of an expression', async () => {
     const s = await createScenario();
     const stranger = await s.register('img_stranger');

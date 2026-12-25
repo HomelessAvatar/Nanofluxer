@@ -601,8 +601,12 @@ export class SocialService {
       );
       params.push(userId);
     }
-    const conditions = [`(${matches.join(' OR ')})`, 'm.author_id IS NOT ?'];
-    params.push(userId);
+    const conditions = [
+      `(${matches.join(' OR ')})`,
+      'm.author_id IS NOT ?',
+      'NOT EXISTS (SELECT 1 FROM hidden_mentions h WHERE h.user_id = ? AND h.message_id = m.id)',
+    ];
+    params.push(userId, userId);
     if (options.guildId) {
       conditions.push('m.guild_id = ?');
       params.push(options.guildId);
@@ -628,6 +632,16 @@ export class SocialService {
       if (visible.length === limit) break;
     }
     return this.messageService.serializeRows(visible, userId);
+  }
+
+  /** Takes messages off the user's list of recent mentions. */
+  hideMentions(userId: string, messageIds: string[]): void {
+    for (const messageId of new Set(messageIds)) {
+      const hidden = this.db.sqlite
+        .query('INSERT OR IGNORE INTO hidden_mentions (user_id, message_id) SELECT ?, id FROM messages WHERE id = ?')
+        .run(userId, messageId);
+      if (hidden.changes > 0) this.bus?.emit('RECENT_MENTION_DELETE', { user_id: userId, message_id: messageId });
+    }
   }
 
   checkUsernameAvailability(username: string): boolean {

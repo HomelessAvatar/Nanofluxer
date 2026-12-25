@@ -11,6 +11,7 @@ import socialAndExtensionsSql from './migrations/0005_social_and_extensions.sql'
 import upstreamParitySql from './migrations/0006_upstream_parity.sql' with { type: 'text' };
 import accountAndWebhookStateSql from './migrations/0007_account_and_webhook_state.sql' with { type: 'text' };
 import imagesAndExpressionsSql from './migrations/0008_images_and_expressions.sql' with { type: 'text' };
+import mentionsAndWebhookPostsSql from './migrations/0009_mentions_and_webhook_posts.sql' with { type: 'text' };
 
 export interface MigrationDefinition {
   version: string;
@@ -81,6 +82,11 @@ const DEFAULT_MIGRATIONS: ReadonlyArray<MigrationDefinition> = [
     version: '0008',
     name: '0008_images_and_expressions.sql',
     sql: imagesAndExpressionsSql,
+  },
+  {
+    version: '0009',
+    name: '0009_mentions_and_webhook_posts.sql',
+    sql: mentionsAndWebhookPostsSql,
   },
 ];
 

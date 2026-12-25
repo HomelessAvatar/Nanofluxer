@@ -1,11 +1,23 @@
 # Project Status
 
-- **Current Version:** `0.5.2`
-- **Test Baseline:** `261 pass, 0 fail` across 34 test files (`tests/`), `0` TypeScript errors (`bunx tsc --noEmit`), `0` missing in-scope REST routes or Gateway events (`bun run upstream:check`).
+- **Current Version:** `0.5.3`
+- **Test Baseline:** `275 pass, 0 fail` across 35 test files (`tests/`), `0` TypeScript errors (`bunx tsc --noEmit`), `0` missing in-scope REST routes or Gateway events (`bun run upstream:check`).
 - **Build & CI:** Automated CI (`.github/workflows/ci.yml`) and tag-driven multi-platform releases (`.github/workflows/release.yml` for Linux x64/arm64, Windows x64, and multi-arch GHCR Docker images).
 
 ## Recent Compatibility Milestones
 
+- **`v0.5.3`:** Files in edits, embeds, and webhooks, webhook posts in forums, and cleanup after deletions.
+  - `PATCH /channels/:channel_id/messages/:message_id` accepts `attachments` and `multipart/form-data` files. The list names every attachment the message keeps or gets, so files can be added, described, and removed.
+  - Webhooks accept files (`multipart/form-data`), and their messages report attachments. Deleting a webhook message deletes its files.
+  - Embeds can show a file of their own message with `attachment://<filename>` as image or thumbnail.
+  - Webhooks can be created in forum and media channels. They open posts with `thread_name` and `applied_tags`, and reply with `?thread_id=`.
+  - `avatar_url` (and `icon_url` of Slack messages) sets the picture of a single webhook message. The picture is fetched once and served from this server.
+  - Members who get or lose the Speak permission during a voice session can speak or are suppressed at once, without rejoining. A suppression set on purpose stays until it is lifted.
+  - `DELETE /users/@me/mentions/:message_id` and `POST /users/@me/mentions/read` take mentions off the list and send `RECENT_MENTION_DELETE`.
+  - Members who lose the View Channel or Connect permission leave a running voice session at once, and losing Stream ends their screen share and camera.
+  - Deleting an announcement channel or its guild withdraws the published copies. Copies left behind by earlier versions are withdrawn on start.
+  - Deleting a guild deletes its pictures. Emojis and stickers that messages in other places still show are kept.
+  - Added SQLite migration `0009_mentions_and_webhook_posts.sql`.
 - **`v0.5.2`:** Previews and sizes of videos.
   - Videos get a still preview image (`format=webp` on the attachment URL), made by FFmpeg when it is first asked for and stored next to the video. The Docker image contains FFmpeg. The standalone binary uses the `ffmpeg` found on the system and works without previews otherwise.
   - Uploads store width and height for WebM videos as well.
@@ -47,14 +59,6 @@
 - **`v0.3.19`:** Added `/oauth2/applications` and `/users/@me/sessions` route aliases and normalized session `approx_last_used_at` timestamps to ISO 8601.
 - **`v0.3.18`:** Updated `POST /guilds/:guild_id/members-search` response to Fluxer's flat member format (`user_id`, `role_ids`, Unix-second `joined_at`, `supplemental`, `total_result_count`, `indexing: false`).
 - **`v0.3.17` / `v0.3.16`:** Added `PATCH /guilds/:guild_id/channels`, `PATCH /guilds/:guild_id/roles`, unshadowed `PATCH`/`DELETE /guilds/:guild_id/roles/hoist-positions`, and filled Fluxer client HTTP method counterparts (`GET .../slowmode`, `POST .../post-data`, `POST /channels/messages/bulk`, `DELETE .../attachments/:attachment_id`, `POST .../attachments/abort`, `POST .../crosspost`, `GET .../crosspost-source`, `PATCH /users/@me/entrance-sounds/:sound_id`, `POST /voice/channels/:channel_id/entrance-sound`, `PUT /users/@me/mfa/webauthn/two-factor`, `POST /users/@me/preload-messages`).
-
-## Known Limitations
-
-- `DELETE /users/@me/mentions/:message_id` is accepted without hiding the mention.
-- Deleting a guild leaves its image files on disk.
-- Published announcement copies stay when the whole source channel or guild is deleted.
-- Losing the Connect permission does not end a voice session that is already running.
-- Webhook execution and message edits do not accept `multipart/form-data` files.
 
 ## Known Optional Gaps
 

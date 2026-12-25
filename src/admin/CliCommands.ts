@@ -10,11 +10,12 @@ import { SnowflakeGenerator } from '../core/Snowflake';
 import { type AppDatabase, openDatabase } from '../db/Database';
 import { createEmailDriver, NoopEmailDriver } from '../email/EmailDriver';
 import { GuildService } from '../guild/GuildService';
+import { AssetService } from '../media/AssetService';
 import { AttachmentService } from '../media/AttachmentService';
 import { EphemeralStore } from '../runtime/EphemeralStore';
 import { LocalStorageDriver } from '../storage/LocalStorageDriver';
 
-export const NANOFLUXER_VERSION = '0.5.2';
+export const NANOFLUXER_VERSION = '0.5.3';
 
 export interface CliIo {
   cwd?: string;
@@ -424,7 +425,12 @@ async function handleCtl(args: string[], flags: Map<string, string | boolean>, i
         const storage = new LocalStorageDriver(config.media.dataDir);
         const snowflakes = new SnowflakeGenerator({ workerId: 1 });
         const attachmentService = new AttachmentService({ db, config, snowflakes, storage });
-        const guildService = new GuildService({ db, snowflakes, attachmentService });
+        const guildService = new GuildService({
+          db,
+          snowflakes,
+          attachmentService,
+          assetService: new AssetService(db, storage),
+        });
         const deleted = await guildService.deleteGuildAsAdmin(guildId);
         if (!deleted) {
           return { exitCode: 1, stdout: '', stderr: `Guild not found: ${guildId}\n` };

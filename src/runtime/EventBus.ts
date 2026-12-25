@@ -287,6 +287,11 @@ export interface DomainEventMap {
     saved_at: string;
     [key: string]: unknown;
   };
+  RECENT_MENTION_DELETE: {
+    user_id: string;
+    message_id: string;
+    [key: string]: unknown;
+  };
   SAVED_MESSAGE_DELETE: {
     user_id: string;
     message_id: string;

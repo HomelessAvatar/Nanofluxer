@@ -3,6 +3,7 @@
 import { getStickerRow, sanitizeCustomEmojis } from './Expressions';
 import {
   extractMentions,
+  assertEmbedFiles,
   linkAttachments,
   type MessageRow,
   type SendMessageInput,
@@ -67,6 +68,7 @@ import {
   type ThreadActor,
   type ThreadActorContext,
 } from '../permissions/Permissions';
+import type { AssetService } from '../media/AssetService';
 import type { AttachmentService } from '../media/AttachmentService';
 import { AuditLogService, computeAuditLogChanges } from '../moderation/AuditLogService';
 import { cleanupGuildThreadMemberships, ModerationService } from '../moderation/ModerationService';
@@ -80,6 +82,7 @@ export interface GuildServiceDeps {
   bus?: EventBus;
   auditLogService?: AuditLogService;
   attachmentService?: AttachmentService;
+  assetService?: AssetService;
   store?: EphemeralStore;
 }
 
@@ -150,6 +153,7 @@ interface ChannelRow {
   guild_id: string | null;
   parent_id: string | null;
   owner_id: string | null;
+  webhook_owner_id: string | null;
   name: string | null;
   topic: string | null;
   position: number;
@@ -297,6 +301,7 @@ export class GuildService {
   private readonly bus?: EventBus;
   private readonly auditLog: AuditLogService;
   private readonly attachmentService?: AttachmentService;
+  private readonly assetService?: AssetService;
   private readonly moderation: ModerationService;
 
   private readonly store?: EphemeralStore;
@@ -307,6 +312,7 @@ export class GuildService {
     this.snowflakes = deps.snowflakes;
     this.bus = deps.bus;
     this.attachmentService = deps.attachmentService;
+    this.assetService = deps.assetService;
     this.auditLog =
       deps.auditLogService ??
       new AuditLogService({
@@ -483,7 +489,7 @@ export class GuildService {
         type: row.type,
         guild_id: row.guild_id,
         parent_id: row.parent_id,
-        owner_id: row.owner_id,
+        owner_id: row.owner_id ?? row.webhook_owner_id,
         name: row.name,
         last_message_id: row.last_message_id,
         last_pin_timestamp: row.last_pin_timestamp ? toIsoTimestamp(row.last_pin_timestamp) : null,
@@ -997,11 +1003,13 @@ export class GuildService {
 
   private async performDeleteGuild(guildId: string): Promise<void> {
     const storageKeys = this.collectGuildAttachmentKeys(guildId);
+    const images = this.assetService?.listGuildImages(guildId);
     this.db.sqlite.query('DELETE FROM guilds WHERE id = ?').run(guildId);
     if (storageKeys.length > 0 && this.attachmentService) {
       await this.attachmentService.deleteAttachmentFiles(storageKeys);
     }
     this.bus?.emit('GUILD_DELETE', { id: guildId });
+    if (images) await this.assetService!.removeGuildImages(images);
   }
 
   async deleteGuild(userId: string, guildId: string): Promise<void> {
@@ -3295,6 +3303,70 @@ export class GuildService {
     return this.serializeChannel(threadRow, userId);
   }
 
+  /** Stores the thread of a forum or media post. Its first message has the ID of the thread. */
+  private insertPost(
+    parent: ChannelRow,
+    post: {
+      threadId: string;
+      ownerId?: string;
+      webhookOwnerId?: string;
+      input: { name: string; auto_archive_duration?: number; rate_limit_per_user?: number };
+      appliedTags: string[];
+      nowIso: string;
+    },
+  ): void {
+    const { threadId, input, nowIso } = post;
+    const metadata: ThreadMetadata = {
+      archived: false,
+      auto_archive_duration: input.auto_archive_duration ?? DEFAULT_THREAD_AUTO_ARCHIVE_DURATION,
+      archive_timestamp: nowIso,
+      locked: false,
+      create_timestamp: nowIso,
+    };
+    this.db.sqlite
+      .query(
+        `INSERT INTO channels (
+          id, type, guild_id, parent_id, owner_id, webhook_owner_id, name, rate_limit_per_user, flags,
+          last_message_id, thread_metadata_json, applied_tags_json,
+          message_count, member_count, starter_message_id, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 0, ?, ?, ?)`,
+      )
+      .run(
+        threadId,
+        ChannelTypes.PUBLIC_THREAD,
+        parent.guild_id,
+        parent.id,
+        post.ownerId ?? null,
+        post.webhookOwnerId ?? null,
+        input.name.trim(),
+        input.rate_limit_per_user ?? parent.default_thread_rate_limit_per_user ?? 0,
+        threadId,
+        JSON.stringify(metadata),
+        JSON.stringify(post.appliedTags),
+        post.ownerId ? 1 : 0,
+        threadId,
+        nowIso,
+      );
+  }
+
+  /** Opens a forum or media post for a webhook. `saveStarter` stores the first message in the same transaction. */
+  createWebhookPost(
+    webhookId: string,
+    channelId: string,
+    input: { name: string; applied_tags?: string[] },
+    saveStarter: (threadId: string) => void,
+  ): string {
+    const parent = this.getChannelOrThrow(channelId);
+    const appliedTags = this.resolveAppliedTags(parent, input.applied_tags ?? [], [], false);
+    const threadId = this.snowflakes.generateString();
+    this.db.writeTransaction(() => {
+      this.insertPost(parent, { threadId, webhookOwnerId: webhookId, input, appliedTags, nowIso: new Date().toISOString() });
+      saveStarter(threadId);
+    });
+    this.emitThreadEvent('THREAD_CREATE', this.serializeChannel(this.getChannelOrThrow(threadId)), { newly_created: true });
+    return threadId;
+  }
+
   startThread(
     userId: string,
     channelId: string,
@@ -3371,37 +3443,9 @@ export class GuildService {
 
       const threadId = this.snowflakes.generateString();
       const nowIso = new Date().toISOString();
-      const metadata: ThreadMetadata = {
-        archived: false,
-        auto_archive_duration: input.auto_archive_duration ?? DEFAULT_THREAD_AUTO_ARCHIVE_DURATION,
-        archive_timestamp: nowIso,
-        locked: false,
-        create_timestamp: nowIso,
-      };
 
       this.db.writeTransaction(() => {
-        this.db.sqlite
-          .query(
-            `INSERT INTO channels (
-              id, type, guild_id, parent_id, owner_id, name, rate_limit_per_user, flags,
-              last_message_id, thread_metadata_json, applied_tags_json,
-              message_count, member_count, starter_message_id, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 0, 1, ?, ?)`,
-          )
-          .run(
-            threadId,
-            ChannelTypes.PUBLIC_THREAD,
-            parent.guild_id,
-            parent.id,
-            userId,
-            input.name.trim(),
-            input.rate_limit_per_user ?? parent.default_thread_rate_limit_per_user ?? 0,
-            threadId,
-            JSON.stringify(metadata),
-            JSON.stringify(appliedTags),
-            threadId,
-            nowIso,
-          );
+        this.insertPost(parent, { threadId, ownerId: userId, input, appliedTags, nowIso });
 
         this.db.sqlite
           .query('INSERT INTO thread_members (thread_id, user_id, flags, join_timestamp) VALUES (?, ?, ?, ?)')
@@ -3435,6 +3479,7 @@ export class GuildService {
           channelId: threadId,
           messageId: threadId,
         });
+        assertEmbedFiles(this.db, threadId, embeds);
       });
 
       const threadRow = this.getChannelOrThrow(threadId);

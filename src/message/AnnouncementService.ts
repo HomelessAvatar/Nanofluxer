@@ -61,6 +61,10 @@ export class AnnouncementService {
     bus?.on('MESSAGE_UPDATE', (payload) => this.syncCopies(payload.id));
     bus?.on('MESSAGE_DELETE', (payload) => this.markSourceDeleted([payload.id]));
     bus?.on('MESSAGE_DELETE_BULK', (payload) => this.markSourceDeleted(payload.ids));
+    // Deleting a channel or guild takes its messages along without an event for each of them.
+    bus?.on('CHANNEL_DELETE', () => this.markOrphans());
+    bus?.on('GUILD_DELETE', () => this.markOrphans());
+    void this.markOrphans();
   }
 
   /** Makes `targetChannelId` receive everything published in `sourceChannelId`. */
@@ -324,7 +328,8 @@ export class AnnouncementService {
   }
 
   private async syncCopies(sourceId: string): Promise<void> {
-    const { db } = this.deps;
+    const { db, attachmentService } = this.deps;
+    const replacedKeys = new Set<string>();
     const source = db.sqlite.query('SELECT * FROM messages WHERE id = ?').get(sourceId) as MessageRow | null;
     if (!source || (source.flags & MessageFlags.CROSSPOSTED) === 0) return;
     const attachmentKeys = (messageId: string) =>
@@ -346,6 +351,7 @@ export class AnnouncementService {
         .query('SELECT id, guild_id, channel_id, creator_id, name FROM webhooks WHERE id = ?')
         .get(copy.webhook_id) as FollowerWebhook | null;
       if (webhook && !this.isStillAllowed(webhook, source.channel_id)) continue;
+      if (!sameAttachments) for (const key of this.storageKeys(copy.id)) replacedKeys.add(key);
       db.writeTransaction(() => {
         db.sqlite
           .query('UPDATE messages SET content = ?, embeds_json = ?, flags = ?, edited_timestamp = ? WHERE id = ?')
@@ -357,12 +363,35 @@ export class AnnouncementService {
       });
       this.announce('MESSAGE_UPDATE', copy.id);
     }
+    if (replacedKeys.size > 0) await attachmentService.deleteAttachmentFiles([...replacedKeys]);
   }
 
-  private async markSourceDeleted(sourceIds: string[]): Promise<void> {
+  private storageKeys(messageId: string): string[] {
+    const rows = this.deps.db.sqlite.query('SELECT storage_key FROM attachments WHERE message_id = ?').all(messageId);
+    return (rows as Array<{ storage_key: string }>).map((row) => row.storage_key);
+  }
+
+  private markSourceDeleted(sourceIds: string[]): Promise<void> {
+    return this.withdraw(sourceIds.flatMap((id) => this.listCopies(id)));
+  }
+
+  /** Withdraws copies whose source no longer exists. */
+  private markOrphans(): Promise<void> {
+    return this.withdraw(
+      this.deps.db.sqlite
+        .query(
+          `SELECT * FROM messages copy WHERE crosspost_source_id IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM messages source WHERE source.id = copy.crosspost_source_id)`,
+        )
+        .all() as MessageRow[],
+    );
+  }
+
+  private async withdraw(copies: MessageRow[]): Promise<void> {
     const { db, attachmentService } = this.deps;
-    for (const copy of sourceIds.flatMap((id) => this.listCopies(id))) {
-      const keys = db.sqlite.query('SELECT storage_key FROM attachments WHERE message_id = ?').all(copy.id) as Array<{ storage_key: string }>;
+    const unusedKeys: string[] = [];
+    for (const copy of copies) {
+      unusedKeys.push(...this.storageKeys(copy.id));
       db.writeTransaction(() => {
         db.sqlite.query('DELETE FROM attachments WHERE message_id = ?').run(copy.id);
         db.sqlite
@@ -372,8 +401,8 @@ export class AnnouncementService {
           )
           .run(SOURCE_DELETED_CONTENT, MessageFlags.SOURCE_MESSAGE_DELETED, copy.id);
       });
-      await attachmentService.deleteAttachmentFiles(keys.map((row) => row.storage_key));
       this.announce('MESSAGE_UPDATE', copy.id);
     }
+    if (unusedKeys.length > 0) await attachmentService.deleteAttachmentFiles([...new Set(unusedKeys)]);
   }
 }

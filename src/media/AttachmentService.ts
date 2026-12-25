@@ -509,13 +509,14 @@ export class AttachmentService {
 
   /** Stores a file that arrived together with its message and returns the attachment ID. */
   async storeFile(input: {
-    userId: string;
+    /** `null` for webhooks. */
+    userId: string | null;
     channelId: string;
     filename: string;
     contentType: string | undefined;
     stream: ReadableStream<Uint8Array>;
   }): Promise<string> {
-    this.assertCanUploadToChannel(input.userId, input.channelId);
+    if (input.userId !== null) this.assertCanUploadToChannel(input.userId, input.channelId);
     const id = this.snowflakes.generateString();
     const filename = sanitizeFilename(input.filename);
     // Some clients label every file as binary; the extension says more then.

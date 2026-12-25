@@ -54,12 +54,14 @@ export function startNanofluxerServer(config: AppConfig): RunningServer & { live
     attachmentService,
     store,
   });
+  const assetService = new AssetService(db, storageDriver);
   const guildService = new GuildService({
     db,
     snowflakes,
     bus,
     auditLogService,
     attachmentService,
+    assetService,
     store,
   });
   const outbound = createOutboundServices(config, db);
@@ -76,7 +78,7 @@ export function startNanofluxerServer(config: AppConfig): RunningServer & { live
   const liveKitService = new LiveKitService({ db, config, store, bus, snowflakes });
   const pushDispatcher = new PushDispatcher({ db, config, bus, store, snowflakes });
   pushDispatcher.start();
-  new AssetService(db, storageDriver).importInlineImages().catch((error: unknown) => {
+  assetService.importInlineImages().catch((error: unknown) => {
     console.error('Could not convert pictures from an older version:', error);
   });
   attachmentService.measureOlderFiles().catch((error: unknown) => {

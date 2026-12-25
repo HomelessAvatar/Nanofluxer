@@ -1218,6 +1218,92 @@ describe('Voice, DM Calls & LiveKit Integration', () => {
     }
   });
 
+  test('losing permissions ends or restricts a running voice session', async () => {
+    const harness = createVoiceHarness();
+    const alice = await registerUser(harness.baseUrl, 'vp_alice');
+    const bob = await registerUser(harness.baseUrl, 'vp_bob');
+    const { guildId, voiceChannelId } = await setupGuildWithVoice(harness.baseUrl, alice.token, bob.token);
+    const request = async (method: string, path: string, body?: unknown) => {
+      const res = await fetch(`${harness.baseUrl}/v1${path}`, {
+        method,
+        headers: { 'Content-Type': 'application/json', Authorization: alice.token },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      expect(res.status).toBeLessThan(300);
+      return res.status === 204 ? null : ((await res.json()) as any);
+    };
+    const { client } = await connectAndIdentify(harness, bob.token);
+    const join = async () => {
+      client.frames.length = 0;
+      client.send({
+        op: GatewayOpcodes.VOICE_STATE_UPDATE,
+        d: { guild_id: guildId, channel_id: voiceChannelId, self_stream: true },
+      });
+      await client.waitFor((f) => f.t === 'VOICE_SERVER_UPDATE');
+      client.frames.length = 0;
+    };
+    const state = () => harness.store.getUserVoiceState(bob.userId);
+    const left = () => client.waitFor((f) => f.t === 'VOICE_STATE_UPDATE' && f.d.channel_id === null);
+    const setEveryone = (permissions: bigint) =>
+      request('PATCH', `/guilds/${guildId}/roles/${guildId}`, { permissions: permissions.toString() });
+    const view = PermissionBits.VIEW_CHANNEL;
+    const all = view | PermissionBits.CONNECT | PermissionBits.SPEAK | PermissionBits.STREAM;
+    await setEveryone(all);
+
+    // Only the right to stream is lost: the session goes on without the stream.
+    await join();
+    expect(state()?.selfStream).toBe(true);
+    await setEveryone(all & ~PermissionBits.STREAM);
+    await client.waitFor((f) => f.t === 'VOICE_STATE_UPDATE' && f.d.self_stream === false);
+    expect(state()).toMatchObject({ channelId: voiceChannelId, selfStream: false });
+
+    // The right to speak comes and goes without rejoining.
+    const suppressed = (value: boolean) =>
+      client.waitFor((f) => f.t === 'VOICE_STATE_UPDATE' && f.d.user_id === bob.userId && f.d.suppress === value);
+    client.frames.length = 0;
+    await setEveryone(all & ~PermissionBits.SPEAK);
+    await suppressed(true);
+    await setEveryone(all);
+    await suppressed(false);
+    expect(state()).toMatchObject({ channelId: voiceChannelId, suppress: false });
+
+    // A suppression set on purpose outlives permission changes and client updates.
+    await request('PATCH', `/guilds/${guildId}/voice-states/${bob.userId}`, { suppress: true });
+    await setEveryone(all & ~PermissionBits.SPEAK);
+    await setEveryone(all);
+    client.frames.length = 0;
+    client.send({ op: GatewayOpcodes.VOICE_STATE_UPDATE, d: { guild_id: guildId, channel_id: voiceChannelId, self_mute: true } });
+    await client.waitFor((f) => f.t === 'VOICE_STATE_UPDATE' && f.d.self_mute === true);
+    expect(state()?.suppress).toBe(true);
+    await request('PATCH', `/guilds/${guildId}/voice-states/${bob.userId}`, { suppress: false });
+    expect(state()?.suppress).toBe(false);
+
+    // Server-wide role change.
+    await setEveryone(view);
+    await left();
+    expect(state()).toBeUndefined();
+
+    // Overwrite on the channel.
+    await setEveryone(all);
+    await join();
+    const overwrite = `/channels/${voiceChannelId}/permissions/${bob.userId}`;
+    await request('PUT', overwrite, { type: 1, allow: '0', deny: PermissionBits.CONNECT.toString() });
+    await left();
+    expect(state()).toBeUndefined();
+    await request('DELETE', overwrite);
+
+    // Role taken away from the member.
+    await setEveryone(view);
+    const role = await request('POST', `/guilds/${guildId}/roles`, { name: 'Voice', permissions: all.toString() });
+    await request('PUT', `/guilds/${guildId}/members/${bob.userId}/roles/${role.id}`);
+    await join();
+    await request('PATCH', `/guilds/${guildId}/members/${bob.userId}`, { nick: 'Bob' });
+    expect(state()?.channelId).toBe(voiceChannelId);
+    await request('DELETE', `/guilds/${guildId}/members/${bob.userId}/roles/${role.id}`);
+    await left();
+    expect(state()).toBeUndefined();
+  });
+
   test('PATCH /guilds/:guild_id/members/:user_id mutes, moves and disconnects the live voice session', async () => {
     const harness = createVoiceHarness();
     const alice = await registerUser(harness.baseUrl, 'mm_alice');

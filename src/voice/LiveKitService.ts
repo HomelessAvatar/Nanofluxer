@@ -324,6 +324,7 @@ export class LiveKitService {
   private readonly secretKeyBytes: Uint8Array;
   private readonly connectionIdsByUser = new Map<string, string>();
   private readonly roomsByUser = new Map<string, string>();
+  private readonly suppressedOnPurpose = new Set<string>();
   private readonly pendingRoomOperations = new Set<Promise<void>>();
   private readonly activeCalls = new Map<string, ActiveDmCall>();
 
@@ -352,6 +353,16 @@ export class LiveKitService {
         if (state && state.guildId === payload.guild_id) {
           this.disconnectUser(removedUserId);
         }
+      });
+      this.bus.on('GUILD_UPDATE', ({ id }) => this.enforceGuildPermissions(id));
+      this.bus.on('GUILD_ROLE_UPDATE', ({ guild_id }) => this.enforceGuildPermissions(guild_id));
+      this.bus.on('GUILD_ROLE_UPDATE_BULK', ({ guild_id }) => this.enforceGuildPermissions(guild_id));
+      this.bus.on('GUILD_ROLE_DELETE', ({ guild_id }) => this.enforceGuildPermissions(guild_id));
+      this.bus.on('CHANNEL_UPDATE_BULK', ({ guild_id }) => this.enforceGuildPermissions(guild_id));
+      this.bus.on('CHANNEL_UPDATE', ({ id }) => this.enforcePermissions(this.store.getChannelVoiceStates(id)));
+      this.bus.on('GUILD_MEMBER_UPDATE', ({ guild_id, user }) => {
+        const state = typeof user?.id === 'string' ? this.store.getUserVoiceState(user.id) : undefined;
+        if (state?.guildId === guild_id) this.enforcePermissions([state]);
       });
       // Other services, such as moderation, clear the voice state themselves and only announce it here.
       this.bus.on('VOICE_STATE_UPDATE', (payload) => {
@@ -576,6 +587,48 @@ export class LiveKitService {
     this.roomsByUser.set(userId, room);
   }
 
+  private enforceGuildPermissions(guildId: string): void {
+    this.enforcePermissions(this.store.getGuildVoiceStates(guildId));
+  }
+
+  /** Members are suppressed while they may not speak, or until a suppression set on purpose is lifted. */
+  private isSuppressed(userId: string, permissions: bigint): boolean {
+    return this.suppressedOnPurpose.has(userId) || !hasPermission(permissions, PermissionBits.SPEAK);
+  }
+
+  /** Applies changed permissions to running guild sessions: who may no longer connect has to leave. */
+  private enforcePermissions(states: VoiceStateEntry[]): void {
+    for (const state of states) {
+      const { guildId, channelId, userId } = state;
+      if (!guildId) continue;
+      const perms = computeChannelPermissions(this.db, guildId, channelId, userId);
+      if (!hasPermission(perms, PermissionBits.VIEW_CHANNEL) || !hasPermission(perms, PermissionBits.CONNECT)) {
+        this.disconnectUser(userId);
+        continue;
+      }
+      const canStream = hasPermission(perms, PermissionBits.STREAM);
+      const suppress = this.isSuppressed(userId, perms);
+      if (suppress !== state.suppress || (!canStream && (state.selfStream || state.selfVideo))) {
+        const entry = this.store.setVoiceState({
+          ...state,
+          suppress,
+          selfStream: canStream && state.selfStream,
+          selfVideo: canStream && state.selfVideo,
+        })!;
+        const member = this.getGuildMember(guildId, userId);
+        this.bus?.emit(
+          'VOICE_STATE_UPDATE',
+          serializeVoiceState(
+            entry,
+            this.connectionIdsByUser.get(userId),
+            member ? this.serializeGuildMember(guildId, member) : undefined,
+          ) as { user_id: string; guild_id: string | null; channel_id: string | null; session_id: string },
+        );
+      }
+      this.syncParticipantPermissions(userId);
+    }
+  }
+
   /** Applies the current server mute, deafen and speak permission to a connected guild participant. */
   syncParticipantPermissions(userId: string): void {
     const state = this.store.getUserVoiceState(userId);
@@ -656,6 +709,7 @@ export class LiveKitService {
     }
 
     this.store.clearUserVoiceState(userId);
+    this.suppressedOnPurpose.delete(userId);
     this.releaseParticipant(userId, removalDelayMs);
 
     this.bus?.emit('VOICE_STATE_UPDATE', {
@@ -978,7 +1032,10 @@ export class LiveKitService {
     const nextChannelId = input.channel_id ?? existing.channelId;
     const nextMute = input.mute ?? existing.mute;
     const nextDeaf = input.deaf ?? existing.deaf;
-    const nextSuppress = input.suppress ?? existing.suppress;
+    if (input.suppress) this.suppressedOnPurpose.add(targetUserId);
+    else if (input.suppress === false) this.suppressedOnPurpose.delete(targetUserId);
+    const targetPerms = computeChannelPermissions(this.db, guildId, nextChannelId, targetUserId);
+    const nextSuppress = this.isSuppressed(targetUserId, targetPerms);
 
     if (input.mute !== undefined || input.deaf !== undefined) {
       this.db.sqlite
@@ -1020,9 +1077,8 @@ export class LiveKitService {
       return;
     }
     if (!memberRow || !connectionId) return;
-    const targetPerms = computeChannelPermissions(this.db, guildId, nextChannelId, targetUserId);
     await this.sendGuildVoiceServer(memberRow, guildId, nextChannelId, connectionId, {
-      canSpeak: hasPermission(targetPerms, PermissionBits.SPEAK) && !nextSuppress,
+      canSpeak: !nextSuppress,
       canStream: hasPermission(targetPerms, PermissionBits.STREAM),
       mute: nextMute,
       deaf: nextDeaf,
@@ -1363,12 +1419,11 @@ export class LiveKitService {
       this.cleanupUserVoiceState(ctx.userId);
     }
 
-    const canSpeak = hasPermission(perms, PermissionBits.SPEAK);
     const canStream = hasPermission(perms, PermissionBits.STREAM);
     const canVideo = hasPermission(perms, PermissionBits.STREAM);
     const mute = Boolean(memberRow.mute);
     const deaf = Boolean(memberRow.deaf);
-    const suppress = !canSpeak;
+    const suppress = this.isSuppressed(ctx.userId, perms);
 
     const connectionId = isJoiningChannel
       ? (typeof ctx.data.connection_id === 'string' && ctx.data.connection_id ? ctx.data.connection_id : randomUUID())
@@ -1398,7 +1453,12 @@ export class LiveKitService {
     });
 
     if (isJoiningChannel) {
-      await this.sendGuildVoiceServer(memberRow, guildId, channel.id, connectionId, { canSpeak, canStream, mute, deaf });
+      await this.sendGuildVoiceServer(memberRow, guildId, channel.id, connectionId, {
+        canSpeak: !suppress,
+        canStream,
+        mute,
+        deaf,
+      });
     }
   }
 

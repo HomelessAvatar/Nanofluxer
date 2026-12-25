@@ -106,6 +106,17 @@ describe('Channel access on secondary message routes', () => {
     const mentions = await s.call(s.member, 'GET', '/users/@me/mentions');
     expect(mentions.json.map((m: { id: string }) => m.id)).toEqual([visible]);
 
+    // Removing one mention and reading the others takes them off the list, for this user only.
+    const second = await s.send(s.owner, s.open, `again <@${s.member.user_id}> <@${s.owner.user_id}>`);
+    const third = await s.send(s.owner, s.open, `more <@${s.member.user_id}>`);
+    const listed = async () => (await s.call(s.member, 'GET', '/users/@me/mentions')).json.map((m: { id: string }) => m.id);
+    expect((await s.call(s.member, 'DELETE', `/users/@me/mentions/${third}`)).status).toBe(204);
+    expect((await s.call(s.member, 'DELETE', '/users/@me/mentions/1')).status).toBe(204);
+    expect(await listed()).toEqual([second, visible]);
+    expect((await s.call(s.member, 'POST', '/users/@me/mentions/read', { message_ids: [second] })).status).toBe(204);
+    expect(await listed()).toEqual([visible]);
+    expect(s.db.sqlite.query('SELECT COUNT(*) AS n FROM hidden_mentions').get()).toEqual({ n: 2 });
+
     // Losing access afterwards hides the content of an existing bookmark.
     const saved = async () => (await s.call(s.member, 'GET', '/users/@me/saved-messages')).json;
     expect((await saved())[0]).toMatchObject({ id: visible, status: 'available', message: { id: visible } });

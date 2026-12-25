@@ -6,17 +6,27 @@ import { z } from 'zod';
 import { type AppEnv, requireAuth } from '../auth/AuthMiddleware';
 import { enforceSudo, SudoProofSchema } from '../auth/MfaController';
 import type { MfaService } from '../auth/MfaService';
-import { APIErrorCodes, PermissionBits } from '../core/Constants';
+import { APIErrorCodes, PermissionBits, THREAD_ONLY_CHANNEL_TYPES } from '../core/Constants';
 import { BadRequestError, ForbiddenError, NotFoundError, ValidationError } from '../core/Errors';
 import type { SnowflakeGenerator } from '../core/Snowflake';
 import type { AppDatabase } from '../db/Database';
 import type { AssetService } from '../media/AssetService';
+import type { ExternalMediaService } from '../media/ExternalMediaService';
+import { WebhookAvatars } from './WebhookAvatars';
+import type { AttachmentService } from '../media/AttachmentService';
 import type { AnnouncementService } from '../message/AnnouncementService';
+import { withMessageBody } from '../message/MessageBody';
+import { MessageAttachmentInputSchema } from '../message/MessageController';
 import {
+  assertEmbedFiles,
+  isTextCapableChannelType,
   keepRichEmbeds,
+  linkAttachments,
+  type MessageRow,
   type MessageService,
   resolveChannelAccess,
-  serializeWebhookAuthor,
+  restoreEmbedFiles,
+  type SendAttachmentInput,
   toRichEmbeds,
 } from '../message/MessageService';
 import { hasPermission } from '../permissions/Permissions';
@@ -32,6 +42,9 @@ export interface GuildExtensionsControllerDeps {
   announcementService: AnnouncementService;
   mfaService: MfaService;
   assetService: AssetService;
+  attachmentService: AttachmentService;
+  /** Fetches the pictures named by `avatar_url`. Without it, webhook messages keep the picture of their webhook. */
+  externalMedia?: ExternalMediaService;
 }
 
 const CreateWebhookSchema = z.object({
@@ -46,10 +59,13 @@ const PatchWebhookSchema = z.object({
 });
 
 const ExecuteWebhookSchema = z.object({
-  content: z.string().max(4000).optional(),
-  username: z.string().max(80).optional(),
-  avatar_url: z.string().max(2048).optional(),
+  content: z.string().max(4000).nullish(),
+  username: z.string().max(80).nullish(),
+  avatar_url: z.string().max(2048).nullish(),
   embeds: z.array(z.unknown()).max(10).optional(),
+  attachments: z.array(MessageAttachmentInputSchema).max(10).optional(),
+  thread_name: z.string().trim().min(1).max(100).optional(),
+  applied_tags: z.array(z.string()).max(5).optional(),
 });
 
 async function parseBody<T extends z.ZodTypeAny>(
@@ -125,7 +141,9 @@ function assertGuildManager(db: AppDatabase, guildId: string, userId: string, pe
 
 /** Registers webhooks and extended guild/channel endpoints. */
 export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensionsControllerDeps): void {
-  const { db, snowflakes, bus, announcementService, guildService, messageService, mfaService, assetService } = deps;
+  const { db, snowflakes, bus, announcementService, guildService, messageService, mfaService, assetService, attachmentService } =
+    deps;
+  const webhookAvatars = new WebhookAvatars(db, assetService, deps.externalMedia);
 
   /** Lists webhooks for managers. Followed channels show their origin instead of a token. */
   const listWebhooks = (column: 'id' | 'channel_id' | 'guild_id', value: string) => {
@@ -158,9 +176,15 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
 
   /** Checks a permission on one channel, including its overwrites, and returns the channel. */
   const requireWebhookChannel = (channelId: string, userId: string) => {
-    const access = resolveChannelAccess(db, channelId, userId, { requireTextCapable: true });
+    const access = resolveChannelAccess(db, channelId, userId);
     if (!access.isGuild || !access.channel.guild_id || access.isThread) {
       throw new NotFoundError({ message: 'Channel not found' });
+    }
+    if (!isTextCapableChannelType(access.channel.type) && !THREAD_ONLY_CHANNEL_TYPES.has(access.channel.type)) {
+      throw new BadRequestError({
+        code: APIErrorCodes.CANNOT_SEND_MESSAGES_IN_NON_TEXT_CHANNEL,
+        message: 'This channel cannot have webhooks',
+      });
     }
     if (!access.isOwner && !hasPermission(access.permissions, PermissionBits.MANAGE_WEBHOOKS)) {
       throw new ForbiddenError({ message: 'Missing permissions' });
@@ -175,10 +199,19 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
     save: (hash: string | null) => void,
   ): Promise<string | null> =>
     assetService.apply(
-      [{ kind: 'avatar', owner: `avatars/${webhook.id}`, field: 'avatar', input, previousHash: webhook.avatar_hash }],
+      [
+        {
+          kind: 'avatar',
+          owner: `avatars/${webhook.id}`,
+          field: 'avatar',
+          input,
+          previousHash: webhookAvatars.isShownByMessage(webhook.id, webhook.avatar_hash) ? null : webhook.avatar_hash,
+        },
+      ],
       ([uploaded]) => {
         const hash = uploaded === undefined ? webhook.avatar_hash : uploaded;
         save(hash);
+        webhookAvatars.forget(webhook.id);
         return hash;
       },
     );
@@ -214,52 +247,84 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
     return thread.id;
   };
 
-  const executeWebhookMessage = (
-    wh: { id: string; guild_id: string | null; channel_id: string; name: string; avatar_hash: string | null },
-    targetChannelId: string,
-    opts: { content?: string; embeds?: unknown[]; username?: string },
+  const requireWebhookMessage = (messageId: string, channelId: string, webhookId: string): MessageRow => {
+    const row = db.sqlite
+      .query('SELECT * FROM messages WHERE id = ? AND channel_id = ? AND webhook_id = ?')
+      .get(messageId, channelId, webhookId) as MessageRow | null;
+    if (!row) throw new NotFoundError({ message: 'Webhook message not found' });
+    return row;
+  };
+
+  const serializeMessage = (row: MessageRow) => messageService.serializeRows([row], '')[0]!;
+
+  const executeWebhookMessage = async (
+    wh: { id: string; guild_id: string | null; channel_id: string; name: string },
+    threadId: string | undefined,
+    opts: {
+      content?: string | null;
+      embeds?: unknown[];
+      username?: string | null;
+      avatar_url?: string | null;
+      attachments?: SendAttachmentInput[];
+      thread_name?: string;
+      applied_tags?: string[];
+    },
+    fromService = false,
   ) => {
-    const msgId = snowflakes.generateString();
-    const nowIso = new Date().toISOString();
+    const targetChannelId = resolveWebhookTargetChannel(wh.channel_id, threadId);
+    const { type } = db.sqlite.query('SELECT type FROM channels WHERE id = ?').get(wh.channel_id) as { type: number };
+    const refuse = (code: string, message: string) => new BadRequestError({ code, message });
+    if (THREAD_ONLY_CHANNEL_TYPES.has(type)) {
+      if (fromService && !threadId) {
+        throw refuse(APIErrorCodes.WEBHOOK_SERVICE_FORUM_UNSUPPORTED, 'This webhook needs the thread_id of a post');
+      }
+      if (threadId && opts.thread_name) {
+        throw refuse(APIErrorCodes.WEBHOOK_FORUM_TARGET_CONFLICT, 'Use either thread_id or thread_name');
+      }
+      if (!threadId && !opts.thread_name) {
+        throw refuse(APIErrorCodes.WEBHOOK_FORUM_TARGET_REQUIRED, 'Posting to this channel needs thread_id or thread_name');
+      }
+    } else if (opts.thread_name !== undefined || opts.applied_tags !== undefined) {
+      throw refuse(APIErrorCodes.WEBHOOK_THREAD_NAME_REQUIRES_FORUM, 'Only forum and media channels accept thread_name');
+    }
+
     const content = opts.content ?? '';
     const embeds = toRichEmbeds(opts.embeds ?? []);
-    if (!content.trim() && embeds.length === 0) {
-      throw new BadRequestError({ code: APIErrorCodes.INVALID_FORM_BODY, message: 'Message cannot be empty' });
+    const attachments = opts.attachments ?? [];
+    if (!content.trim() && embeds.length === 0 && attachments.length === 0) {
+      throw refuse(APIErrorCodes.CANNOT_SEND_EMPTY_MESSAGE, 'Message cannot be empty');
     }
     const username = opts.username?.trim() || wh.name;
-    db.writeTransaction(() => {
+    const avatar = opts.avatar_url ? await webhookAvatars.fetch(wh.id, opts.avatar_url) : null;
+
+    const save = (id: string, channelId: string) => {
       db.sqlite
         .query(
-          `INSERT INTO messages (id, channel_id, guild_id, author_id, webhook_id, webhook_username, content, embeds_json, created_at)
-           VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
+          `INSERT INTO messages (id, channel_id, guild_id, author_id, webhook_id, webhook_username, webhook_avatar_hash, content, embeds_json, created_at)
+           VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)`,
         )
-        .run(msgId, targetChannelId, wh.guild_id, wh.id, username, content, JSON.stringify(embeds), nowIso);
-      db.sqlite
-        .query('UPDATE channels SET last_message_id = ?, message_count = message_count + 1 WHERE id = ?')
-        .run(msgId, targetChannelId);
-    });
-
-    const payload = {
-      id: msgId,
-      channel_id: targetChannelId,
-      guild_id: wh.guild_id,
-      webhook_id: wh.id,
-      type: 0,
-      flags: 0,
-      tts: false,
-      pinned: false,
-      mention_everyone: false,
-      mentions: [],
-      mention_roles: [],
-      attachments: [],
-      reactions: [],
-      content,
-      embeds,
-      timestamp: nowIso,
-      edited_timestamp: null,
-      author: serializeWebhookAuthor(wh, username),
+        .run(id, channelId, wh.guild_id, wh.id, username, avatar, content, JSON.stringify(embeds), new Date().toISOString());
+      linkAttachments(db, attachments, { userId: null, uploadChannelId: targetChannelId, channelId, messageId: id });
+      assertEmbedFiles(db, id, embeds);
     };
-    bus?.emit('MESSAGE_CREATE', payload);
+
+    let messageId: string;
+    let channelId = targetChannelId;
+    if (opts.thread_name) {
+      const post = { name: opts.thread_name, applied_tags: opts.applied_tags };
+      messageId = channelId = guildService.createWebhookPost(wh.id, wh.channel_id, post, (id) => save(id, id));
+    } else {
+      messageId = snowflakes.generateString();
+      db.writeTransaction(() => {
+        save(messageId, channelId);
+        db.sqlite
+          .query('UPDATE channels SET last_message_id = ?, message_count = message_count + 1 WHERE id = ?')
+          .run(messageId, channelId);
+      });
+    }
+
+    const payload = serializeMessage(requireWebhookMessage(messageId, channelId, wh.id));
+    bus?.emit('MESSAGE_CREATE', { ...payload });
     return payload;
   };
 
@@ -419,87 +484,34 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
 
   app.post('/webhooks/:webhook_id/:token', async (ctx) => {
     const wh = requireWebhookByToken(ctx.req.param('webhook_id'), ctx.req.param('token'));
-    const targetChannelId = resolveWebhookTargetChannel(wh.channel_id, ctx.req.query('thread_id'));
-    const body = await parseBody(ctx.req.text(), ExecuteWebhookSchema);
-    const payload = executeWebhookMessage(wh, targetChannelId, body);
-    return ctx.json(payload);
+    const threadId = ctx.req.query('thread_id');
+    const targetChannelId = resolveWebhookTargetChannel(wh.channel_id, threadId);
+    const message = await withMessageBody(
+      ctx,
+      { attachmentService, userId: null, channelId: targetChannelId },
+      (payload, fileIds) => {
+        const parsed = ExecuteWebhookSchema.safeParse(payload);
+        if (!parsed.success) throw ValidationError.fromZodError(parsed.error);
+        // Only files from this very request; a token must not reach the uploads of others.
+        const attachments = parsed.data.attachments?.filter((item) => fileIds.has(item.upload_filename ?? ''));
+        return executeWebhookMessage(wh, threadId, { ...parsed.data, attachments });
+      },
+    );
+    return ctx.json(message);
   });
 
   app.get('/webhooks/:webhook_id/:token/messages/:message_id', (ctx) => {
     const wh = requireWebhookByToken(ctx.req.param('webhook_id'), ctx.req.param('token'));
     const targetChannelId = resolveWebhookTargetChannel(wh.channel_id, ctx.req.query('thread_id'));
     const msgId = ctx.req.param('message_id');
-    const msg = db.sqlite
-      .query(
-        `SELECT id, channel_id, guild_id, webhook_id, type, content, flags, tts, pinned,
-                mention_everyone, embeds_json, webhook_username, created_at, edited_timestamp
-         FROM messages
-         WHERE id = ? AND channel_id = ? AND webhook_id = ?`,
-      )
-      .get(msgId, targetChannelId, wh.id) as {
-      id: string;
-      channel_id: string;
-      guild_id: string | null;
-      webhook_id: string;
-      type: number;
-      content: string;
-      flags: number;
-      tts: number;
-      pinned: number;
-      mention_everyone: number;
-      embeds_json: string;
-      webhook_username: string | null;
-      created_at: string;
-      edited_timestamp: string | null;
-    } | null;
-    if (!msg) throw new NotFoundError({ message: 'Webhook message not found' });
-    return ctx.json({
-      id: msg.id,
-      channel_id: msg.channel_id,
-      guild_id: msg.guild_id,
-      webhook_id: msg.webhook_id,
-      type: msg.type,
-      flags: msg.flags,
-      tts: Boolean(msg.tts),
-      pinned: Boolean(msg.pinned),
-      mention_everyone: Boolean(msg.mention_everyone),
-      mentions: [],
-      mention_roles: [],
-      attachments: [],
-      reactions: [],
-      content: msg.content,
-      embeds: JSON.parse(msg.embeds_json || '[]'),
-      timestamp: msg.created_at,
-      edited_timestamp: msg.edited_timestamp,
-      author: serializeWebhookAuthor(wh, msg.webhook_username),
-    });
+    return ctx.json(serializeMessage(requireWebhookMessage(msgId, targetChannelId, wh.id)));
   });
 
   app.patch('/webhooks/:webhook_id/:token/messages/:message_id', async (ctx) => {
     const wh = requireWebhookByToken(ctx.req.param('webhook_id'), ctx.req.param('token'));
     const targetChannelId = resolveWebhookTargetChannel(wh.channel_id, ctx.req.query('thread_id'));
     const msgId = ctx.req.param('message_id');
-    const msg = db.sqlite
-      .query(
-        'SELECT id, channel_id, guild_id, webhook_id, type, content, flags, tts, pinned, mention_everyone, embeds_json, webhook_username, created_at FROM messages WHERE id = ? AND channel_id = ? AND webhook_id = ?',
-      )
-      .get(msgId, targetChannelId, wh.id) as {
-      id: string;
-      channel_id: string;
-      guild_id: string | null;
-      webhook_id: string;
-      type: number;
-      content: string;
-      flags: number;
-      tts: number;
-      pinned: number;
-      mention_everyone: number;
-      embeds_json: string;
-      webhook_username: string | null;
-      created_at: string;
-    } | null;
-    if (!msg) throw new NotFoundError({ message: 'Webhook message not found' });
-
+    const msg = requireWebhookMessage(msgId, targetChannelId, wh.id);
     const body = await parseBody(
       ctx.req.text(),
       z.object({
@@ -509,51 +521,38 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
       true,
     );
     const nextContent = body.content !== undefined ? (body.content ?? '') : msg.content;
+    const files = db.sqlite.query('SELECT id, filename FROM attachments WHERE message_id = ?').all(msgId) as Array<{
+      id: string;
+      filename: string;
+    }>;
     const nextEmbeds =
       body.embeds !== undefined
-        ? toRichEmbeds(body.embeds)
+        ? restoreEmbedFiles(toRichEmbeds(body.embeds), files)
         : body.content !== undefined
           ? keepRichEmbeds(msg.embeds_json)
           : (JSON.parse(msg.embeds_json || '[]') as unknown[]);
+    if (body.embeds) assertEmbedFiles(db, msgId, nextEmbeds as ReturnType<typeof toRichEmbeds>);
     const nowIso = new Date().toISOString();
     db.sqlite
       .query('UPDATE messages SET content = ?, embeds_json = ?, edited_timestamp = ? WHERE id = ?')
       .run(nextContent, JSON.stringify(nextEmbeds), nowIso, msgId);
 
-    const payload = {
-      id: msg.id,
-      channel_id: msg.channel_id,
-      guild_id: msg.guild_id,
-      webhook_id: msg.webhook_id,
-      type: msg.type,
-      flags: msg.flags,
-      tts: Boolean(msg.tts),
-      pinned: Boolean(msg.pinned),
-      mention_everyone: Boolean(msg.mention_everyone),
-      mentions: [],
-      mention_roles: [],
-      attachments: [],
-      reactions: [],
-      content: nextContent,
-      embeds: nextEmbeds,
-      timestamp: msg.created_at,
-      edited_timestamp: nowIso,
-      author: serializeWebhookAuthor(wh, msg.webhook_username),
-    };
-    bus?.emit('MESSAGE_UPDATE', payload);
+    const payload = serializeMessage(requireWebhookMessage(msgId, targetChannelId, wh.id));
+    bus?.emit('MESSAGE_UPDATE', { ...payload });
     messageService.updatePreviews(msg.channel_id, msg.id);
     return ctx.json(payload);
   });
 
-  app.delete('/webhooks/:webhook_id/:token/messages/:message_id', (ctx) => {
+  app.delete('/webhooks/:webhook_id/:token/messages/:message_id', async (ctx) => {
     const wh = requireWebhookByToken(ctx.req.param('webhook_id'), ctx.req.param('token'));
     const targetChannelId = resolveWebhookTargetChannel(wh.channel_id, ctx.req.query('thread_id'));
     const msgId = ctx.req.param('message_id');
-    const deleted = db.writeTransaction(() => {
-      const res = db.sqlite
-        .query('DELETE FROM messages WHERE id = ? AND channel_id = ? AND webhook_id = ?')
-        .run(msgId, targetChannelId, wh.id);
-      if (res.changes === 0) return false;
+    const { id } = requireWebhookMessage(msgId, targetChannelId, wh.id);
+    const files = db.sqlite.query('SELECT storage_key FROM attachments WHERE message_id = ?').all(id) as Array<{
+      storage_key: string;
+    }>;
+    db.writeTransaction(() => {
+      db.sqlite.query('DELETE FROM messages WHERE id = ?').run(id);
       db.sqlite
         .query(
           `UPDATE channels
@@ -562,16 +561,14 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
            WHERE id = ?`,
         )
         .run(targetChannelId);
-      return true;
     });
-    if (!deleted) throw new NotFoundError({ message: 'Webhook message not found' });
+    if (files.length > 0) await attachmentService.deleteAttachmentFiles(files.map((file) => file.storage_key));
     bus?.emit('MESSAGE_DELETE', { id: msgId, channel_id: targetChannelId, guild_id: wh.guild_id });
     return ctx.body(null, 204);
   });
 
   app.post('/webhooks/:webhook_id/:token/github', async (ctx) => {
     const wh = requireWebhookByToken(ctx.req.param('webhook_id'), ctx.req.param('token'));
-    const targetChannelId = resolveWebhookTargetChannel(wh.channel_id, ctx.req.query('thread_id'));
     const body = await parseBody(ctx.req.text(), z.record(z.unknown()), true);
     const eventName = ctx.req.header('x-github-event') ?? 'event';
     const repoName =
@@ -580,16 +577,16 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
         : undefined;
     const action = typeof body.action === 'string' ? body.action : undefined;
     const title = `GitHub${repoName ? ` (${repoName})` : ''}: ${eventName}${action ? ` [${action}]` : ''}`;
-    executeWebhookMessage(wh, targetChannelId, {
+    const post = {
       content: '',
       embeds: [{ title, description: `Received GitHub ${eventName} event.` }],
-    });
+    };
+    await executeWebhookMessage(wh, ctx.req.query('thread_id'), post, true);
     return ctx.body(null, 204);
   });
 
   app.post('/webhooks/:webhook_id/:token/slack', async (ctx) => {
     const wh = requireWebhookByToken(ctx.req.param('webhook_id'), ctx.req.param('token'));
-    const targetChannelId = resolveWebhookTargetChannel(wh.channel_id, ctx.req.query('thread_id'));
     const body = await parseBody(
       ctx.req.text(),
       z.object({
@@ -605,17 +602,18 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
       description: typeof att.text === 'string' ? att.text : typeof att.fallback === 'string' ? att.fallback : undefined,
       url: typeof att.title_link === 'string' ? att.title_link : undefined,
     }));
-    executeWebhookMessage(wh, targetChannelId, {
+    const post = {
       content: body.text ?? '',
       username: body.username,
+      avatar_url: body.icon_url,
       embeds,
-    });
+    };
+    await executeWebhookMessage(wh, ctx.req.query('thread_id'), post, true);
     return ctx.text('ok', 200);
   });
 
   app.post('/webhooks/:webhook_id/:token/instatus', async (ctx) => {
     const wh = requireWebhookByToken(ctx.req.param('webhook_id'), ctx.req.param('token'));
-    const targetChannelId = resolveWebhookTargetChannel(wh.channel_id, ctx.req.query('thread_id'));
     const body = await parseBody(ctx.req.text(), z.record(z.unknown()), true);
     const incident = typeof body.incident === 'object' && body.incident !== null ? (body.incident as Record<string, unknown>) : undefined;
     const maintenance =
@@ -628,23 +626,24 @@ export function GuildExtensionsController(app: Hono<AppEnv>, deps: GuildExtensio
       (typeof incident?.status === 'string' ? `Status: ${incident.status}` : undefined) ??
       (typeof maintenance?.status === 'string' ? `Status: ${maintenance.status}` : undefined) ??
       'Status page update received.';
-    executeWebhookMessage(wh, targetChannelId, {
+    const post = {
       content: '',
       embeds: [{ title, description }],
-    });
+    };
+    await executeWebhookMessage(wh, ctx.req.query('thread_id'), post, true);
     return ctx.body(null, 204);
   });
 
   app.post('/webhooks/:webhook_id/:token/libredesk', async (ctx) => {
     const wh = requireWebhookByToken(ctx.req.param('webhook_id'), ctx.req.param('token'));
-    const targetChannelId = resolveWebhookTargetChannel(wh.channel_id, ctx.req.query('thread_id'));
     const body = await parseBody(ctx.req.text(), z.record(z.unknown()), true);
     const eventName = typeof body.event === 'string' ? body.event : 'event';
     const title = `LibreDesk: ${eventName}`;
-    executeWebhookMessage(wh, targetChannelId, {
+    const post = {
       content: '',
       embeds: [{ title, description: `LibreDesk webhook ${eventName}` }],
-    });
+    };
+    await executeWebhookMessage(wh, ctx.req.query('thread_id'), post, true);
     return ctx.body(null, 204);
   });
 

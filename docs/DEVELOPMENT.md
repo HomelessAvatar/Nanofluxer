@@ -56,7 +56,7 @@ When adding an endpoint or debugging a client error (Web, Desktop, or Android):
 ## Adding Database Migrations
 
 1. Add a new sequentially numbered SQL file under `src/db/migrations/` (next available: `0009_<name>.sql`).
-2. Never make breaking edits to already-released migration files (`0001`..`0008`).
+2. Never make breaking edits to already-released migration files (`0001`..`0009`).
 3. Verify that both fresh `:memory:` databases and upgrades from previous schemas pass `bun test tests/db/Database.test.ts`.
 
 ## Release Checklist

@@ -92,6 +92,15 @@ const EditMessageSchema = z.object({
   embeds: z.array(z.unknown()).max(10).optional(),
   allowed_mentions: AllowedMentionsSchema.nullish(),
   flags: z.number().int().min(0).optional(),
+  attachments: z
+    .array(
+      MessageAttachmentInputSchema.extend({
+        // Kept as text because a number cannot hold the ID of an existing attachment.
+        id: z.union([z.number().int().nonnegative().transform(String), SnowflakeSchema]).optional(),
+      }),
+    )
+    .max(10)
+    .optional(),
 });
 
 const ListMessagesQuerySchema = z.object({
@@ -303,8 +312,16 @@ export function MessageController(app: Hono<AppEnv>, deps: MessageControllerDeps
     const user = ctx.get('user')!;
     const channelId = requireSnowflakeParam(ctx.req.param('channel_id'), 'channel_id');
     const messageId = requireSnowflakeParam(ctx.req.param('message_id'), 'message_id');
-    const body = await parseJson(ctx, EditMessageSchema);
-    return ctx.json(messageService.editMessage(user.id, channelId, messageId, body));
+    const message = await withMessageBody(
+      ctx,
+      { attachmentService, userId: user.id, channelId, editing: true },
+      (payload) => {
+        const parsed = EditMessageSchema.safeParse(payload);
+        if (!parsed.success) throw ValidationError.fromZodError(parsed.error);
+        return messageService.editMessage(user.id, channelId, messageId, parsed.data);
+      },
+    );
+    return ctx.json(message);
   });
 
   app.delete('/channels/:channel_id/messages/ack', requireAuth, (ctx) => {

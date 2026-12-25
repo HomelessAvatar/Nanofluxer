@@ -51,6 +51,13 @@ export interface ImageChange {
   previousHash: string | null;
 }
 
+export interface GuildImages {
+  /** Files that only this guild uses. */
+  keys: string[];
+  emojis: string[];
+  stickers: string[];
+}
+
 export interface StoredAsset {
   bytes: Uint8Array;
   contentType: string;
@@ -211,6 +218,48 @@ export class AssetService {
 
   async removeOwned(owner: string, hash: string | null): Promise<void> {
     if (isStoredHash(hash)) await this.remove(`${owner}/${stripAnimationPrefix(hash)}`);
+  }
+
+  /** Lists the images of a guild. Read this before deleting the guild and pass it to `removeGuildImages` afterwards. */
+  listGuildImages(guildId: string): GuildImages {
+    const rows = this.db.sqlite
+      .query(
+        `SELECT 'icons/' || id AS owner, icon_hash AS hash FROM guilds WHERE id = ?1
+         UNION ALL SELECT 'banners/' || id, banner_hash FROM guilds WHERE id = ?1
+         UNION ALL SELECT 'splashes/' || id, splash_hash FROM guilds WHERE id = ?1
+         UNION ALL SELECT 'embed-splashes/' || id, embed_splash_hash FROM guilds WHERE id = ?1
+         UNION ALL SELECT 'role-icons/' || id, icon_hash FROM roles WHERE guild_id = ?1
+         UNION ALL SELECT 'avatars/' || id, avatar_hash FROM webhooks WHERE guild_id = ?1
+         UNION SELECT 'avatars/' || webhook_id, webhook_avatar_hash FROM messages WHERE guild_id = ?1 AND webhook_avatar_hash IS NOT NULL
+         UNION ALL SELECT 'guilds/' || guild_id || '/users/' || user_id || '/avatars', avatar_hash FROM guild_members WHERE guild_id = ?1
+         UNION ALL SELECT 'guilds/' || guild_id || '/users/' || user_id || '/banners', banner_hash FROM guild_members WHERE guild_id = ?1`,
+      )
+      .all(guildId) as Array<{ owner: string; hash: string | null }>;
+    const ids = (table: 'guild_emojis' | 'guild_stickers') =>
+      (this.db.sqlite.query(`SELECT id FROM ${table} WHERE guild_id = ?`).all(guildId) as Array<{ id: string }>).map((row) => row.id);
+    return {
+      keys: rows.flatMap(({ owner, hash }) => (isStoredHash(hash) ? [`${owner}/${stripAnimationPrefix(hash)}`] : [])),
+      emojis: ids('guild_emojis'),
+      stickers: ids('guild_stickers'),
+    };
+  }
+
+  /** Deletes the images of a deleted guild, except emojis and stickers that messages elsewhere still show. */
+  async removeGuildImages({ keys, emojis, stickers }: GuildImages): Promise<void> {
+    const used = new Set<string>();
+    if (emojis.length + stickers.length > 0) {
+      const messages = this.db.sqlite
+        .query("SELECT content, stickers_json FROM messages WHERE content LIKE '%<%:%:%>%' OR stickers_json IS NOT NULL")
+        .iterate() as Iterable<{ content: string; stickers_json: string | null }>;
+      for (const { content, stickers_json } of messages) {
+        for (const match of content.matchAll(/<a?:\w+:(\d+)>/g)) used.add(match[1]!);
+        for (const match of (stickers_json ?? '').matchAll(/"id":"(\d+)"/g)) used.add(match[1]!);
+      }
+      const reactions = this.db.sqlite.query('SELECT DISTINCT emoji_id FROM reactions WHERE emoji_id IS NOT NULL').all();
+      for (const { emoji_id } of reactions as Array<{ emoji_id: string }>) used.add(emoji_id);
+    }
+    const unused = (folder: string, ids: string[]) => ids.filter((id) => !used.has(id)).map((id) => `${folder}/${id}`);
+    for (const key of [...keys, ...unused('emojis', emojis), ...unused('stickers', stickers)]) await this.remove(key);
   }
 
   /** Copies the image of an emoji or sticker. */

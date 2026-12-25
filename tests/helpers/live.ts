@@ -9,14 +9,16 @@ import { openDatabase } from '../../src/db/Database';
 import { createEmailDriver } from '../../src/email/EmailDriver';
 import { GatewayServer, type GatewaySocketData } from '../../src/gateway/GatewayServer';
 import { AttachmentService } from '../../src/media/AttachmentService';
+import { createOutboundServices } from '../../src/media/Outbound';
+import type { SafeFetch } from '../../src/core/SafeFetch';
 import { EphemeralStore } from '../../src/runtime/EphemeralStore';
 import { EventBus } from '../../src/runtime/EventBus';
 import { LocalStorageDriver } from '../../src/storage/LocalStorageDriver';
 
 export const PASSWORD = 'Password123!';
 
-/** HTTP app and gateway on one in-memory database. */
-export function createLiveApp() {
+/** HTTP app and gateway on one in-memory database. Other sites are only contacted when `fetch` is given. */
+export function createLiveApp(options: { fetch?: SafeFetch } = {}) {
   const db = openDatabase(':memory:');
   const snowflakes = new SnowflakeGenerator({ workerId: 1 });
   const store = new EphemeralStore({ cleanupIntervalMs: 0 });
@@ -29,7 +31,8 @@ export function createLiveApp() {
     snowflakes,
     storage: new LocalStorageDriver(config.media.dataDir),
   });
-  const app = createHttpApp({ config, db, snowflakes, store, bus, authService, attachmentService: attachments });
+  const outbound = options.fetch && createOutboundServices(config, db, { fetch: options.fetch });
+  const app = createHttpApp({ config, db, snowflakes, store, bus, authService, attachmentService: attachments, outbound });
   const gateway = new GatewayServer({ db, authService, store, bus, heartbeatIntervalMs: 30_000, identifyTimeoutMs: 30_000 });
   const server = Bun.serve<GatewaySocketData>({
     port: 0,

@@ -18,11 +18,11 @@ const picture = async () => new Uint8Array(await new Bun.Image(pixel).resize(40,
 const countAttachments = () =>
   (live.db.sqlite.query('SELECT COUNT(*) AS n FROM attachments').get() as { n: number }).n;
 
-async function postForm(token: string, path: string, payload: unknown, files: Record<string, File>) {
+async function postForm(token: string, path: string, payload: unknown, files: Record<string, File>, method = 'POST') {
   const form = new FormData();
   form.set('payload_json', typeof payload === 'string' ? payload : JSON.stringify(payload));
   for (const [name, file] of Object.entries(files)) form.set(name, file);
-  const response = await live.app.request(`/v1${path}`, { method: 'POST', headers: { Authorization: token }, body: form });
+  const response = await live.app.request(`/v1${path}`, { method, headers: token ? { Authorization: token } : {}, body: form });
   return { status: response.status, json: (await response.json()) as any };
 }
 
@@ -276,6 +276,85 @@ test('files from older versions are measured afterwards', async () => {
   ]);
 });
 
+describe('Files of edited and webhook messages', () => {
+  const file = (name: string) => new File([`text of ${name}`], name, { type: 'text/plain' });
+  const names = (message: any) => message.attachments.map((attachment: any) => attachment.filename);
+  const pathOf = (attachmentId: string) => {
+    const row = live.db.sqlite.query('SELECT storage_key FROM attachments WHERE id = ?').get(attachmentId) as any;
+    return `${live.config.media.dataDir}/${row.storage_key}`;
+  };
+
+  test('an edit keeps, describes, removes and adds files', async () => {
+    const path = `/channels/${textChannelOf(guild)}/messages`;
+    const sent = (await postForm(owner.token, path, { content: 'x' }, { 'files[0]': file('a.txt'), 'files[1]': file('b.txt') })).json;
+    const [a, b] = sent.attachments;
+    const removedFile = pathOf(b.id);
+    const edit = (payload: unknown, files: Record<string, File> = {}, token = owner.token) =>
+      postForm(token, `${path}/${sent.id}`, payload, files, 'PATCH');
+
+    expect(names((await edit({ content: 'y' })).json)).toEqual(['a.txt', 'b.txt']);
+    const added = await edit({ attachments: [{ id: a.id, description: 'First' }, { id: 0, filename: 'c.txt' }] }, { 'files[0]': file('c.txt') });
+    expect(added).toMatchObject({ status: 200, json: { content: 'y', attachments: [{ id: a.id, description: 'First' }, { filename: 'c.txt' }] } });
+    await Bun.sleep(20);
+    expect(existsSync(removedFile)).toBe(false);
+    expect(existsSync(pathOf(a.id))).toBe(true);
+
+    const viaJson = await live.call(owner.token, 'PATCH', `${path}/${sent.id}`, { attachments: [{ id: added.json.attachments[1].id }] });
+    expect(names(viaJson.json)).toEqual(['c.txt']);
+    expect((await live.call(owner.token, 'PATCH', `${path}/${sent.id}`, { content: '', attachments: [] })).status).toBe(400);
+    expect((await edit({ attachments: [{ id: 5, filename: 'missing.txt' }] })).status).toBe(400);
+    expect(names((await live.call(owner.token, 'GET', `${path}/${sent.id}`)).json)).toEqual(['c.txt']);
+  });
+
+  test('others cannot add files to a message, and what they sent is deleted', async () => {
+    const other = await live.register('other');
+    const channel = textChannelOf(guild);
+    await live.join(owner.token, channel, other.token);
+    const sent = (await live.call(owner.token, 'POST', `/channels/${channel}/messages`, { content: 'mine' })).json;
+    const edit = await postForm(other.token, `/channels/${channel}/messages/${sent.id}`, {}, { 'files[0]': file('a.txt') }, 'PATCH');
+    expect(edit.status).toBe(403);
+    expect(countAttachments()).toBe(0);
+  });
+
+  test('a webhook sends files and deletes them with its message', async () => {
+    const channel = textChannelOf(guild);
+    const hook = (await live.call(owner.token, 'POST', `/channels/${channel}/webhooks`, { name: 'Reports' })).json;
+    const path = `/webhooks/${hook.id}/${hook.token}`;
+    const sent = await postForm('', path, { username: 'Nightly' }, { 'files[0]': file('report.txt') });
+    expect(sent).toMatchObject({
+      status: 200,
+      json: { webhook_id: hook.id, content: '', author: { username: 'Nightly' }, attachments: [{ filename: 'report.txt' }] },
+    });
+    const url = new URL(sent.json.attachments[0].url);
+    const served = await live.app.request(url.pathname + url.search, { headers: { Authorization: owner.token } });
+    expect(await served.text()).toBe('text of report.txt');
+
+    const edited = await live.call('', 'PATCH', `${path}/messages/${sent.json.id}`, { content: 'Done' });
+    expect(names(edited.json)).toEqual(['report.txt']);
+    const stored = pathOf(sent.json.attachments[0].id);
+    expect((await live.call('', 'DELETE', `${path}/messages/${sent.json.id}`)).status).toBe(204);
+    expect(existsSync(stored)).toBe(false);
+
+    const wrongToken = await postForm('', `/webhooks/${hook.id}/wrong`, {}, { 'files[0]': file('a.txt') });
+    expect(wrongToken.status).toBe(404);
+    expect(countAttachments()).toBe(0);
+  });
+
+  test('a webhook cannot take over the upload of a member', async () => {
+    const channel = textChannelOf(guild);
+    const hook = (await live.call(owner.token, 'POST', `/channels/${channel}/webhooks`, { name: 'Thief' })).json;
+    const id = await live.attachments.storeFile({
+      userId: owner.user_id,
+      channelId: channel,
+      filename: 'private.txt',
+      contentType: 'text/plain',
+      stream: file('private.txt').stream(),
+    });
+    const sent = await live.call('', 'POST', `/webhooks/${hook.id}/${hook.token}`, { content: 'x', attachments: [{ id: 0, upload_filename: id }] });
+    expect(sent.json.attachments).toEqual([]);
+  });
+});
+
 describe.skipIf(!Bun.which('ffmpeg'))('Still images of videos', () => {
   const record = async (...options: string[]) => {
     const source = ['-f', 'lavfi', '-i', 'testsrc=s=1600x900:d=0.4:r=5'];
@@ -329,4 +408,61 @@ test('opening a guild answers with GUILD_SYNC', async () => {
   const synced = await client.dispatch('GUILD_SYNC');
   expect(synced.id).toBe(guild.id);
   expect(synced.channels.map((channel: any) => channel.id)).toContain(media.id);
+});
+
+describe('Embeds that show a file of their own message', () => {
+  const embeds = [{ title: 'Chart', image: { url: 'attachment://chart.png' } }];
+  const chart = async () => new File([await picture()], 'chart.png', { type: 'image/png' });
+
+  test('messages, edits and posts show the file inside the embed only', async () => {
+    const channel = textChannelOf(guild);
+    const sent = await postForm(owner.token, `/channels/${channel}/messages`, { embeds }, { 'files[0]': await chart() });
+    expect(sent.status).toBe(200);
+    expect(sent.json.attachments).toEqual([]);
+    const { image } = sent.json.embeds[0];
+    expect(image).toMatchObject({ content_type: 'image/png', width: 40, height: 30 });
+    expect(image.proxy_url).toBe(image.url);
+    const { pathname, search } = new URL(image.url);
+    const served = await live.app.request(pathname + search, { headers: { Authorization: owner.token } });
+    expect(new Uint8Array(await served.arrayBuffer())).toEqual(await picture());
+
+    // Clients list only the attachments they know, and send embeds back as they received them.
+    const path = `/channels/${channel}/messages/${sent.json.id}`;
+    const edited = await live.call(owner.token, 'PATCH', path, {
+      content: 'Q1',
+      attachments: [],
+      embeds: [{ ...sent.json.embeds[0], title: 'Q1' }],
+    });
+    expect(edited.json).toMatchObject({ content: 'Q1', attachments: [], embeds: [{ title: 'Q1', image: { url: image.url } }] });
+    expect(countAttachments()).toBe(1);
+
+    const cleared = await live.call(owner.token, 'PATCH', path, { attachments: [], embeds: [] });
+    expect(cleared.json.embeds).toEqual([]);
+    expect(countAttachments()).toBe(0);
+
+    const post = await postForm(
+      owner.token,
+      `/channels/${media.id}/threads`,
+      { name: 'Post', message: { embeds } },
+      { 'files[0]': await chart() },
+    );
+    expect(post.json.message.embeds[0].image.url).toContain(`/${post.json.id}/`);
+  });
+
+  test('a missing or unsuitable file is refused and nothing is kept', async () => {
+    const channel = textChannelOf(guild);
+    const missing = await live.call(owner.token, 'POST', `/channels/${channel}/messages`, { embeds });
+    expect(missing.status).toBe(400);
+    expect(JSON.stringify(missing.json)).toContain('embeds[0].image.url');
+    const text = new File(['x'], 'a.txt', { type: 'text/plain' });
+    const wrong = await postForm(
+      owner.token,
+      `/channels/${channel}/messages`,
+      { embeds: [{ thumbnail: { url: 'attachment://a.txt' } }] },
+      { 'files[0]': text },
+    );
+    expect(wrong.status).toBe(400);
+    expect(countAttachments()).toBe(0);
+    expect((await live.call(owner.token, 'GET', `/channels/${channel}/messages`)).json).toEqual([]);
+  });
 });

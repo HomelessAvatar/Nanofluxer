@@ -109,7 +109,7 @@ function serializeSearchChannel(db: AppDatabase, row: ChannelRow, currentUserId:
       type: row.type,
       guild_id: row.guild_id,
       parent_id: row.parent_id,
-      owner_id: row.owner_id,
+      owner_id: row.owner_id ?? row.webhook_owner_id,
       name: row.name,
       last_message_id: row.last_message_id,
       last_pin_timestamp: row.last_pin_timestamp ? toIsoTimestamp(row.last_pin_timestamp) : null,

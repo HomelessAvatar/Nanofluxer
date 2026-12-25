@@ -33,6 +33,10 @@ const SaveMessageSchema = z.object({
   message_id: z.string().min(1),
 });
 
+const MentionsReadSchema = z.object({
+  message_ids: z.array(z.string().regex(/^\d+$/)).max(1000),
+});
+
 const SetPasswordSchema = z.object({
   password: z.string().min(1).max(256).optional(),
   new_password: z.string().min(8).max(256),
@@ -222,11 +226,14 @@ export function SocialController(app: Hono<AppEnv>, deps: SocialControllerDeps):
     );
   });
 
-  app.delete('/users/@me/mentions/:message_id', requireAuth, (_ctx) => {
-    return _ctx.body(null, 204);
+  app.delete('/users/@me/mentions/:message_id', requireAuth, (ctx) => {
+    socialService.hideMentions(ctx.get('user')!.id, [ctx.req.param('message_id')]);
+    return ctx.body(null, 204);
   });
 
-  app.post('/users/@me/mentions/read', requireAuth, (ctx) => {
+  app.post('/users/@me/mentions/read', requireAuth, async (ctx) => {
+    const { message_ids } = await parseJson(ctx.req.text(), MentionsReadSchema);
+    socialService.hideMentions(ctx.get('user')!.id, message_ids);
     return ctx.body(null, 204);
   });
 

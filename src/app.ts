@@ -165,6 +165,7 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
       bus: deps.bus,
       auditLogService,
       attachmentService,
+      assetService,
       store: deps.store,
     });
   const outbound = deps.outbound ?? createOutboundServices(deps.config, deps.db);
@@ -308,6 +309,8 @@ export function createHttpApp(deps: HttpAppDeps): Hono<AppEnv> {
     announcementService,
     mfaService,
     assetService,
+    attachmentService,
+    externalMedia: deps.outbound?.linkPreviews && deps.outbound.externalMedia,
   });
   const botService = new BotService({
     db: deps.db,

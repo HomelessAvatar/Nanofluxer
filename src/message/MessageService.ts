@@ -4,11 +4,12 @@ import { getEmojiRow, getStickerRow, sanitizeCustomEmojis } from '../guild/Expre
 import { assertCanDirectMessage } from '../social/DirectMessagePolicy';
 import { type Embed, extractPreviewUrls, type LinkPreviewService } from '../media/LinkPreviewService';
 import type { UserPartialResponse } from '../auth/AuthService';
-import type {
-  AttachmentRow,
-  AttachmentService,
-  FormattedAttachmentUrl,
-  SerializedAttachment,
+import {
+  type AttachmentRow,
+  type AttachmentService,
+  type FormattedAttachmentUrl,
+  sanitizeFilename,
+  type SerializedAttachment,
 } from '../media/AttachmentService';
 import {
   APIErrorCodes,
@@ -30,6 +31,7 @@ import {
   NotFoundError,
   RateLimitError,
   ApiError,
+  ValidationError,
 } from '../core/Errors';
 import { compareSnowflakes, type SnowflakeGenerator } from '../core/Snowflake';
 import type { AppDatabase } from '../db/Database';
@@ -65,6 +67,7 @@ export interface ChannelRow {
   guild_id: string | null;
   parent_id: string | null;
   owner_id: string | null;
+  webhook_owner_id: string | null;
   name: string | null;
   topic: string | null;
   position: number;
@@ -88,6 +91,7 @@ export interface MessageRow {
   author_id: string | null;
   webhook_id: string | null;
   webhook_username: string | null;
+  webhook_avatar_hash: string | null;
   type: number;
   content: string;
   flags: number;
@@ -230,6 +234,8 @@ export interface EditMessageInput {
   embeds?: unknown[];
   allowed_mentions?: AllowedMentionsInput | null;
   flags?: number;
+  /** All attachments the message should have: existing ones by ID or position, new ones by `upload_filename`. */
+  attachments?: Array<Omit<SendAttachmentInput, 'id'> & { id?: string }>;
 }
 
 export interface ListMessagesQuery {
@@ -476,7 +482,7 @@ const CLIENT_ATTACHMENT_FLAGS = (1 << 3) | (1 << 4);
 export function linkAttachments(
   db: AppDatabase,
   attachments: SendAttachmentInput[],
-  target: { userId: string; uploadChannelId: string; channelId: string; messageId: string },
+  target: { userId: string | null; uploadChannelId: string; channelId: string; messageId: string },
 ): void {
   const seenIds = new Set<string>();
   for (const item of attachments) {
@@ -492,7 +498,7 @@ export function linkAttachments(
     const row = db.sqlite
       .query(
         `SELECT flags, description FROM attachments
-         WHERE id = ? AND channel_id = ? AND uploader_id = ? AND message_id IS NULL
+         WHERE id = ? AND channel_id = ? AND uploader_id IS ? AND message_id IS NULL
            AND status IN ('uploaded', 'completed')`,
       )
       .get(id, target.uploadChannelId, target.userId) as { flags: number; description: string | null } | null;
@@ -660,7 +666,10 @@ export function serializeMessageRows(
   const webhookAuthor = (row: MessageRow): UserPartialResponse | null => {
     if (!row.webhook_id) return null;
     const webhook = webhookMap.get(row.webhook_id) ?? { id: row.webhook_id, name: 'Deleted Webhook', avatar_hash: null };
-    return serializeWebhookAuthor(webhook, row.webhook_username);
+    return serializeWebhookAuthor(
+      { ...webhook, avatar_hash: row.webhook_avatar_hash ?? webhook.avatar_hash },
+      row.webhook_username,
+    );
   };
 
   const toBase = (row: MessageRow): Omit<SerializedMessage, 'referenced_message'> => {
@@ -738,8 +747,7 @@ export function serializeMessageRows(
       mention_everyone: Boolean(row.mention_everyone),
       mentions: mentionUsers,
       mention_roles: safeJsonParse<string[]>(row.mention_roles_json, []),
-      embeds: safeJsonParse<unknown[]>(row.embeds_json, []),
-      attachments: attachmentsMap.get(row.id) ?? [],
+      ...showEmbedFiles(safeJsonParse<Embed[]>(row.embeds_json, []), attachmentsMap.get(row.id) ?? []),
       reactions: reactionsMap.get(row.id) ?? [],
       ...(row.stickers_json ? { stickers: safeJsonParse<MessageSticker[]>(row.stickers_json, []) } : {}),
       ...(serializedPoll ? { poll: serializedPoll } : {}),
@@ -1006,6 +1014,89 @@ export function toRichEmbeds(embeds: unknown[]): Embed[] {
     // Proxy addresses are ours to fill in.
     const text = JSON.stringify(embed, (key, value) => (key === 'proxy_url' || key === 'proxy_icon_url' ? undefined : value));
     return { ...(JSON.parse(text) as Embed), type: 'rich' };
+  });
+}
+
+const EMBED_FILE_SLOTS = ['image', 'thumbnail'] as const;
+const EMBED_FILE_PREFIX = 'attachment://';
+
+/** Name of the message's own file that an embed shows in `slot`. */
+function embedFileOf(embed: Embed, slot: (typeof EMBED_FILE_SLOTS)[number]): string | null {
+  const url: unknown = embed[slot]?.url;
+  return typeof url === 'string' && url.startsWith(EMBED_FILE_PREFIX)
+    ? sanitizeFilename(url.slice(EMBED_FILE_PREFIX.length))
+    : null;
+}
+
+export function embedFilesOf(embeds: Embed[]): Set<string> {
+  return new Set(embeds.flatMap((embed) => EMBED_FILE_SLOTS.flatMap((slot) => embedFileOf(embed, slot) ?? [])));
+}
+
+/** Refuses embeds that show a file their message does not have. Call it after linking the files of the message. */
+export function assertEmbedFiles(db: AppDatabase, messageId: string, embeds: Embed[]): void {
+  if (embedFilesOf(embeds).size === 0) return;
+  const files = db.sqlite.query('SELECT filename, content_type FROM attachments WHERE message_id = ?').all(messageId) as Array<{
+    filename: string;
+    content_type: string | null;
+  }>;
+  for (const [index, embed] of embeds.entries()) {
+    for (const slot of EMBED_FILE_SLOTS) {
+      const name = embedFileOf(embed, slot);
+      if (name === null) continue;
+      const field = `embeds[${index}].${slot}.url`;
+      const file = files.findLast(({ filename }) => filename === name);
+      if (!file) throw ValidationError.fromPath(field, 'referenced_attachment_not_found', `The message has no file named ${name}`);
+      if (!/^(image|video)\//.test(file.content_type ?? '')) {
+        throw ValidationError.fromPath(field, 'attachment_must_be_image', `${name} is not a picture or video`);
+      }
+    }
+  }
+}
+
+/** Embeds keep the name of a file, since its address can expire. Files shown by an embed are not listed twice. */
+function showEmbedFiles(
+  embeds: Embed[],
+  attachments: SerializedAttachment[],
+): { embeds: Embed[]; attachments: SerializedAttachment[] } {
+  const shown = embedFilesOf(embeds);
+  if (shown.size === 0) return { embeds, attachments };
+  return {
+    embeds: embeds.map((embed) => {
+      const next = { ...embed };
+      for (const slot of EMBED_FILE_SLOTS) {
+        const name = embedFileOf(embed, slot);
+        if (name === null) continue;
+        const file = attachments.findLast(({ filename }) => filename === name);
+        if (!file) {
+          delete next[slot];
+          continue;
+        }
+        const description = embed[slot]?.description ?? file.description;
+        next[slot] = {
+          url: file.url,
+          proxy_url: file.proxy_url,
+          ...(file.content_type ? { content_type: file.content_type } : {}),
+          ...(file.width && file.height ? { width: file.width, height: file.height } : {}),
+          ...(description ? { description } : {}),
+          flags: file.flags,
+        };
+      }
+      return next;
+    }),
+    attachments: attachments.filter(({ filename }) => !shown.has(filename)),
+  };
+}
+
+/** Clients that edit a message send its embeds back with the addresses they received; these become file names again. */
+export function restoreEmbedFiles(embeds: Embed[], files: Array<{ id: string; filename: string }>): Embed[] {
+  return embeds.map((embed) => {
+    const next = { ...embed };
+    for (const slot of EMBED_FILE_SLOTS) {
+      const media = embed[slot];
+      const file = typeof media?.url === 'string' && files.find(({ id }) => media.url.includes(`/${id}/`));
+      if (media && file) next[slot] = { ...media, url: `${EMBED_FILE_PREFIX}${file.filename}` };
+    }
+    return next;
   });
 }
 
@@ -1352,6 +1443,7 @@ export class MessageService {
       }
 
       linkAttachments(this.db, attachmentInputs, { userId, uploadChannelId: channelId, channelId, messageId });
+      assertEmbedFiles(this.db, messageId, embeds);
 
       if (!access.isGuild) {
         this.db.sqlite.query('UPDATE dm_recipients SET closed = 0 WHERE channel_id = ?').run(channelId);
@@ -1522,12 +1614,20 @@ export class MessageService {
       });
     }
 
+    const newAttachments = input.attachments?.filter((item) => item.upload_filename) ?? [];
     const isAuthor = existing.author_id === userId;
     if (isAuthor) {
       assertNotTimedOut(access);
+      if (
+        newAttachments.length > 0 &&
+        access.isGuild &&
+        !access.isOwner &&
+        !hasPermission(access.permissions, PermissionBits.ATTACH_FILES)
+      ) {
+        throw new MissingPermissionsError();
+      }
     } else {
-      const touchesContentOrEmbeds = input.content !== undefined || input.embeds !== undefined;
-      if (touchesContentOrEmbeds) {
+      if (input.content !== undefined || input.embeds !== undefined || newAttachments.length > 0) {
         throw new ForbiddenError({
           code: APIErrorCodes.CANNOT_EDIT_OTHER_USER_MESSAGE,
           message: 'Cannot edit a message authored by another user',
@@ -1549,15 +1649,27 @@ export class MessageService {
         : existing.content;
     const linksChanged =
       extractPreviewUrls(nextContent).join(' ') !== extractPreviewUrls(existing.content).join(' ');
+    const currentAttachments = this.db.sqlite
+      .query('SELECT id, filename, storage_key FROM attachments WHERE message_id = ? ORDER BY LENGTH(id), id')
+      .all(messageId) as Array<{ id: string; filename: string; storage_key: string }>;
     const nextEmbeds =
       input.embeds !== undefined
-        ? toRichEmbeds(input.embeds)
+        ? restoreEmbedFiles(toRichEmbeds(input.embeds), currentAttachments)
         : linksChanged
           ? keepRichEmbeds(existing.embeds_json)
           : safeJsonParse<Embed[]>(existing.embeds_json, []);
-    const hasAttachments = Boolean(
-      this.db.sqlite.query('SELECT 1 FROM attachments WHERE message_id = ? LIMIT 1').get(messageId),
-    );
+    const kept = new Map<string, SendAttachmentInput>();
+    for (const item of input.attachments ?? []) {
+      if (item.upload_filename) continue;
+      const attachment = currentAttachments.find(({ id }) => id === item.id) ?? currentAttachments[Number(item.id)];
+      if (attachment) kept.set(attachment.id, item);
+    }
+    // Clients do not list files that an embed shows, so those only go away together with the embed.
+    const shown = embedFilesOf(nextEmbeds);
+    const removed = input.attachments
+      ? currentAttachments.filter(({ id, filename }) => !kept.has(id) && !shown.has(filename))
+      : [];
+    const hasAttachments = currentAttachments.length - removed.length + newAttachments.length > 0;
     if (!nextContent.trim() && nextEmbeds.length === 0 && !hasAttachments && !existing.stickers_json) {
       throw new BadRequestError({
         code: APIErrorCodes.CANNOT_SEND_EMPTY_MESSAGE,
@@ -1588,27 +1700,40 @@ export class MessageService {
         ? new Date().toISOString()
         : existing.edited_timestamp;
 
-    this.db.sqlite
-      .query(
-        `UPDATE messages
-         SET content = ?, embeds_json = ?, flags = ?,
-             mention_everyone = COALESCE(?, mention_everyone),
-             mentions_json = COALESCE(?, mentions_json),
-             mention_roles_json = COALESCE(?, mention_roles_json),
-             edited_timestamp = ?
-         WHERE id = ? AND channel_id = ?`,
-      )
-      .run(
-        nextContent,
-        JSON.stringify(nextEmbeds),
-        nextFlags,
-        mentions ? (mentions.mentionEveryone ? 1 : 0) : null,
-        mentions ? JSON.stringify(mentions.userIds) : null,
-        mentions ? JSON.stringify(mentions.roleIds) : null,
-        editedTimestamp,
-        messageId,
-        channelId,
-      );
+    this.db.writeTransaction(() => {
+      for (const { id } of removed) this.db.sqlite.query('DELETE FROM attachments WHERE id = ?').run(id);
+      for (const [id, { description, flags }] of kept) {
+        if (description !== undefined) {
+          this.db.sqlite.query('UPDATE attachments SET description = ? WHERE id = ?').run(description, id);
+        }
+        if (flags !== undefined) {
+          this.db.sqlite.query('UPDATE attachments SET flags = ? WHERE id = ?').run(flags & CLIENT_ATTACHMENT_FLAGS, id);
+        }
+      }
+      linkAttachments(this.db, newAttachments, { userId, uploadChannelId: channelId, channelId, messageId });
+      if (input.embeds) assertEmbedFiles(this.db, messageId, nextEmbeds);
+      this.db.sqlite
+        .query(
+          `UPDATE messages
+           SET content = ?, embeds_json = ?, flags = ?,
+               mention_everyone = COALESCE(?, mention_everyone),
+               mentions_json = COALESCE(?, mentions_json),
+               mention_roles_json = COALESCE(?, mention_roles_json),
+               edited_timestamp = ?
+           WHERE id = ? AND channel_id = ?`,
+        )
+        .run(
+          nextContent,
+          JSON.stringify(nextEmbeds),
+          nextFlags,
+          mentions ? (mentions.mentionEveryone ? 1 : 0) : null,
+          mentions ? JSON.stringify(mentions.userIds) : null,
+          mentions ? JSON.stringify(mentions.roleIds) : null,
+          editedTimestamp,
+          messageId,
+          channelId,
+        );
+    });
 
     const updated = this.getMessageRowOrThrow(channelId, messageId);
     const serialized = this.serializeSingle(updated, userId);
@@ -1622,6 +1747,9 @@ export class MessageService {
       guild_id?: string | null;
       [key: string]: unknown;
     });
+    if (removed.length > 0) {
+      void this.attachmentService?.deleteAttachmentFiles(removed.map((attachment) => attachment.storage_key));
+    }
     const unsuppressed = (existing.flags & ~nextFlags & MessageFlags.SUPPRESS_EMBEDS) !== 0;
     if (linksChanged || input.embeds !== undefined || unsuppressed) this.updatePreviews(channelId, messageId);
 
