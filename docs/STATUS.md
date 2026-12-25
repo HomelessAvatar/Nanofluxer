@@ -1,15 +1,19 @@
 # Project Status
 
-- **Current Version:** `0.5.1`
-- **Test Baseline:** `256 pass, 0 fail` across 34 test files (`tests/`), `0` TypeScript errors (`bunx tsc --noEmit`), `0` missing in-scope REST routes or Gateway events (`bun run upstream:check`).
+- **Current Version:** `0.5.2`
+- **Test Baseline:** `261 pass, 0 fail` across 34 test files (`tests/`), `0` TypeScript errors (`bunx tsc --noEmit`), `0` missing in-scope REST routes or Gateway events (`bun run upstream:check`).
 - **Build & CI:** Automated CI (`.github/workflows/ci.yml`) and tag-driven multi-platform releases (`.github/workflows/release.yml` for Linux x64/arm64, Windows x64, and multi-arch GHCR Docker images).
 
 ## Recent Compatibility Milestones
 
+- **`v0.5.2`:** Previews and sizes of videos.
+  - Videos get a still preview image (`format=webp` on the attachment URL), made by FFmpeg when it is first asked for and stored next to the video. The Docker image contains FFmpeg. The standalone binary uses the `ffmpeg` found on the system and works without previews otherwise.
+  - Uploads store width and height for WebM videos as well.
+  - On start, pictures and videos uploaded by older versions get the size they were missing, so clients show them inline.
 - **`v0.5.1`:** Pictures in media channels and in messages.
   - New forum and media posts and regular messages accept `multipart/form-data` with `payload_json` and `files[N]`. Mobile clients send posts this way and got `Invalid JSON request body` before.
   - Forum and media posts keep their attachments, and `POST /channels/:channel_id/post-data` returns the official `threads` shape so post cards show a preview.
-  - Uploads store width and height for images and MP4/MOV videos. Clients show files without a size as plain downloads, so files uploaded before this change stay plain downloads.
+  - Uploads store width and height for images and MP4/MOV videos. Clients show files without a size as plain downloads.
   - Attachment URLs now have the form `/v1/channels/:channel_id/attachments/:attachment_id/:filename?mid=...`. Clients only send their credentials to that path, so the earlier `/media/files/...` URLs could not be opened in the default mode. The old URLs still work with credentials.
   - `POST /users/@me/attachment-token` issues a token for one file that lasts 5 minutes and ends with its session. Video players use it as `mt`.
   - Opening a guild with `sync: true` in `LAZY_REQUEST` answers with `GUILD_SYNC`.
@@ -51,7 +55,6 @@
 - Published announcement copies stay when the whole source channel or guild is deleted.
 - Losing the Connect permission does not end a voice session that is already running.
 - Webhook execution and message edits do not accept `multipart/form-data` files.
-- The size of WebM videos is not read, and videos have no still preview image.
 
 ## Known Optional Gaps
 

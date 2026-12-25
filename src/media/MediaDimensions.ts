@@ -9,6 +9,11 @@ export interface Dimensions {
   height: number;
 }
 
+/** Content type without parameters such as `codecs`. */
+export function baseContentType(contentType: string): string {
+  return contentType.split(';', 1)[0]!.trim().toLowerCase();
+}
+
 /** Reads `length` bytes from `start`, or fewer at the end of the file. */
 export type ReadRange = (start: number, length: number) => Promise<Buffer>;
 
@@ -73,9 +78,88 @@ async function videoDimensions(read: ReadRange, size: number): Promise<Dimension
   return null;
 }
 
+const WEBM = {
+  segment: 0x18538067,
+  cluster: 0x1f43b675,
+  tracks: 0x1654ae6b,
+  trackEntry: 0xae,
+  video: 0xe0,
+  pixelWidth: 0xb0,
+  pixelHeight: 0xba,
+  displayWidth: 0x54b0,
+  displayHeight: 0x54ba,
+  displayUnit: 0x54b2,
+};
+
+/** Header of a WebM element. An unknown size, as in recordings made by browsers, reaches up to `limit`. */
+function readElement(data: Buffer, offset: number, limit: number): { id: number; content: number; end: number } | null {
+  const idLength = Math.clz32(data[0] ?? 0) - 23;
+  if (idLength > 4 || data.length <= idLength) return null;
+  const sizeLength = Math.clz32(data[idLength]!) - 23;
+  if (sizeLength > 8 || data.length < idLength + sizeLength) return null;
+  let size = data[idLength]! & (0xff >> sizeLength);
+  let unknown = size === 0xff >> sizeLength;
+  for (const byte of data.subarray(idLength + 1, idLength + sizeLength)) {
+    size = size * 256 + byte;
+    unknown &&= byte === 0xff;
+  }
+  const content = offset + idLength + sizeLength;
+  const end = unknown ? limit : content + size;
+  return end > limit ? null : { id: data.readUIntBE(0, idLength), content, end };
+}
+
+function childElements(data: Buffer): Array<{ id: number; data: Buffer }> {
+  const elements: Array<{ id: number; data: Buffer }> = [];
+  for (let offset = 0; offset < data.length && elements.length < MAX_BOXES; ) {
+    const element = readElement(data.subarray(offset, offset + 12), offset, data.length);
+    if (!element) break;
+    elements.push({ id: element.id, data: data.subarray(element.content, element.end) });
+    offset = element.end;
+  }
+  return elements;
+}
+
+/** Display size of the first video track of a WebM file. */
+async function webmDimensions(read: ReadRange, size: number): Promise<Dimensions | null> {
+  let tracks: Buffer | null = null;
+  for (let offset = 0, count = 0; offset < size && count < MAX_BOXES; count += 1) {
+    const element = readElement(await read(offset, 12), offset, size);
+    if (!element || element.id === WEBM.cluster) return null;
+    if (element.id === WEBM.tracks) {
+      if (element.end - element.content > MAX_MOVIE_HEADER_BYTES) return null;
+      tracks = await read(element.content, element.end - element.content);
+      break;
+    }
+    offset = element.id === WEBM.segment ? element.content : element.end;
+  }
+  if (!tracks) return null;
+
+  for (const track of childElements(tracks).filter((element) => element.id === WEBM.trackEntry)) {
+    const video = childElements(track.data).find((element) => element.id === WEBM.video);
+    if (!video) continue;
+    const values = new Map(
+      childElements(video.data)
+        .filter(({ data }) => data.length > 0 && data.length <= 6)
+        .map(({ id, data }) => [id, data.readUIntBE(0, data.length)]),
+    );
+    const width = values.get(WEBM.pixelWidth) ?? 0;
+    const height = values.get(WEBM.pixelHeight) ?? 0;
+    if (width === 0 || height === 0) continue;
+    // Other units than pixels only describe a ratio.
+    const inPixels = (values.get(WEBM.displayUnit) ?? 0) === 0;
+    return {
+      width: (inPixels && values.get(WEBM.displayWidth)) || width,
+      height: (inPixels && values.get(WEBM.displayHeight)) || height,
+    };
+  }
+  return null;
+}
+
 /** Clients only show a picture or video inline when they know its size. Returns null for anything unreadable. */
-export async function readDimensions(contentType: string, size: number, read: ReadRange): Promise<Dimensions | null> {
+export async function readDimensions(mimeType: string, size: number, read: ReadRange): Promise<Dimensions | null> {
+  const contentType = baseContentType(mimeType);
   try {
+    if (contentType === 'video/webm') return await webmDimensions(read, size);
     if (contentType === 'video/mp4' || contentType === 'video/quicktime') return await videoDimensions(read, size);
     if (!contentType.startsWith('image/') || contentType === 'image/svg+xml') return null;
     const { width, height } = await new Bun.Image(await read(0, Math.min(size, IMAGE_HEAD_BYTES))).metadata();

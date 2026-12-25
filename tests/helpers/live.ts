@@ -8,8 +8,10 @@ import { SnowflakeGenerator } from '../../src/core/Snowflake';
 import { openDatabase } from '../../src/db/Database';
 import { createEmailDriver } from '../../src/email/EmailDriver';
 import { GatewayServer, type GatewaySocketData } from '../../src/gateway/GatewayServer';
+import { AttachmentService } from '../../src/media/AttachmentService';
 import { EphemeralStore } from '../../src/runtime/EphemeralStore';
 import { EventBus } from '../../src/runtime/EventBus';
+import { LocalStorageDriver } from '../../src/storage/LocalStorageDriver';
 
 export const PASSWORD = 'Password123!';
 
@@ -21,7 +23,13 @@ export function createLiveApp() {
   const bus = new EventBus();
   const config = loadConfig({ push: { enabled: false }, email: { driver: 'none' }, admin: { webEnabled: true } });
   const authService = new AuthService({ db, config, snowflakes, store, email: createEmailDriver(config), bus });
-  const app = createHttpApp({ config, db, snowflakes, store, bus, authService });
+  const attachments = new AttachmentService({
+    db,
+    config,
+    snowflakes,
+    storage: new LocalStorageDriver(config.media.dataDir),
+  });
+  const app = createHttpApp({ config, db, snowflakes, store, bus, authService, attachmentService: attachments });
   const gateway = new GatewayServer({ db, authService, store, bus, heartbeatIntervalMs: 30_000, identifyTimeoutMs: 30_000 });
   const server = Bun.serve<GatewaySocketData>({
     port: 0,
@@ -42,6 +50,8 @@ export function createLiveApp() {
 
   return {
     app,
+    attachments,
+    config,
     bus,
     db,
     store,

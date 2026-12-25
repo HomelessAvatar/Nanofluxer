@@ -2,7 +2,7 @@
 
 Nanofluxer loads configuration in the following precedence order (later sources override earlier ones):
 
-1. Built-in defaults (`0.5.1`)
+1. Built-in defaults (`0.5.2`)
 2. Config file (`--config <path>`, `NANOFLUXER_CONFIG`, or auto-detected `./nanofluxer.toml` / `./nanofluxer.json`)
 3. Environment variables (`NANOFLUXER_*`)
 4. CLI flags (`--host`, `--port`, `--db`, `--cli-only`, `--web-admin`)
@@ -13,7 +13,7 @@ Nanofluxer loads configuration in the following precedence order (later sources 
 ## Example `nanofluxer.toml`
 
 ```toml
-version = "0.5.1"
+version = "0.5.2"
 
 [server]
 host = "127.0.0.1"
@@ -69,6 +69,7 @@ signedReadUrls = true
 readUrlTtlSeconds = 3600
 uploadUrlTtlSeconds = 900
 publicCaddyServe = false
+ffmpegPath = "ffmpeg" # makes preview images of videos, "" turns them off
 
 [linkPreviews]
 enabled = true # fetch linked pages to show previews
@@ -123,6 +124,7 @@ cliOnly = true
 | `NANOFLUXER_MEDIA_SIGNING_SECRET` | `media.signingSecret` | `""` |
 | `NANOFLUXER_MEDIA_SIGNED_READS` | `media.signedReadUrls` | `true` |
 | `NANOFLUXER_MEDIA_PUBLIC_CADDY_SERVE` | `media.publicCaddyServe` | `false` |
+| `NANOFLUXER_FFMPEG_PATH` | `media.ffmpegPath` | `"ffmpeg"` |
 | `NANOFLUXER_LINK_PREVIEWS` | `linkPreviews.enabled` | `true` |
 | `NANOFLUXER_KLIPY_API_KEY` | `gif.klipyApiKey` | `""` |
 | `NANOFLUXER_PUSH_ENABLED` | `push.enabled` | `true` |

@@ -8,7 +8,7 @@ COPY src ./src
 RUN bun build --compile src/index.ts --outfile /app/nanofluxer
 
 FROM alpine:3.21
-RUN apk add --no-cache libstdc++ libgcc ca-certificates tzdata
+RUN apk add --no-cache libstdc++ libgcc ca-certificates tzdata ffmpeg
 WORKDIR /var/lib/nanofluxer
 COPY --from=builder /app/nanofluxer /usr/local/bin/nanofluxer
 EXPOSE 18080

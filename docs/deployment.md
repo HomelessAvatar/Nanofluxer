@@ -1,6 +1,6 @@
 # Deployment & Packaging Guide
 
-Nanofluxer `v0.5.1` is designed for single-host deployment with **Caddy** (TLS + `fluxer_app` SPA), **LiveKit** (WebRTC SFU), and the compiled **Nanofluxer** binary.
+Nanofluxer `v0.5.2` is designed for single-host deployment with **Caddy** (TLS + `fluxer_app` SPA), **LiveKit** (WebRTC SFU), and the compiled **Nanofluxer** binary.
 
 ---
 
@@ -42,7 +42,7 @@ Ready-to-use templates live in [`deploy/`](../deploy):
 ## Option 3: Docker & Docker Compose
 
 A ready-to-use multi-service template is provided in [`deploy/compose.yaml`](../deploy/compose.yaml), which runs:
-- `nanofluxer` (`ghcr.io/homelessavatar/nanofluxer:0.5.1`)
+- `nanofluxer` (`ghcr.io/homelessavatar/nanofluxer:0.5.2`)
 - `livekit` (`livekit/livekit-server:latest` on `7881/tcp` + `7882/udp`)
 - `fluxer-app` (`ghcr.io/fluxerapp/fluxer-app-proxy:latest` serving the official Fluxer web client)
 
@@ -56,6 +56,8 @@ docker run -d \
   -v nanofluxer_data:/var/lib/nanofluxer \
   nanofluxer:0.1.0
 ```
+
+> The Docker image contains FFmpeg for preview images of videos. With the standalone binary, install `ffmpeg` with the package manager of your system to get them.
 
 > When `NANOFLUXER_HOST=0.0.0.0` (the Dockerfile default), Nanofluxer automatically normalizes the LiveKit webhook URL to `127.0.0.1` when generating `livekit.yaml`.
 

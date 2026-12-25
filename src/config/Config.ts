@@ -20,7 +20,7 @@ const SmtpConfigSchema = z.object({
 });
 
 const AppConfigSchema = z.object({
-  version: z.string().min(1).default('0.5.1'),
+  version: z.string().min(1).default('0.5.2'),
   server: z
     .object({
       host: z.string().min(1).default('127.0.0.1'),
@@ -83,6 +83,7 @@ const AppConfigSchema = z.object({
       readUrlTtlSeconds: z.number().int().positive().default(3600),
       uploadUrlTtlSeconds: z.number().int().positive().default(900),
       publicCaddyServe: z.boolean().default(false),
+      ffmpegPath: z.string().default('ffmpeg'),
     })
     .default({}),
   linkPreviews: z.object({ enabled: z.boolean().default(true) }).default({}),
@@ -215,6 +216,7 @@ function envToPartialConfig(env: Record<string, string | undefined>): Record<str
       signingSecret: env.NANOFLUXER_MEDIA_SIGNING_SECRET,
       signedReadUrls: parseBooleanEnv(env.NANOFLUXER_MEDIA_SIGNED_READS),
       publicCaddyServe: parseBooleanEnv(env.NANOFLUXER_MEDIA_PUBLIC_CADDY_SERVE),
+      ffmpegPath: env.NANOFLUXER_FFMPEG_PATH,
     },
     linkPreviews: { enabled: parseBooleanEnv(env.NANOFLUXER_LINK_PREVIEWS) },
     gif: { klipyApiKey: env.NANOFLUXER_KLIPY_API_KEY },

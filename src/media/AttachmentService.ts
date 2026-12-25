@@ -22,7 +22,8 @@ import {
   resolveChannelAccess,
 } from '../message/MessageService';
 import { hasPermission } from '../permissions/Permissions';
-import { type Dimensions, readDimensions } from './MediaDimensions';
+import { baseContentType, type Dimensions, readDimensions } from './MediaDimensions';
+import { extractVideoStill } from './VideoStill';
 import type { ReadStreamRange, ReadStreamResult, StorageDriver } from '../storage/StorageDriver';
 
 const MAX_FILENAME_LENGTH = 200;
@@ -30,6 +31,9 @@ const CONTROL_AND_UNSAFE_FILENAME_CHARS_RE = /[\u0000-\u001f\u007f<>:"|?*]/g;
 const SNOWFLAKE_RE = /^\d+$/;
 const ATTACHMENT_PATH_RE = /^\/(?:media\/files|channels(?=\/\d+\/attachments\/))\/(\d+)\/(?:attachments\/)?(\d+)\/([^/]+)$/;
 const FILE_TOKEN_TTL_MS = 5 * 60 * 1000;
+const MAX_REMEMBERED_FAILURES = 10_000;
+
+const stillKey = (storageKey: string) => `${storageKey}.still.webp`;
 const MIME_TYPE_RE = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i;
 
 const EXTENSION_MIME_MAP: Record<string, string> = {
@@ -226,6 +230,8 @@ export class AttachmentService {
   private readonly storage: StorageDriver;
   private readonly signingSecret: string;
   private readonly publicBaseUrl: string;
+  private readonly pendingStills = new Map<string, Promise<boolean>>();
+  private readonly videosWithoutStill = new Set<string>();
 
   constructor(deps: AttachmentServiceDeps) {
     this.db = deps.db;
@@ -810,7 +816,7 @@ export class AttachmentService {
 
     const etag = `"${row.sha256 ?? `${row.id}-${size}`}"`;
     const contentType = row.content_type || inferContentType(row.filename);
-    const baseMime = contentType.split(';', 1)[0]?.trim().toLowerCase() ?? 'application/octet-stream';
+    const baseMime = baseContentType(contentType);
     const dispositionType = params.download || DANGEROUS_INLINE_MIME_TYPES.has(baseMime) ? 'attachment' : 'inline';
     const headerFilename = row.filename.replace(/["\\\r\n]/g, '_');
     const disposition = `${dispositionType}; filename="${headerFilename}"; filename*=UTF-8''${encodeURIComponent(row.filename)}`;
@@ -828,12 +834,60 @@ export class AttachmentService {
     };
   }
 
+  /** Opens the still image of a video. It is made when first asked for and kept next to the video. */
+  async openVideoStill(row: AttachmentRow, contentType: string): Promise<ReadStreamResult | null> {
+    const key = stillKey(row.storage_key);
+    if (await this.storage.statObject?.(key)) return this.storage.openReadStream(key);
+    if (this.videosWithoutStill.has(key)) return null;
+    let made = this.pendingStills.get(key);
+    if (!made) {
+      made = this.makeVideoStill(row.storage_key, contentType).finally(() => this.pendingStills.delete(key));
+      this.pendingStills.set(key, made);
+    }
+    return (await made) ? this.storage.openReadStream(key) : null;
+  }
+
+  private async makeVideoStill(storageKey: string, contentType: string): Promise<boolean> {
+    const file = this.storage.resolveSafePath?.(storageKey);
+    const still = file && (await extractVideoStill(this.config.media.ffmpegPath, baseContentType(contentType), file));
+    if (!still) {
+      if (this.videosWithoutStill.size >= MAX_REMEMBERED_FAILURES) this.videosWithoutStill.clear();
+      this.videosWithoutStill.add(stillKey(storageKey));
+      return false;
+    }
+    await this.storage.writeStream(stillKey(storageKey), new Blob([still as Uint8Array<ArrayBuffer>]).stream(), { maxBytes: still.byteLength });
+    // The message may have been deleted in the meantime.
+    await this.deleteAttachmentFiles([storageKey]);
+    return true;
+  }
+
+  /** Measures files that were uploaded before their size could be read. */
+  async measureOlderFiles(): Promise<number> {
+    const rows = this.db.sqlite
+      .query(
+        `SELECT id, storage_key, content_type, size FROM attachments
+         WHERE width IS NULL AND status = 'attached' AND content_type <> 'image/svg+xml'
+           AND (content_type LIKE 'image/%' OR content_type LIKE 'video/%')`,
+      )
+      .all() as Array<Pick<AttachmentRow, 'id' | 'storage_key' | 'content_type' | 'size'>>;
+    let measured = 0;
+    for (const row of rows) {
+      const dimensions = await this.measure(row.storage_key, row.content_type, row.size);
+      if (!dimensions) continue;
+      this.db.sqlite
+        .query('UPDATE attachments SET width = ?, height = ? WHERE id = ?')
+        .run(dimensions.width, dimensions.height, row.id);
+      measured += 1;
+    }
+    return measured;
+  }
+
   /** Deletes physical media objects from storage (best-effort for message/channel cleanup). */
   async deleteAttachmentFiles(storageKeys: string[]): Promise<void> {
     // Published announcement copies share files with their source.
     const unused = storageKeys.filter(
       (key) => !this.db.sqlite.query('SELECT 1 FROM attachments WHERE storage_key = ? LIMIT 1').get(key),
     );
-    await Promise.allSettled(unused.map((key) => this.storage.deleteObject(key)));
+    await Promise.allSettled(unused.flatMap((key) => [this.storage.deleteObject(key), this.storage.deleteObject(stillKey(key))]));
   }
 }

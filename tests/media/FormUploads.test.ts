@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { existsSync } from 'node:fs';
 import { ChannelTypes, GatewayOpcodes, PermissionBits } from '../../src/core/Constants';
 import { readDimensions } from '../../src/media/MediaDimensions';
 import { readMultipart } from '../../src/media/MultipartReader';
@@ -227,6 +228,94 @@ describe('Video dimensions', () => {
     expect(await measure(video(false))).toEqual({ width: 1920, height: 1080 });
     expect(await measure(video(true))).toEqual({ width: 1080, height: 1920 });
     expect(await measure(Buffer.from('not a video at all'))).toBeNull();
+  });
+});
+
+describe('WebM dimensions', () => {
+  const element = (id: number[], content: Buffer | number[], size?: number[]) =>
+    Buffer.concat([Buffer.from([...id, ...(size ?? [0x40 | (content.length >> 8), content.length & 0xff])]), Buffer.from(content)]);
+  const EBML = element([0x1a, 0x45, 0xdf, 0xa3], [1, 2, 3]);
+  const audio = element([0xae], element([0x83], [2]));
+  const video = (...extra: Buffer[]) =>
+    element([0xae], element([0xe0], Buffer.concat([element([0xb0], [0x02, 0x80]), element([0xba], [0x01, 0xe0]), ...extra])));
+  const file = (track: Buffer, segmentSize?: number[]) => {
+    const tracks = element([0x16, 0x54, 0xae, 0x6b], Buffer.concat([audio, track]));
+    const info = element([0x15, 0x49, 0xa9, 0x66], Buffer.alloc(300));
+    return Buffer.concat([EBML, element([0x18, 0x53, 0x80, 0x67], Buffer.concat([info, tracks]), segmentSize)]);
+  };
+  const measure = (data: Buffer) =>
+    readDimensions('video/webm;codecs=vp9', data.length, async (start, length) => data.subarray(start, start + length));
+
+  test('are read from the video track, also in browser recordings of unknown length', async () => {
+    expect(await measure(file(video()))).toEqual({ width: 640, height: 480 });
+    expect(await measure(file(video(), [0x01, ...Array(7).fill(0xff)]))).toEqual({ width: 640, height: 480 });
+    const wide = [element([0x54, 0xb0], [0x03, 0x20]), element([0x54, 0xba], [0x01, 0xe0])];
+    expect(await measure(file(video(...wide)))).toEqual({ width: 800, height: 480 });
+    expect(await measure(file(video(...wide, element([0x54, 0xb2], [3]))))).toEqual({ width: 640, height: 480 });
+  });
+
+  test('are null for broken files and files without a picture', async () => {
+    const whole = file(video());
+    for (let length = 0; length < whole.length; length += 7) expect(await measure(whole.subarray(0, length))).toBeNull();
+    expect(await measure(file(audio))).toBeNull();
+  });
+});
+
+test('files from older versions are measured afterwards', async () => {
+  const channelId = textChannelOf(guild);
+  const sent = await postForm(owner.token, `/channels/${channelId}/messages`, {}, {
+    'files[0]': new File([await picture()], 'old.png'),
+    'files[1]': new File(['broken'], 'broken.png'),
+  });
+  live.db.sqlite.query('UPDATE attachments SET width = NULL, height = NULL').run();
+  expect(await live.attachments.measureOlderFiles()).toBe(1);
+  const message = await live.call(owner.token, 'GET', `/channels/${channelId}/messages/${sent.json.id}`);
+  expect(message.json.attachments.map((a: any) => [a.width, a.height])).toEqual([
+    [40, 30],
+    [null, null],
+  ]);
+});
+
+describe.skipIf(!Bun.which('ffmpeg'))('Still images of videos', () => {
+  const record = async (...options: string[]) => {
+    const source = ['-f', 'lavfi', '-i', 'testsrc=s=1600x900:d=0.4:r=5'];
+    const ffmpeg = Bun.spawn(['ffmpeg', '-loglevel', 'error', ...source, ...options, 'pipe:1'], { stdout: 'pipe' });
+    return new Uint8Array(await new Response(ffmpeg.stdout).arrayBuffer());
+  };
+  const send = async (bytes: Uint8Array<ArrayBuffer>, name: string) =>
+    (await postForm(owner.token, `/channels/${textChannelOf(guild)}/messages`, {}, { 'files[0]': new File([bytes], name) })).json;
+  const still = (url: string) => {
+    const { pathname, search } = new URL(url);
+    return live.app.request(`${pathname}${search}&format=webp&width=400`, { headers: { Authorization: owner.token } });
+  };
+
+  test('are made once and deleted with the video', async () => {
+    const formats = {
+      'a.webm': ['-c:v', 'libvpx', '-f', 'webm'],
+      'a.mp4': ['-c:v', 'mpeg4', '-movflags', 'frag_keyframe+empty_moov', '-f', 'mp4'],
+    };
+    for (const [name, options] of Object.entries(formats)) {
+      const message = await send(await record(...options), name);
+      expect(message.attachments[0]).toMatchObject({ width: 1600, height: 900 });
+      const [first, second] = await Promise.all([still(message.attachments[0].url), still(message.attachments[0].url)]);
+      expect(first!.headers.get('Content-Type')).toBe('image/webp');
+      const bytes = await first!.arrayBuffer();
+      expect(bytes.byteLength).toBe(Number(first!.headers.get('Content-Length')));
+      expect(await second!.arrayBuffer()).toEqual(bytes);
+      expect(await new Bun.Image(bytes).metadata()).toMatchObject({ width: 1280, height: 720, format: 'webp' });
+
+      const { storage_key: key } = live.db.sqlite.query('SELECT storage_key FROM attachments').get() as { storage_key: string };
+      const file = `${live.config.media.dataDir}/${key}.still.webp`;
+      expect(existsSync(file)).toBe(true);
+      await live.call(owner.token, 'DELETE', `/channels/${message.channel_id}/messages/${message.id}`);
+      expect(existsSync(file)).toBe(false);
+    }
+  });
+
+  test('never open files other than the uploaded one', async () => {
+    const playlist = '#EXTM3U\n#EXTINF:1,\nfile:///etc/passwd\n#EXT-X-ENDLIST\n';
+    const message = await send(new TextEncoder().encode(playlist), 'list.mp4');
+    expect((await still(message.attachments[0].url)).status).toBe(404);
   });
 });
 

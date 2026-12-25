@@ -50,5 +50,7 @@ export interface StorageDriver {
   ): Promise<WriteStreamResult>;
   openReadStream(storageKey: string, range?: ReadStreamRange): Promise<ReadStreamResult>;
   deleteObject(storageKey: string): Promise<void>;
+  /** Path of an object for programs that read files themselves, where the driver keeps objects as files. */
+  resolveSafePath?(storageKey: string): string;
   statObject?(storageKey: string): Promise<StorageObjectMetadata | null>;
 }

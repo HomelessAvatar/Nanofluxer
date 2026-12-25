@@ -79,6 +79,9 @@ export function startNanofluxerServer(config: AppConfig): RunningServer & { live
   new AssetService(db, storageDriver).importInlineImages().catch((error: unknown) => {
     console.error('Could not convert pictures from an older version:', error);
   });
+  attachmentService.measureOlderFiles().catch((error: unknown) => {
+    console.error('Could not measure files from an older version:', error);
+  });
 
   const gateway = new GatewayServer({
     db,

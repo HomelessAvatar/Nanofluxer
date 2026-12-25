@@ -194,9 +194,21 @@ export function AttachmentController(app: Hono<AppEnv>, deps: AttachmentControll
       hm: ctx.req.query('hm'),
       download: ['1', 'true'].includes(ctx.req.query('download') ?? ''),
     });
-    // Clients ask for a still image of a video this way. Sending the whole video instead would only waste bandwidth.
+    // Clients ask for a still image of a video this way.
     if (media.contentType.startsWith('video/') && IMAGE_FORMATS.has(ctx.req.query('format') ?? '')) {
-      throw new NotFoundError({ message: 'No preview image available' });
+      const still = await attachmentService.openVideoStill(media.row, media.contentType);
+      if (!still) throw new NotFoundError({ message: 'No preview image available' });
+      if (ctx.req.method === 'HEAD') await still.stream.cancel();
+      return new Response(ctx.req.method === 'HEAD' ? null : still.stream, {
+        headers: {
+          'Content-Type': 'image/webp',
+          'Content-Length': String(still.size),
+          'Cache-Control': fileToken ? 'private, no-store' : media.cacheControl,
+          'X-Content-Type-Options': 'nosniff',
+          'Cross-Origin-Resource-Policy': 'cross-origin',
+          ...(config.media.publicCaddyServe ? {} : { Vary: 'Authorization' }),
+        },
+      });
     }
 
     const baseHeaders = new Headers({
